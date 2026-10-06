@@ -1,0 +1,44 @@
+{
+  "homepage.title": {
+    "message": "Translate anything",
+    "description": "Hero heading"
+  },
+  "homepage.subtitle": {
+    "message": "AI translation, your own editors, and professional linguists in one place.",
+    "description": "Hero subheading, shown under homepage.title"
+  },
+  "nav.pricing": {
+    "message": "Pricing"
+  },
+  "nav.docs": {
+    "message": "Docs"
+  },
+  "cta.getStarted": {
+    "message": "Get started"
+  },
+  "cta.bookADemo": {
+    "message": "Book a demo"
+  },
+  "footer.rights": {
+    "message": "© Taia Translations Ltd. All rights reserved."
+  },
+  "editor.tagWarning": {
+    "message": "This segment's tags don't match the source. Fix them before you can approve it.",
+    "description": "Warning shown in the CAT editor when tag validation fails",
+    "max_length": 160
+  },
+  "editor.approve": {
+    "message": "Approve"
+  },
+  "onboarding.welcome": {
+    "message": "You're all set. Let's translate your first file.",
+    "description": "First message a new user sees after signup"
+  },
+  "billing.vatNotice": {
+    "message": "Prices exclude VAT unless stated otherwise.",
+    "description": "Shown under the plan price on the pricing page"
+  },
+  "support.contactUs": {
+    "message": "Questions? Send us a message and we'll reply within a day."
+  }
+}

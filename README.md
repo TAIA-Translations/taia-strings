@@ -1,93 +1,234 @@
 # taia-strings
 
-The Strings CLI customers run in their own repo or CI: push i18n files to Taia, pull approved translations back. Talks to the public Taia API with the customer's API key. Separate from every Taia service by design (#224, 2026-09-28).
+A command-line tool for pushing UI strings to Taia and pulling translations back. You run it
+in your own repo or CI. It talks to the public Taia API with your own API key and holds none
+of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-## Getting started
+Right now it understands one format: Docusaurus' `i18n/<locale>/code.json`, the file
+`npm run write-translations` produces. Push reads your source-locale file (English by
+default) and sends it to Taia. Pull writes translations back into each target locale's file.
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+## Install
 
 ```
-cd existing_repo
-git remote add origin https://gitlab.com/taia-team/taia-strings.git
-git branch -M master
-git push -uf origin master
+pip install "git+https://oauth2:<token>@gitlab.com/taia-team/taia-strings.git@master"
 ```
 
-## Integrate with your tools
+This repo is private right now, so a plain `git+https://gitlab.com/...` URL 401s: you need a
+token with read access to it (a GitLab deploy token or personal access token) in the URL. It
+isn't on PyPI yet either. Both problems go away once the package is published: the install
+becomes `pip install taia-strings`, no token needed.
 
-* [Set up project integrations](https://gitlab.com/taia-team/taia-strings/-/settings/integrations)
+In CI, don't `include:` this repo's own `ci/taia-strings-pull.gitlab-ci.yml` -- your project
+has no access to a private repo it doesn't own, so the `include:` itself would fail the same
+way an unauthenticated install does. Copy the file into your own repo instead; see "Running
+it on a schedule" below.
 
-## Collaborate with your team
+Needs Python 3.11 or newer. No runtime dependencies: it only uses the standard library, so it
+drops into any CI image, including one that has nothing else Python in it.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+You can also run it without installing the console script:
 
-## Test and Deploy
+```
+python -m taia_strings --help
+```
 
-Use the built-in continuous integration in GitLab.
+## Configure
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+Four things, in this order of precedence: a command-line flag, then an environment variable,
+then a `taia-strings.toml` file in your working directory, then a default.
 
-***
+| Flag | Env var | Default | Meaning |
+|---|---|---|---|
+| `--api-key` | `TAIA_API_KEY` | (required) | Your Taia API key |
+| `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
+| `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
+| `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` |
 
-# Editing this README
+`taia-strings.toml`:
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+```toml
+project_id = "00000000-0000-0000-0000-000000000000"
+base_url = "https://api.taia.io"
+source_locale = "en"
+locales = ["sl", "de"]
 
-## Suggestions for a good README
+[locale_map]
+# Docusaurus locale dir name -> Taia language code, only where they differ.
+"pt-BR" = "pt"
+```
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
+You can put `api_key` in this file too, and the CLI will use it, but it will also print a
+warning every time it does. An API key belongs in a CI variable, not in a file that gets
+committed, so keep it out of this file and use `TAIA_API_KEY` in CI instead.
 
-## Name
-Choose a self-explaining name for your project.
+## The three commands
 
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
+### `taia-strings push`
 
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
+Reads your source-locale `code.json` and sends every key to Taia, upserting by key. Chunks
+automatically (the server accepts at most 1000 entries per call; asking for a bigger
+`--chunk-size` gets capped, not rejected).
 
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
+An entry's `description` is sent as translator context. You can also add a `max_length` to an
+entry and Taia will hold translators to it, which is useful for a string that has to fit a
+button:
 
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
+```json
+{ "editor.approve": { "message": "Approve", "description": "Button label", "max_length": 12 } }
+```
 
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
+`max_length` isn't a Docusaurus field, but `write-translations` leaves fields it doesn't know
+about alone, so it survives a regenerate. Pull preserves it too.
 
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
+```
+taia-strings push --api-key $TAIA_API_KEY --project $TAIA_PROJECT_ID
+```
 
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
+Prints how many entries were created, updated, and skipped, and the reason for every skip.
+If anything was skipped, it exits `3` (not `0`), so a CI job can fail on it without parsing
+output. Pass `--allow-skipped` if you'd rather treat that as fine.
 
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
+`--dry-run` shows what would be sent without contacting the API at all: nothing is pushed,
+nothing is written.
 
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
+### `taia-strings pull`
 
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
+Fetches translations for each locale you name (or the `locales` list in your TOML file) and
+writes them into `i18n/<locale>/code.json`, preserving `description` and any other field
+already on each entry.
 
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
+```
+taia-strings pull --locale sl --locale de
+```
 
-## License
-For open source projects, say how it is licensed.
+By default it asks for `status=approved`: only strings that have actually cleared review. On
+the real server, the only reachable route to `approved` is a reviewer explicitly approving a
+string; pushing a string or having it translated only ever leaves it `draft`. So on a fresh
+project, plain `pull` legitimately returns nothing at all until someone has approved a string.
+That's expected: don't read an empty result as a broken CLI.
 
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+Pass `--preview` to see everything regardless of review state (`status=all` under the hood,
+never `status=draft`; asking for drafts only would hide every already-approved string from a
+preview). A preview pull never advances the stored cursor, so an unapproved string you saw in
+a preview doesn't get silently skipped by a later real pull once it's actually approved.
+
+**`--preview` writes the exact same file a plain pull does** -- there's no separate preview
+copy. That's deliberate (it's what lets a preview branch build render the string at all), but
+it does mean an unapproved string can end up sitting in your production `code.json`. A plain
+pull afterwards cleans this up automatically: it remembers which keys the last `--preview` pull
+wrote, and the next plain pull removes any of them that never got approved, printing which ones
+and why. You don't have to do anything for that to happen. Still, since `--preview` writes into
+your working tree, it's more comfortable run somewhere you can throw away without thinking
+about it -- its own checkout, or a branch you're not also editing by hand -- rather than because
+leaving it uncleaned would be dangerous.
+
+Each locale is fetched and applied independently. If one locale's job doesn't exist yet (a
+404), its local file is corrupt, or anything else about it fails, the others still run; the
+command reports that locale's own failure and exits `2` at the end rather than stopping
+partway through.
+
+Ordinarily this only fetches what changed since the last pull (a delta), tracked per locale in
+`.taia-strings/state.json`, which you should commit. Pass `--full` to ignore the stored cursor
+and fetch everything, which is also how you recover from a corrupt or stale cursor.
+
+**A delta pull never deletes anything locally.** A delta can report a key as `removed`, but on
+the real server that only happens because of a row anomaly (a translated string with no
+translation value behind it at all), never because someone confirmed the key is actually gone.
+The CLI keeps whatever you already have and prints a warning instead.
+
+**Deleting a key that was deleted in Taia is not supported yet.** The only deletion this tool
+ever performs locally is the `--preview` cleanup described above, and that only ever removes a
+key the CLI itself wrote. There's no way, today, to have a hard delete in Taia remove the
+matching key from your `code.json` -- that's a filed follow-up, not something `--full` quietly
+handles. If you need a string gone from your site, delete it from `code.json` yourself for now.
+
+`--dry-run` reports what would change without writing the file or advancing the cursor.
+
+### `taia-strings status`
+
+Shows the stored cursor for each locale and whether the next pull would be a full export or
+a delta, without making a network call.
+
+```
+taia-strings status
+```
+
+## Running it on a schedule
+
+`ci/taia-strings-pull.gitlab-ci.yml` has a template job, `.taia-strings-pull`. Copy that file
+into your own repo (this repo is private, so you can't `include:` it directly -- see "Install"
+above) and extend it from your `.gitlab-ci.yml`:
+
+```yaml
+include:
+  - local: 'ci/taia-strings-pull.gitlab-ci.yml'
+
+pull-strings:
+  extends: .taia-strings-pull
+```
+
+It only runs on a scheduled pipeline (`$CI_PIPELINE_SOURCE == "schedule"`), installs the CLI,
+runs `pull`, and if anything changed, commits it to a new branch and opens a merge request
+using the GitLab API. It needs `TAIA_API_KEY`, `TAIA_PROJECT_ID`, a read-capable token to
+install the package (`TAIA_STRINGS_INSTALL_TOKEN`, not needed once it's published), and a
+push-capable token for your own repo (`TAIA_STRINGS_PUSH_TOKEN`), all set as masked CI/CD
+variables. Full detail is in the comment at the top of the file.
+
+Set up **two** schedules: a frequent one for the ordinary delta pull, and a separate weekly
+one that adds `--full` to the same job. **Be precise about what that weekly run buys you**: it
+re-downloads everything and repairs a cursor that's gone bad. It does **not** remove a key
+that was deleted in Taia -- see "Deleting a key that was deleted in Taia is not supported yet"
+above. Schedule it for the corrupt-cursor recovery, not because it's secretly a cleanup pass.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Ok. |
+| `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local `code.json`. Fix the invocation or the file, don't retry as-is. |
+| `2` | The Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason. Worth retrying; check the per-locale report for which one and why. |
+| `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. |
+| `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report -- without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
+
+## Things that will bite you
+
+**Editing a source string clears its translations.** If you push a key with the same
+`key` but different `source_text`, the server treats it as a real change: the existing
+translations for that key are cleared and its approval is invalidated. This is correct
+behaviour, not a bug: shipping the old translation of a line you've just rewritten would be
+worse. It does mean a rewritten string comes back untranslated until someone (or a
+translation run) fills it in again.
+
+**A delta pull cannot see a hard delete, and nothing in this tool can clean that up for you
+yet.** When a string is deleted in Taia, there's no row left behind to tell a delta consumer
+"this key is gone." A delta pull only reports keys as `removed` when there was something to
+stamp; a hard delete leaves nothing to stamp, and a full export doesn't mention it either (it
+looks identical to "never translated"). If a string gets deleted in Taia, remove it from
+`code.json` by hand. This is a known gap, not a "run `--full` occasionally and it'll sort
+itself out" situation.
+
+**Gitignore the temp files.** Both the state file and every locale's `code.json` are written
+atomically (a temp file, then an atomic rename), so under normal operation the temp file never
+lands on disk long enough to matter. If the process is killed between the write and the
+rename, though, one can be left behind, which would keep your tree permanently dirty. Add both
+of these to your `.gitignore`:
+
+```
+.taia-strings/.*.tmp
+i18n/**/.code.json.tmp
+```
+
+**`--preview` means "everything", not "drafts only".** It sends `status=all` to the API. If
+it sent `status=draft`, you'd only see brand-new, unreviewed strings, and every string that's
+already been approved would silently disappear from your preview build. That's the opposite
+of what a preview branch is for. See the `pull` section above for what it means that this
+writes the same file a plain pull does.
+
+**The `translation_version` cursor is per project, not per language.** Any change to any
+language bumps the same project-wide counter, so the CLI tracks state separately for each
+(project, locale) pair in `.taia-strings/state.json` -- keyed by your Docusaurus locale
+directory name, not by the Taia language code it maps to. That's not the same distinction:
+with `locale_map = {"pt-BR": "pt", "pt-PT": "pt"}`, both locales resolve to the language `pt`,
+and keying by language alone would let `pt-BR` advance a cursor that `pt-PT` then reads as its
+own, permanently telling `pt-PT` "unchanged" for a language it never actually pulled.

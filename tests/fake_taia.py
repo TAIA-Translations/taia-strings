@@ -1,0 +1,466 @@
+"""A fake Taia Strings API, implementing the real contract from SPEC.md.
+
+Served over real HTTP on localhost (`http.server.ThreadingHTTPServer`), on an
+ephemeral port, so the CLI's `urllib.request`-based client is exercised
+exactly as it would be against the real service. This is not a convenience
+stub: it enforces the auth header, the 1000-entry cap, the "no jobs on this
+project" refusal, the upsert-by-key (counted per key AND per target
+language, same as `/tmp/strings_staging.py`'s `batch_segments`) and
+source-text-clears-translations rules, and the delta/removed/not_ready/
+unchanged semantics of `GET .../export`, including the one hole in the
+contract that the CLI has to work around (a hard delete leaves no trace at
+all, so it lands in neither `removed` nor `not_ready`).
+
+Test-side helpers below (`add_job`, `set_translation`, `approve`, `reopen`,
+`orphan_translation_unit`, `hard_delete`) let a test drive server-side state
+directly, the way a reviewer or another integration would, without going
+through the CLI's own `push`.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlparse
+
+MAX_BATCH = 1000
+
+
+@dataclass
+class Translation:
+    text: str
+    status: str = "approved"  # "draft" | "approved"
+
+
+@dataclass
+class Segment:
+    key: str
+    source_text: str
+    context: str | None = None
+    target_languages: set[str] = field(default_factory=set)
+    # translations: language -> Translation
+    translations: dict[str, Translation] = field(default_factory=dict)
+    # events: list of (version, language_or_None, kind) — "language=None" means
+    # the event affects every language (a source-text edit clears all of
+    # them at once); "kind" is "removed" for a language tombstone, else
+    # "changed". Consulted only by delta export; hard-deleting the whole
+    # segment throws this list away too, which is what makes a hard delete
+    # invisible to a delta consumer.
+    events: list[tuple[int, str | None, str]] = field(default_factory=list)
+
+
+class Project:
+    def __init__(self) -> None:
+        self.version = 0
+        self.jobs: set[str] = set()
+        self.segments: dict[str, Segment] = {}
+
+    def bump(self) -> int:
+        self.version += 1
+        return self.version
+
+
+class FakeTaiaState:
+    """The in-memory store behind the fake server, plus test-side helpers."""
+
+    def __init__(self, api_key: str) -> None:
+        self.api_key = api_key
+        self.projects: dict[str, Project] = {}
+        self.lock = threading.Lock()
+
+    def _project(self, project_id: str) -> Project:
+        return self.projects.setdefault(project_id, Project())
+
+    # -- test-side helpers -------------------------------------------------
+
+    def add_job(self, project_id: str, language: str) -> None:
+        """Register that a translation job exists for `language`."""
+        with self.lock:
+            self._project(project_id).jobs.add(language)
+
+    def set_translation(
+        self, project_id: str, key: str, language: str, text: str, status: str = "approved"
+    ) -> None:
+        """Directly set a key's translation for one language, as a reviewer would.
+
+        Creates the segment if it does not exist yet (with `key` as a
+        placeholder source_text) so tests can set up state without a prior
+        push. Bumps the project's shared translation_version.
+        """
+        with self.lock:
+            project = self._project(project_id)
+            segment = project.segments.setdefault(
+                key, Segment(key=key, source_text=key)
+            )
+            segment.target_languages.add(language)
+            segment.translations[language] = Translation(text=text, status=status)
+            version = project.bump()
+            segment.events.append((version, language, "changed"))
+
+    def approve(self, project_id: str, key: str, language: str) -> None:
+        with self.lock:
+            project = self._project(project_id)
+            segment = project.segments[key]
+            segment.translations[language].status = "approved"
+            version = project.bump()
+            segment.events.append((version, language, "changed"))
+
+    def reopen(self, project_id: str, key: str, language: str) -> None:
+        """Send an approved string back to draft, without touching its text.
+
+        This is exactly what makes a key land in `not_ready` on the next
+        delta pull for a status=approved consumer: the row still exists, it
+        is still "theirs", it simply has no value under that status filter
+        right now.
+        """
+        with self.lock:
+            project = self._project(project_id)
+            segment = project.segments[key]
+            segment.translations[language].status = "draft"
+            version = project.bump()
+            segment.events.append((version, language, "changed"))
+
+    def orphan_translation_unit(self, project_id: str, key: str, language: str) -> None:
+        """Model the one row shape that lands a key in a delta's `removed[]`.
+
+        On the real server (see `/tmp/strings_staging.py`), a key reaches
+        `removed` only when its TranslationUnit has no TranslationSegment
+        behind it at all for this language. No route in that file produces
+        this on its own: `create_dynamic_string` always makes both rows
+        together, and `delete_segment` removes both together too. So this
+        is a fabricated row anomaly, useful for exercising the `removed[]`
+        envelope in a test, NOT a real server feature and NOT something a
+        reviewer or any documented action actually does. The CLI must treat
+        a delta's `removed` accordingly: report it, never delete on it (see
+        `pull.py`). Contrast with `hard_delete`, which erases the segment
+        (and its whole event history) so nothing is left to stamp at all.
+        """
+        with self.lock:
+            project = self._project(project_id)
+            segment = project.segments[key]
+            segment.translations.pop(language, None)
+            segment.target_languages.discard(language)
+            version = project.bump()
+            segment.events.append((version, language, "removed"))
+
+    def hard_delete(self, project_id: str, key: str) -> None:
+        """Delete a key entirely: no row, no event, nothing to stamp.
+
+        The whole point of the fixture: this must reach neither `removed`
+        nor `not_ready` in any subsequent delta, because the server itself
+        has nothing left to report it with.
+        """
+        with self.lock:
+            project = self._project(project_id)
+            project.segments.pop(key, None)
+            project.bump()
+
+    def current_version(self, project_id: str) -> int:
+        with self.lock:
+            return self._project(project_id).version
+
+    # -- request handling ----------------------------------------------
+
+    def handle_push(self, project_id: str, body: dict) -> tuple[int, dict]:
+        segments = body.get("segments")
+        if not isinstance(segments, list):
+            return 400, {"error": "segments must be a list"}
+        if len(segments) > MAX_BATCH:
+            return 400, {"error": f"at most {MAX_BATCH} segments per call"}
+
+        with self.lock:
+            project = self._project(project_id)
+            if not project.jobs:
+                # Matches the real server: `batch_segments` 400s a project
+                # with no jobs at all, before it ever looks at an entry.
+                return 400, {"error": "Project has no jobs"}
+
+            created = 0
+            updated = 0
+            skipped: list[dict] = []
+            changed = False
+
+            for entry in segments:
+                if not isinstance(entry, dict):
+                    # Real shape: {"reason": "not an object"}, no "key" at
+                    # all -- there's nothing to report a key from.
+                    skipped.append({"reason": "not an object"})
+                    continue
+                key = entry.get("key")
+                # Match the real server's `(entry.get('source_text') or
+                # '').strip()`: a whitespace-only source_text is skipped just
+                # like a missing one, not accepted as real content.
+                source_text = (entry.get("source_text") or "").strip()
+                if not source_text or not key:
+                    skipped.append({"key": key, "reason": "source_text and key required"})
+                    continue
+
+                context = entry.get("context")
+                target_languages = set(entry.get("target_languages") or project.jobs)
+                existing = project.segments.get(key)
+
+                if existing is None:
+                    # A brand-new key creates one TranslationUnit PER target
+                    # language (one per job), the same as the real server's
+                    # `for lang in target_languages: ... create_dynamic_string`
+                    # loop -- so it counts as `len(target_languages)` created,
+                    # not one per key.
+                    seg = Segment(
+                        key=key,
+                        source_text=source_text,
+                        context=context,
+                        target_languages=set(target_languages),
+                    )
+                    project.segments[key] = seg
+                    created += len(target_languages)
+                    changed = True
+                    continue
+
+                # An already-known key: languages it didn't reach before are
+                # newly created TUs, languages it already had are updated
+                # ones -- again per language, not once for the whole key.
+                new_languages = target_languages - existing.target_languages
+                old_languages = target_languages & existing.target_languages
+                created += len(new_languages)
+                updated += len(old_languages)
+                if new_languages:
+                    existing.target_languages |= new_languages
+                    changed = True
+                if existing.source_text != source_text:
+                    existing.source_text = source_text
+                    existing.translations.clear()  # source edit clears translations
+                    changed = True
+                if context is not None and existing.context != context:
+                    existing.context = context
+                    changed = True
+
+            version = project.bump() if changed else project.version
+            return 200, {
+                "created": created,
+                "updated": updated,
+                "skipped": skipped,
+                "translation_version": version,
+            }
+
+    def handle_export(self, project_id: str, query: dict) -> tuple[int, dict]:
+        if "language" not in query:
+            return 400, {"error": "language is required"}
+        language = query["language"][0]
+        status = query.get("status", ["all"])[0]
+        since_raw = query.get("since_version")
+        since_version: int | None = None
+        if since_raw:
+            try:
+                since_version = int(since_raw[0])
+            except ValueError:
+                # Matches the real server: `since_version must be an
+                # integer` is a 400, not an uncaught ValueError turning into
+                # a 500 from deep inside the handler.
+                return 400, {"error": "since_version must be an integer"}
+
+        with self.lock:
+            project = self._project(project_id)
+
+            # The real server (see /tmp/strings_staging.py export_translations)
+            # checks "is the caller already caught up" BEFORE it even looks
+            # for a job on this language: `if since_version_int is not None
+            # and since_version_int >= project.translation_version` returns
+            # `unchanged` immediately. Only once that's ruled out does it
+            # resolve jobs and 404 if none matches. So a locale whose job was
+            # removed still answers `200 unchanged` for as long as nothing
+            # else has moved the project version -- it only 404s once the
+            # version has actually advanced past the caller's cursor.
+            if since_version is not None and since_version >= project.version:
+                return 200, {
+                    "language": language,
+                    "status": status,
+                    "translation_version": project.version,
+                    "translations": {},
+                    "unchanged": True,
+                }
+
+            if language not in project.jobs:
+                return 404, {"error": f"No job for target language {language}"}
+
+            if since_version is None:
+                translations = {}
+                for key, seg in project.segments.items():
+                    if language not in seg.target_languages:
+                        continue
+                    tr = seg.translations.get(language)
+                    if tr and _status_matches(tr.status, status):
+                        translations[key] = tr.text
+                return 200, {
+                    "language": language,
+                    "status": status,
+                    "translation_version": project.version,
+                    "translations": translations,
+                }
+
+            # Every other case falls through to a delta envelope below, even
+            # when it turns out to carry nothing for this language --
+            # batch_segments bumps `updated_count` (and the version) on
+            # every existing key unconditionally, including a no-op
+            # re-push, and any change in a language this caller doesn't pull
+            # still bumps the same project-wide counter. Collapsing "nothing
+            # to report" into `unchanged` here would hide that shape entirely.
+            translations = {}
+            removed: list[str] = []
+            not_ready: list[str] = []
+            for key, seg in project.segments.items():
+                relevant = [
+                    e for e in seg.events if e[0] > since_version and e[1] in (None, language)
+                ]
+                if not relevant:
+                    continue
+                if relevant[-1][2] == "removed":
+                    removed.append(key)
+                    continue
+                if language not in seg.target_languages:
+                    # touched historically but no longer targets this
+                    # language and wasn't tombstoned as such: treat as
+                    # not-ours any more, nothing to report.
+                    continue
+                tr = seg.translations.get(language)
+                if tr and _status_matches(tr.status, status):
+                    translations[key] = tr.text
+                else:
+                    not_ready.append(key)
+
+            return 200, {
+                "language": language,
+                "status": status,
+                "translation_version": project.version,
+                "translations": translations,
+                "delta": True,
+                "removed": sorted(removed),
+                "not_ready": sorted(not_ready),
+            }
+
+
+def _status_matches(actual: str, requested: str) -> bool:
+    if requested == "all":
+        return True
+    return actual == requested
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: _Server
+
+    def log_message(self, format: str, *args) -> None:  # noqa: A002 - stdlib signature
+        pass  # keep test output clean; nothing here is evidence
+
+    def _send_json(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _check_auth(self) -> bool:
+        expected = f"Api-Key {self.server.state.api_key}"
+        return self.headers.get("Authorization") == expected
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib method name
+        parsed = urlparse(self.path)
+        parts = parsed.path.strip("/").split("/")
+        # ["api", "v1", "strings", "<project_id>", "segments", "batch"]
+        if len(parts) != 6 or parts[:3] != ["api", "v1", "strings"] or parts[4:] != [
+            "segments",
+            "batch",
+        ]:
+            self._send_json(404, {"error": "not found"})
+            return
+        if not self._check_auth():
+            self._send_json(401, {"error": "invalid or missing API key"})
+            return
+        project_id = parts[3]
+        length = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except json.JSONDecodeError:
+            self._send_json(400, {"error": "invalid JSON"})
+            return
+        self.server.request_log.append(("POST", self.path, body))
+        status, payload = self.server.state.handle_push(project_id, body)
+        self._send_json(status, payload)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib method name
+        parsed = urlparse(self.path)
+        parts = parsed.path.strip("/").split("/")
+        # ["api", "v1", "strings", "<project_id>", "export"]
+        if len(parts) != 5 or parts[:3] != ["api", "v1", "strings"] or parts[4] != "export":
+            self._send_json(404, {"error": "not found"})
+            return
+        if not self._check_auth():
+            self._send_json(401, {"error": "invalid or missing API key"})
+            return
+        project_id = parts[3]
+        query = parse_qs(parsed.query)
+        self.server.request_log.append(("GET", self.path, None))
+        status, payload = self.server.state.handle_export(project_id, query)
+        self._send_json(status, payload)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address: tuple[str, int], state: FakeTaiaState) -> None:
+        super().__init__(address, _Handler)
+        self.state = state
+        # every request the server received: (method, path-with-query, body-or-None)
+        self.request_log: list[tuple[str, str, dict | None]] = []
+
+
+class FakeTaia:
+    """Runs the fake server in a background thread; `.base_url` for the client."""
+
+    def __init__(self, api_key: str = "test-api-key") -> None:
+        self.state = FakeTaiaState(api_key=api_key)
+        self._server = _Server(("127.0.0.1", 0), self.state)
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+    @property
+    def request_log(self) -> list[tuple[str, str, dict | None]]:
+        """Every request the server has received, in order: (method, path, body)."""
+        return self._server.request_log
+
+    @property
+    def request_paths(self) -> list[str]:
+        """Every path (with query string) the server has received, in order."""
+        return [path for _, path, _ in self._server.request_log]
+
+    # convenience passthroughs onto the state
+    def add_job(self, *a, **kw):
+        self.state.add_job(*a, **kw)
+
+    def set_translation(self, *a, **kw):
+        self.state.set_translation(*a, **kw)
+
+    def approve(self, *a, **kw):
+        self.state.approve(*a, **kw)
+
+    def reopen(self, *a, **kw):
+        self.state.reopen(*a, **kw)
+
+    def orphan_translation_unit(self, *a, **kw):
+        self.state.orphan_translation_unit(*a, **kw)
+
+    def hard_delete(self, *a, **kw):
+        self.state.hard_delete(*a, **kw)
+
+    def current_version(self, *a, **kw):
+        return self.state.current_version(*a, **kw)
