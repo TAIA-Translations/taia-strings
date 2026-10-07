@@ -1,0 +1,14 @@
+# Self-contained on purpose: this repo is meant to be readable by a
+# customer, so it does not `include:` Taia's shared CI templates.
+
+image: python:3.12-slim
+
+stages:
+  - test
+
+test:
+  stage: test
+  script:
+    - pip install --quiet -e '.[dev]'
+    - ruff check .
+    - pytest -q

@@ -1,0 +1,144 @@
+# taia-strings isn't published yet and its own repo (taia-team/taia-strings)
+# is private, so it can't be `include:`d from yours -- GitLab would need your
+# project to have access to ours, and it doesn't. Copy this file into your
+# own repo instead (e.g. `ci/taia-strings-pull.gitlab-ci.yml`) and extend the
+# job from there:
+#
+#   include:
+#     - local: 'ci/taia-strings-pull.gitlab-ci.yml'
+#
+#   pull-strings:
+#     extends: .taia-strings-pull
+#
+# Required CI/CD variables (Settings > CI/CD > Variables, masked):
+#   TAIA_API_KEY            - your Taia API key
+#   TAIA_PROJECT_ID         - your Taia project id
+#   TAIA_STRINGS_INSTALL_TOKEN - a token with READ access to the (private)
+#                             taia-team/taia-strings repo, so `pip install`
+#                             can fetch it -- a plain `git+https://gitlab.com/...`
+#                             URL 401s without one. Ask Taia for a deploy
+#                             token, or use your own personal access token if
+#                             you're a member of taia-team. Not needed once
+#                             the package is published to PyPI.
+#   TAIA_STRINGS_PUSH_TOKEN - a token with push access to THIS (your) repo,
+#                             used to commit the pulled translations and open
+#                             the MR (a GitLab project access token or
+#                             personal access token with `write_repository`
+#                             AND `api` scope -- without `api` the merge-request
+#                             request below fails loudly instead of silently,
+#                             see --fail-with-body)
+#
+# This job never passes --locale, so it relies entirely on `locales` being
+# set in your repo's taia-strings.toml. Without that, `pull` refuses
+# immediately with a config error rather than silently pulling nothing --
+# set `locales` before you rely on this template.
+#
+# GitLab only masks a CI/CD variable's own literal value, not anything
+# derived from it: the base64 blob built for the Authorization header below
+# is NOT masked, so don't add `set -x` to this script, or a bad/expired
+# token's encoded form ends up sitting in the job log in plain sight.
+
+.taia-strings-pull:
+  image: python:3.12-slim
+  variables:
+    # A new branch can't be pushed from GitLab's default shallow clone (git
+    # complains it can't find the ref it's branching from). Fetch full
+    # history for THIS job only, not every job in your pipeline.
+    GIT_DEPTH: 0
+  rules:
+    # Scheduled only. This job writes to the repo (a commit + an MR), so it
+    # must not run on every push; give it its own pipeline schedule instead.
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  before_script:
+    # python:3.12-slim ships neither git nor curl, and this job needs both:
+    # git to commit the pulled translations, curl to open the merge request,
+    # and pip needs git too while the package installs from a git URL.
+    # Verified against the image, not assumed.
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git curl ca-certificates
+  script:
+    # taia-strings is not on PyPI yet, so install it straight from its (private)
+    # repo, authenticated with a read-only token. Swap this for
+    # `pip install taia-strings` once it's published, and drop
+    # TAIA_STRINGS_INSTALL_TOKEN entirely.
+    - pip install --quiet "git+https://oauth2:${TAIA_STRINGS_INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@master"
+    # There is no `/gate` endpoint on the Strings API: nothing on the server
+    # tells a delta consumer "this is what's mergeable right now" except the
+    # `status` filter on export. So this job asks for `status=approved`
+    # itself (the CLI's default without --preview) and treats that as the
+    # merge gate. If the API ever grows a real gate endpoint, this is the
+    # comment to come back and delete.
+    # Write the report OUTSIDE the repo. A file inside it would itself make
+    # `git status` dirty on every run, and this job would then commit and open
+    # a merge request every night whether any translation moved or not.
+    - taia-strings pull --json > /tmp/taia-strings-pull.json
+    - cat /tmp/taia-strings-pull.json
+    - |
+      # Gate the commit on i18n ALONE, never on .taia-strings/state.json too.
+      # The cursor changes on almost every run: `batch_segments` bumps the
+      # shared translation_version on every existing key unconditionally
+      # (even a no-op re-push), and any change in a language THIS repo
+      # doesn't pull still bumps the same counter, so `pull` gets back a
+      # delta with nothing in it for us but a new translation_version to
+      # save. Gating on both paths opens an MR most nights with nothing in
+      # it but a changed integer.
+      #
+      # ${TAIA_STRINGS_DIR:-.}/i18n, not a hardcoded "i18n": --dir /
+      # TAIA_STRINGS_DIR is a documented setting, and a customer whose site
+      # lives in a subdirectory would otherwise get a green job that quietly
+      # throws every pull away.
+      I18N_PATH="${TAIA_STRINGS_DIR:-.}/i18n"
+      if [ -n "$(git status --porcelain -- "$I18N_PATH")" ]; then
+        git config user.email "ci@taia.io"
+        git config user.name "taia-strings-bot"
+        # $CI_JOB_ID, not $CI_PIPELINE_ID: retrying a failed job re-runs
+        # inside the SAME pipeline, so a pipeline-scoped branch name would
+        # collide with the branch (and its still-open MR) the first attempt
+        # already pushed.
+        BRANCH="taia-strings-pull-$CI_JOB_ID"
+        git checkout -b "$BRANCH"
+        # Still stage the cursor alongside a real change, so it rides along
+        # in the same commit -- but .taia-strings may not exist yet (a
+        # payload with no translation_version never creates it), and `git
+        # add` on a path that doesn't exist fails the job.
+        git add "$I18N_PATH"
+        if [ -d "${TAIA_STRINGS_DIR:-.}/.taia-strings" ]; then
+          git add "${TAIA_STRINGS_DIR:-.}/.taia-strings"
+        fi
+        git commit -m "chore(i18n): pull translations from Taia"
+        # Never put the token in the URL: git echoes the URL back verbatim in
+        # its own authentication-failure message, so a bad/expired token
+        # would print itself straight into the job log. An extraHeader
+        # carries the same Basic-auth credential without appearing there.
+        AUTH_HEADER="Authorization: Basic $(printf 'oauth2:%s' "${TAIA_STRINGS_PUSH_TOKEN}" | base64 -w0)"
+        git -c http.extraHeader="${AUTH_HEADER}" \
+          push "https://${CI_SERVER_HOST}/${CI_PROJECT_PATH}.git" "$BRANCH"
+        # --fail-with-body: a bare curl (or plain --fail, which discards the
+        # body) exits 0 on a 403, so a token missing the `api` scope would
+        # leave a pushed branch, no merge request, and a green job.
+        # --data-urlencode for the title: it's free text and a customer's
+        # own commit-message convention could easily put a "&" or "=" in it.
+        curl --fail-with-body --request POST \
+          --header "PRIVATE-TOKEN: ${TAIA_STRINGS_PUSH_TOKEN}" \
+          --data "source_branch=$BRANCH" \
+          --data "target_branch=$CI_DEFAULT_BRANCH" \
+          --data-urlencode "title=chore(i18n): pull translations from Taia" \
+          --data "remove_source_branch=true" \
+          "https://${CI_SERVER_HOST}/api/v4/projects/${CI_PROJECT_ID}/merge_requests"
+      else
+        echo "Nothing changed."
+      fi
+
+# A delta pull is not a substitute for a full sync: a hard delete in Taia
+# leaves no row to stamp a version onto, so it reaches neither `removed` nor
+# `not_ready` in an export response, and a delta-only consumer never learns
+# about it (see README > "Things that will bite you"). Schedule a SEPARATE
+# weekly pipeline that runs the same job with `--full` added to the script
+# line above, on its own schedule, in addition to the frequent delta one.
+#
+# Be precise about what that weekly `--full` run actually does: it
+# re-downloads everything and repairs a cursor that's gone bad (a corrupt
+# state file, say). It does NOT remove a key that was deleted in Taia --
+# there is currently no way for this tool to do that at all (it's a filed
+# follow-up, not something --full quietly handles). Don't promise your team
+# a cleanup that isn't happening.

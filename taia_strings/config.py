@@ -1,0 +1,101 @@
+"""Config resolution: flag > env var > `taia-strings.toml` > default.
+
+Each source is checked in that order per field; a flag on the command line
+always wins even if the TOML file or an env var also set it.
+"""
+
+from __future__ import annotations
+
+import sys
+import tomllib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .api import DEFAULT_BASE_URL
+from .errors import ConfigError
+
+TOML_FILENAME = "taia-strings.toml"
+
+
+@dataclass(frozen=True)
+class Config:
+    api_key: str
+    project_id: str
+    base_url: str
+    dir: str
+    source_locale: str
+    locales: tuple[str, ...]
+    locale_map: dict[str, str] = field(default_factory=dict)
+
+
+def _load_toml(cwd: Path) -> dict[str, Any]:
+    toml_path = cwd / TOML_FILENAME
+    if not toml_path.is_file():
+        return {}
+    with toml_path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def resolve_config(args: Any, env: dict[str, str]) -> Config:
+    """Build a `Config` from an argparse namespace and `os.environ`.
+
+    `args` only needs to carry the attributes this function reads (all the
+    global flags); command-specific flags live elsewhere.
+    """
+    # The TOML file lives in the working directory, not in `--dir`/`TAIA_STRINGS_DIR`
+    # (which is the repo root holding `i18n/`, a separate concept, per the spec).
+    toml_data = _load_toml(Path("."))
+
+    flag_or_env_key = getattr(args, "api_key", None) or env.get("TAIA_API_KEY")
+    api_key = flag_or_env_key or toml_data.get("api_key")
+    if not api_key:
+        raise ConfigError("Missing API key: pass --api-key or set TAIA_API_KEY")
+    if not flag_or_env_key and toml_data.get("api_key"):
+        # Read, but flagged: a key in git is a leak waiting to happen. Only
+        # fires when the TOML value is the one actually in use, not just
+        # because the file happens to carry one alongside a flag/env override.
+        print(
+            f"warning: api_key found in {TOML_FILENAME}; put it in a CI variable, not in git",
+            file=sys.stderr,
+        )
+
+    project_id = (
+        getattr(args, "project", None)
+        or env.get("TAIA_PROJECT_ID")
+        or toml_data.get("project_id")
+    )
+    if not project_id:
+        raise ConfigError(
+            "Missing project id: pass --project or set TAIA_PROJECT_ID"
+        )
+
+    base_url = (
+        getattr(args, "base_url", None)
+        or env.get("TAIA_BASE_URL")
+        or toml_data.get("base_url")
+        or DEFAULT_BASE_URL
+    )
+
+    dir_ = getattr(args, "dir", None) or env.get("TAIA_STRINGS_DIR") or "."
+
+    source_locale = (
+        getattr(args, "source_locale", None)
+        or toml_data.get("source_locale")
+        or "en"
+    )
+
+    locales_arg = getattr(args, "locale", None) or None
+    locales = tuple(locales_arg) if locales_arg else tuple(toml_data.get("locales") or ())
+
+    locale_map = dict(toml_data.get("locale_map") or {})
+
+    return Config(
+        api_key=api_key,
+        project_id=project_id,
+        base_url=base_url,
+        dir=dir_,
+        source_locale=source_locale,
+        locales=locales,
+        locale_map=locale_map,
+    )

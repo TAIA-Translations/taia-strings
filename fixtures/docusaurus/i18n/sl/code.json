@@ -1,0 +1,15 @@
+{
+  "homepage.title": {
+    "message": "Prevedi karkoli",
+    "description": "Hero heading"
+  },
+  "nav.pricing": {
+    "message": "Cenik"
+  },
+  "nav.docs": {
+    "message": "Docs"
+  },
+  "cta.getStarted": {
+    "message": "Začni"
+  }
+}
