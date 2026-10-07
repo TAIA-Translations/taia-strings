@@ -29,10 +29,7 @@ def run(args: Namespace, config: Config) -> int:
     for locale in locales:
         language = config.locale_map.get(locale, locale)
         cursor = state.get_cursor(config.project_id, locale)
-        preview_keys = state.get_preview_keys(config.project_id, locale)
-        if preview_keys:
-            next_pull = f"full export (reconciling {len(preview_keys)} --preview key(s))"
-        elif cursor is None:
+        if cursor is None:
             next_pull = "full export"
         else:
             next_pull = f"delta since {cursor}"
@@ -41,7 +38,6 @@ def run(args: Namespace, config: Config) -> int:
                 "locale": locale,
                 "language": language,
                 "cursor": cursor,
-                "preview_keys": preview_keys,
                 "next_pull": next_pull,
             }
         )

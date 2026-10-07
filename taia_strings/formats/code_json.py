@@ -117,16 +117,12 @@ def write_translations(
     root: str | Path,
     locale: str,
     translations: dict[str, str],
-    removed: list[str] | None = None,
 ) -> None:
     """Merge `translations` into `i18n/<locale>/code.json` and write atomically.
 
     Existing sibling fields (`description` and anything else) on a key are
-    preserved. Keys not mentioned in `translations` or `removed` are left
-    exactly alone. Keys in `removed` are deleted outright -- the only caller
-    that ever passes one is `pull`'s reconciliation of a locale's own prior
-    `--preview` keys (see `commands/pull.py`); nothing else in this tool
-    deletes a key.
+    preserved. Keys not mentioned in `translations` are left exactly alone:
+    this tool only ever adds and overwrites, it never deletes a key.
     """
     path = code_json_path(root, locale)
     raw = _load_raw(path)
@@ -153,9 +149,6 @@ def write_translations(
             f"or non-string value",
             file=sys.stderr,
         )
-
-    for key in removed or []:
-        raw.pop(key, None)
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.tmp"

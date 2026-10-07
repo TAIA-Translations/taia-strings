@@ -40,25 +40,13 @@ def test_saved_file_is_schema_version_2_and_keyed_by_projects_then_locale(tmp_pa
     assert raw["projects"][PROJECT_ID]["sl"]["cursor"] == 7
 
 
-def test_preview_keys_accumulate_and_can_be_cleared(tmp_path):
-    store = StateStore(tmp_path)
-    store.add_preview_keys(PROJECT_ID, "sl", ["a.key", "b.key"])
-    store.add_preview_keys(PROJECT_ID, "sl", ["b.key", "c.key"])  # overlapping, no duplicates
-    assert store.get_preview_keys(PROJECT_ID, "sl") == ["a.key", "b.key", "c.key"]
-
-    store.clear_preview_keys(PROJECT_ID, "sl")
-    assert store.get_preview_keys(PROJECT_ID, "sl") == []
-
-
 def test_two_locales_are_independent_even_with_the_same_project(tmp_path):
     store = StateStore(tmp_path)
     store.set_cursor(PROJECT_ID, "pt-BR", 10)
-    store.add_preview_keys(PROJECT_ID, "pt-BR", ["only.pt-br"])
     store.save()
 
     reloaded = StateStore(tmp_path)
     assert reloaded.get_cursor(PROJECT_ID, "pt-PT") is None
-    assert reloaded.get_preview_keys(PROJECT_ID, "pt-PT") == []
     assert reloaded.get_cursor(PROJECT_ID, "pt-BR") == 10
 
 
@@ -101,13 +89,11 @@ def test_corrupt_json_is_discarded_with_a_warning(tmp_path, capsys):
     assert "warning" in capsys.readouterr().err.lower()
 
 
-def test_non_integer_cursor_is_discarded_with_a_warning_but_preview_keys_survive(
-    tmp_path, capsys
-):
+def test_non_integer_cursor_is_discarded_with_a_warning(tmp_path, capsys):
     """A hand-edited `{"sl": "abc"}` would send `since_version=abc` straight
     to the server, which 400s, instead of the graceful full-download
-    recovery a corrupt file gets. Only the bad cursor is dropped; everything
-    else in the file (including that locale's own preview_keys) is kept.
+    recovery a corrupt file gets. Only the bad cursor is dropped; the other
+    locales' cursors in the same file are kept.
     """
     state_dir = tmp_path / ".taia-strings"
     state_dir.mkdir(parents=True)
@@ -116,7 +102,7 @@ def test_non_integer_cursor_is_discarded_with_a_warning_but_preview_keys_survive
             {
                 "version": 2,
                 "projects": {
-                    PROJECT_ID: {"sl": {"cursor": "abc", "preview_keys": ["draft.key"]}}
+                    PROJECT_ID: {"sl": {"cursor": "abc"}, "de": {"cursor": 5}}
                 },
             }
         ),
@@ -126,7 +112,7 @@ def test_non_integer_cursor_is_discarded_with_a_warning_but_preview_keys_survive
     store = StateStore(tmp_path)
 
     assert store.get_cursor(PROJECT_ID, "sl") is None
-    assert store.get_preview_keys(PROJECT_ID, "sl") == ["draft.key"]
+    assert store.get_cursor(PROJECT_ID, "de") == 5
     assert "warning" in capsys.readouterr().err.lower()
 
 

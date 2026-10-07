@@ -110,18 +110,25 @@ That's expected: don't read an empty result as a broken CLI.
 
 Pass `--preview` to see everything regardless of review state (`status=all` under the hood,
 never `status=draft`; asking for drafts only would hide every already-approved string from a
-preview). A preview pull never advances the stored cursor, so an unapproved string you saw in
-a preview doesn't get silently skipped by a later real pull once it's actually approved.
+preview). A preview pull always downloads everything and never advances the stored cursor,
+so it shows every draft even right after a plain pull, and an unapproved string you saw in a
+preview doesn't get silently skipped by a later real pull once it's actually approved.
 
-**`--preview` writes the exact same file a plain pull does** -- there's no separate preview
-copy. That's deliberate (it's what lets a preview branch build render the string at all), but
-it does mean an unapproved string can end up sitting in your production `code.json`. A plain
-pull afterwards cleans this up automatically: it remembers which keys the last `--preview` pull
-wrote, and the next plain pull removes any of them that never got approved, printing which ones
-and why. You don't have to do anything for that to happen. Still, since `--preview` writes into
-your working tree, it's more comfortable run somewhere you can throw away without thinking
-about it -- its own checkout, or a branch you're not also editing by hand -- rather than because
-leaving it uncleaned would be dangerous.
+**`--preview` writes the exact same file a plain pull does, and nothing ever takes it out
+again.** There's no separate preview copy. That's deliberate (it's what lets a preview branch
+build render the string at all), but it means unapproved text written by a preview stays in
+that `code.json` until you remove it: a later plain pull does not clean it up. It also
+overwrites approved text with whatever is in progress: if a translator is reworking a
+delivered string, the preview writes the unfinished edit over the live one, and a plain pull
+won't put the approved version back until the edit is approved again. The CLI tells you how
+many keys a preview wrote and names the first few. So run `--preview` somewhere you can throw
+away, its own checkout or a branch you never merge, and never in the checkout your production
+site builds from.
+
+Why it doesn't clean up after itself: an approved export simply leaves out a string that isn't
+approved right now, and that includes a string that *was* approved and delivered and that a
+translator has since reopened. Any automatic clean-up would delete those live translations
+from your site. So the tool only ever adds and overwrites.
 
 Each locale is fetched and applied independently. If one locale's job doesn't exist yet (a
 404), its local file is corrupt, or anything else about it fails, the others still run; the
@@ -137,9 +144,8 @@ the real server that only happens because of a row anomaly (a translated string 
 translation value behind it at all), never because someone confirmed the key is actually gone.
 The CLI keeps whatever you already have and prints a warning instead.
 
-**Deleting a key that was deleted in Taia is not supported yet.** The only deletion this tool
-ever performs locally is the `--preview` cleanup described above, and that only ever removes a
-key the CLI itself wrote. There's no way, today, to have a hard delete in Taia remove the
+**Deleting a key that was deleted in Taia is not supported yet.** This tool never deletes a
+key from your files, under any flag. There's no way, today, to have a hard delete in Taia remove the
 matching key from your `code.json` -- that's a filed follow-up, not something `--full` quietly
 handles. If you need a string gone from your site, delete it from `code.json` yourself for now.
 

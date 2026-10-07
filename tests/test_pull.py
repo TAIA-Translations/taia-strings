@@ -1,7 +1,7 @@
 """`taia-strings pull`: --preview, the per-locale cursor, removed/not_ready,
 unchanged, the hard-delete hole, cursor-only-advances-on-success, per-locale
-isolation, corrupt state recovery, --dry-run and --json, and the --preview
-production-file reconciliation (section B).
+isolation, corrupt state recovery, --dry-run and --json, and --preview never
+deleting anything (section 20).
 """
 
 from __future__ import annotations
@@ -523,67 +523,71 @@ def test_preview_pull_leaves_the_stored_cursor_untouched(
 
     # A later plain pull must still see draft.key change once it moves,
     # because --preview never advanced the cursor a plain pull relies on.
-    fake_taia.approve(PROJECT_ID, "draft.key", "sl")
+    # Approved with different text, so the assertion can only pass if the
+    # plain pull actually saw the change.
+    fake_taia.set_translation(PROJECT_ID, "draft.key", "sl", "Odobren osnutek", status="approved")
     r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
     assert r.exit_code == 0
-    assert _read(_sl_file(repo_dir))["draft.key"]["message"] == "Osnutek"
+    assert _read(_sl_file(repo_dir))["draft.key"]["message"] == "Odobren osnutek"
 
 
-# -- 20. section B: --preview must not permanently poison the production file
+# -- 20. --preview never deletes anything, now or later (Q-80, taia-ops #318)
 
 
-def test_preview_written_draft_key_is_removed_by_a_later_plain_pull(
+def test_plain_pull_never_removes_a_preview_written_draft(
     base_env, repo_dir, run_cli, fake_taia
 ):
-    """The exact failure a round-2 review reproduced end to end: --preview
-    writes a draft string into the SAME file a plain pull writes, and a
-    plain pull can never overwrite or remove it on its own -- `status=approved`
-    simply omits an unapproved key, so the unapproved text used to stay in
-    the production file permanently. A plain pull must now reconcile it.
+    """Decided: the tool only adds and overwrites. A draft that --preview
+    wrote stays in the file after a later plain pull; removing it is the
+    operator's job, which the preview's own warning says.
     """
     fake_taia.add_job(PROJECT_ID, "sl")
     fake_taia.set_translation(PROJECT_ID, "approved.key", "sl", "Odobreno", status="approved")
-
-    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)  # a real cursor first
+    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
     assert r.exit_code == 0
 
     fake_taia.set_translation(PROJECT_ID, "draft.key", "sl", "Osnutek", status="draft")
-
     r = run_cli(["pull", "--locale", "sl", "--preview", "--json"], base_env)
     assert r.exit_code == 0
-    assert _read(_sl_file(repo_dir))["draft.key"]["message"] == "Osnutek"
 
-    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
-    assert r.exit_code == 0
-    payload = r.json()["sl"]
-    assert payload["deleted"] == ["draft.key"]
-    assert "written by --preview, not approved" in r.stderr
-
-    data = _read(_sl_file(repo_dir))
-    assert "draft.key" not in data
-    assert data["approved.key"]["message"] == "Odobreno"
+    for flags in ([], ["--full"]):
+        r = run_cli(["pull", "--locale", "sl", "--json", *flags], base_env)
+        assert r.exit_code == 0
+        assert "deleted" not in r.json()["sl"]
+        data = _read(_sl_file(repo_dir))
+        assert data["draft.key"]["message"] == "Osnutek"
+        assert data["approved.key"]["message"] == "Odobreno"
 
 
-def test_plain_pull_keeps_a_preview_written_key_once_it_is_approved(
+def test_preview_then_reopen_never_deletes_a_delivered_translation(
     base_env, repo_dir, run_cli, fake_taia
 ):
+    """The round-3 defect, end to end: an approved string is delivered, a
+    preview runs, a translator reopens the string in the editor (the server
+    marks it draft, so it drops out of the approved export), and tonight's
+    plain pull used to delete it from the customer's site.
+    """
     fake_taia.add_job(PROJECT_ID, "sl")
-    fake_taia.set_translation(PROJECT_ID, "draft.key", "sl", "Osnutek", status="draft")
-
-    r = run_cli(["pull", "--locale", "sl", "--preview", "--json"], base_env)
-    assert r.exit_code == 0
-    assert _read(_sl_file(repo_dir))["draft.key"]["message"] == "Osnutek"
-
-    fake_taia.approve(PROJECT_ID, "draft.key", "sl")
-
+    fake_taia.set_translation(PROJECT_ID, "live.key", "sl", "Dostavljeno", status="approved")
     r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
     assert r.exit_code == 0
-    payload = r.json()["sl"]
-    assert payload["deleted"] == []
-    assert _read(_sl_file(repo_dir))["draft.key"]["message"] == "Osnutek"
+    assert _read(_sl_file(repo_dir))["live.key"]["message"] == "Dostavljeno"
+
+    # --full spells out what --preview now does anyway; on the old code it
+    # is what made the preview record live.key instead of answering
+    # `unchanged` off the plain pull's cursor.
+    r = run_cli(["pull", "--locale", "sl", "--preview", "--full", "--json"], base_env)
+    assert r.exit_code == 0
+
+    fake_taia.reopen(PROJECT_ID, "live.key", "sl")
+
+    for flags in ([], ["--full"]):
+        r = run_cli(["pull", "--locale", "sl", "--json", *flags], base_env)
+        assert r.exit_code == 0
+        assert "live.key" in _read(_sl_file(repo_dir))
 
 
-def test_preview_cleanup_never_removes_a_hand_written_key(
+def test_preview_and_plain_pull_never_remove_a_hand_written_key(
     base_env, repo_dir, run_cli, fake_taia
 ):
     fake_taia.add_job(PROJECT_ID, "sl")
@@ -596,33 +600,96 @@ def test_preview_cleanup_never_removes_a_hand_written_key(
 
     r = run_cli(["pull", "--locale", "sl", "--preview", "--json"], base_env)
     assert r.exit_code == 0
-
     r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
     assert r.exit_code == 0
 
-    data = _read(path)
-    assert data["hand.written.key"]["message"] == "Written by a person, not the CLI"
-    # draft.key never got approved, so it's the one that goes.
-    assert "draft.key" not in data
+    assert _read(path)["hand.written.key"]["message"] == "Written by a person, not the CLI"
 
 
-def test_preview_reconciliation_forces_a_full_export_even_with_full_not_passed(
+def test_preview_ignores_the_cursor_a_plain_pull_saved(
     base_env, repo_dir, run_cli, fake_taia
 ):
-    """A plain pull reconciling pending --preview keys must ask for a full
-    export regardless of the stored cursor: a delta can't tell it whether a
-    draft key it wrote earlier has since been approved or dropped.
+    """If --preview sent the plain pull's cursor, the server would answer
+    `unchanged` whenever a plain pull ran after the last change in Taia,
+    which with a nightly CI pull is most of the time, and the preview would
+    show no drafts at all.
     """
     fake_taia.add_job(PROJECT_ID, "sl")
-    fake_taia.set_translation(PROJECT_ID, "approved.key", "sl", "Odobreno", status="approved")
-    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)  # a real, non-zero cursor
-    assert r.exit_code == 0
-
     fake_taia.set_translation(PROJECT_ID, "draft.key", "sl", "Osnutek", status="draft")
+    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)  # cursor now at the latest version
+    assert r.exit_code == 0
+    assert "draft.key" not in _read(_sl_file(repo_dir))
+
     r = run_cli(["pull", "--locale", "sl", "--preview", "--json"], base_env)
     assert r.exit_code == 0
-
-    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)  # no --full passed
-    assert r.exit_code == 0
+    assert r.json()["sl"].get("unchanged") is not True
+    assert _read(_sl_file(repo_dir))["draft.key"]["message"] == "Osnutek"
     export_requests = [p for _, p, _ in fake_taia.request_log if "export" in p]
     assert "since_version" not in export_requests[-1]
+
+
+def test_preview_prints_every_key_it_wrote_and_leaves_state_alone(
+    base_env, repo_dir, run_cli, fake_taia
+):
+    fake_taia.add_job(PROJECT_ID, "sl")
+    fake_taia.set_translation(PROJECT_ID, "a.key", "sl", "A", status="approved")
+    fake_taia.set_translation(PROJECT_ID, "b.key", "sl", "B", status="draft")
+
+    r = run_cli(["pull", "--locale", "sl", "--preview"], base_env)
+    assert r.exit_code == 0
+    assert "--preview wrote 2 key(s)" in r.stderr
+    assert "'a.key', 'b.key'" in r.stderr
+    assert "will not remove them" in r.stderr
+    assert not _state_path(repo_dir).exists()
+
+
+def test_preview_warning_names_the_first_keys_and_counts_the_rest(
+    base_env, repo_dir, run_cli, fake_taia
+):
+    fake_taia.add_job(PROJECT_ID, "sl")
+    for i in range(25):
+        fake_taia.set_translation(PROJECT_ID, f"k{i:02d}", "sl", f"T{i}", status="draft")
+
+    r = run_cli(["pull", "--locale", "sl", "--preview"], base_env)
+    assert r.exit_code == 0
+    assert "--preview wrote 25 key(s)" in r.stderr
+    assert "'k19'" in r.stderr
+    assert "'k20'" not in r.stderr
+    assert "and 5 more" in r.stderr
+
+
+def test_preview_dry_run_writes_nothing(base_env, repo_dir, run_cli, fake_taia):
+    fake_taia.add_job(PROJECT_ID, "sl")
+    fake_taia.set_translation(PROJECT_ID, "draft.key", "sl", "Osnutek", status="draft")
+    before = _sl_file(repo_dir).read_text(encoding="utf-8")
+
+    r = run_cli(["pull", "--locale", "sl", "--preview", "--dry-run", "--json"], base_env)
+    assert r.exit_code == 0
+    assert r.json()["sl"]["written"] == 1
+    assert _sl_file(repo_dir).read_text(encoding="utf-8") == before
+    assert not _state_path(repo_dir).exists()
+
+
+def test_old_state_file_with_preview_keys_deletes_nothing(
+    base_env, repo_dir, run_cli, fake_taia
+):
+    """A state.json written by the earlier design still carries
+    `preview_keys`. It must load, keep its cursor, and never trigger a
+    deletion of the keys it names.
+    """
+    fake_taia.add_job(PROJECT_ID, "sl")
+    fake_taia.set_translation(PROJECT_ID, "live.key", "sl", "Dostavljeno", status="approved")
+    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
+    assert r.exit_code == 0
+    cursor = _cursor(repo_dir, "sl")
+
+    raw = _read(_state_path(repo_dir))
+    raw["projects"][PROJECT_ID]["sl"]["preview_keys"] = ["live.key"]
+    _state_path(repo_dir).write_text(json.dumps(raw), encoding="utf-8")
+    fake_taia.reopen(PROJECT_ID, "live.key", "sl")
+
+    r = run_cli(["pull", "--locale", "sl", "--json"], base_env)
+    assert r.exit_code == 0
+    assert "live.key" in _read(_sl_file(repo_dir))
+    export_requests = [p for _, p, _ in fake_taia.request_log if "export" in p]
+    assert f"since_version={cursor}" in export_requests[-1]

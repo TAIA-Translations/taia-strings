@@ -34,10 +34,10 @@ Things worth knowing before you rely on this:
   - `--preview` asks the server for every status (`status=all`), not for
     drafts only. A `status=draft` request would hide every already-approved
     string from the preview branch, which is the opposite of a preview.
-    It still writes the same file a plain pull does, so run it somewhere
-    you can throw away (its own checkout or branch): a later plain pull
-    will clean up anything it wrote that never got approved, but there's
-    no reason to make it share your working tree if you don't have to.
+    It writes the same file a plain pull does and nothing ever removes
+    what it wrote: a later plain pull does not clean it up. Run it
+    somewhere you can throw away (its own checkout or branch), never in
+    the checkout your production site builds from.
 """
 
 

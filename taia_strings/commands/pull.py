@@ -22,6 +22,10 @@ from ..state import StateStore
 
 STATUS_PREVIEW = "all"  # trap #1: NEVER "draft", or every approved string vanishes from preview
 STATUS_DEFAULT = "approved"
+# The --preview warning names this many keys and counts the rest: a status=all
+# export is the whole project, and one line per locale listing thousands of
+# keys would bury the report.
+PREVIEW_KEYS_SHOWN = 20
 
 
 def run(args: Namespace, config: Config, fmt: Format) -> int:
@@ -31,7 +35,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
 
     status = STATUS_PREVIEW if args.preview else STATUS_DEFAULT
     client = TaiaClient(config.base_url, config.api_key)
-    # The cursor (and preview-key bookkeeping) is keyed by LOCALE, not by
+    # The cursor is keyed by LOCALE, not by
     # Taia language: two locales can map to the same language through
     # `locale_map` (e.g. pt-BR and pt-PT both -> "pt"), and a shared key would
     # let one of them advance the other's cursor past changes it never
@@ -45,14 +49,12 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
 
     for locale in locales:
         language = config.locale_map.get(locale, locale)
-        preview_keys = state.get_preview_keys(config.project_id, locale)
-        # A plain pull on a locale that still has unreconciled --preview keys
-        # must ask for a full, authoritative export regardless of --full or
-        # the stored cursor: the reconciliation below (see _apply_payload)
-        # needs the complete current set of approved keys to know which
-        # preview-written drafts never made it, and a delta can't give it that.
-        cleanup_pending = bool(preview_keys) and not args.preview
-        force_full = args.full or cleanup_pending
+        # --preview always asks for a full export. The stored cursor belongs to
+        # plain pulls; sending it here would short-circuit to `unchanged`
+        # whenever a plain pull ran after the last change in Taia, which with a
+        # nightly CI pull is most of the time, and the preview would show
+        # nothing at all.
+        force_full = args.full or args.preview
         since_version = None if force_full else state.get_cursor(config.project_id, locale)
         try:
             payload = client.export(
@@ -67,7 +69,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             continue
 
         try:
-            report = _apply_payload(config, fmt, state, locale, payload, args, preview_keys)
+            report = _apply_payload(config, fmt, state, locale, payload, args)
         except Exception as e:
             # A corrupt local file, a disk failure mid-write, or anything
             # else unexpected must not take the other locales down with it:
@@ -93,7 +95,6 @@ def _apply_payload(
     locale: str,
     payload: dict[str, Any],
     args: Namespace,
-    preview_keys: list[str],
 ) -> dict[str, Any]:
     translation_version = payload.get("translation_version")
 
@@ -104,7 +105,6 @@ def _apply_payload(
             "reported_removed": 0,
             "not_ready": 0,
             "delta": False,
-            "deleted": [],
         }
 
     translations: dict[str, str] = payload.get("translations") or {}
@@ -129,18 +129,6 @@ def _apply_payload(
             file=sys.stderr,
         )
 
-    # The one deletion this tool performs: a plain pull reconciling a locale
-    # whose last --preview pull left draft keys in the file. `preview_keys`
-    # is only ever populated with keys THIS tool itself wrote under
-    # --preview, so this can never touch a customer's hand-written key.
-    # `translations` here is always a full, status=approved export (the
-    # cursor logic in `run` forces a full request whenever preview_keys is
-    # non-empty), so anything in `preview_keys` that isn't in it has not
-    # been approved.
-    deleted: list[str] = []
-    if not args.preview and preview_keys:
-        deleted = sorted(set(preview_keys) - set(translations))
-
     if args.dry_run:
         return {
             "unchanged": False,
@@ -148,40 +136,39 @@ def _apply_payload(
             "reported_removed": len(removed),
             "not_ready": len(not_ready),
             "delta": is_delta,
-            "deleted": deleted,
         }
 
-    if translations or deleted:
-        fmt.write_translations(config.dir, locale, translations, removed=deleted)
-
-    if deleted:
-        print(
-            f"{locale}: removed {len(deleted)} key(s) written by --preview, not approved: "
-            f"{', '.join(deleted)}",
-            file=sys.stderr,
-        )
+    if translations:
+        fmt.write_translations(config.dir, locale, translations)
 
     if args.preview:
-        # --preview reads status=all through the SAME (project, locale) state
-        # entry as a plain pull, but must never advance the cursor a plain
-        # pull relies on: a string that was still draft at preview time and
-        # never changes again afterwards would otherwise never be mentioned
-        # in a later plain delta, so its unapproved text would stay in the
-        # production file permanently. Instead it records which keys it
-        # wrote, for a later plain pull to reconcile (see above).
-        if translations:
-            state.add_preview_keys(config.project_id, locale, list(translations))
-            state.save()
-    else:
-        state_changed = False
-        if preview_keys:
-            state.clear_preview_keys(config.project_id, locale)
-            state_changed = True
-        if translation_version is not None:
-            state.set_cursor(config.project_id, locale, translation_version)
-            state_changed = True
-        if state_changed:
-            state.save()
+        # --preview never deletes anything, now or later (Q-80, taia-ops #318).
+        # It writes draft text into the same file a plain pull writes, and a
+        # later plain pull cannot undo that: an unapproved key is simply absent
+        # from a status=approved export, and "absent" also means a string a
+        # translator reopened after it was approved, so any automatic clean-up
+        # would delete delivered translations. Removing preview text is the
+        # operator's job; say so, and say what was written.
+        #
+        # It also never advances the cursor a plain pull relies on: a string
+        # that was still draft at preview time and never changes again would
+        # otherwise never be mentioned in a later plain delta.
+        written = sorted(k for k, v in translations.items() if isinstance(v, str) and v)
+        if written:
+            shown = ", ".join(repr(k) for k in written[:PREVIEW_KEYS_SHOWN])
+            more = len(written) - PREVIEW_KEYS_SHOWN
+            if more > 0:
+                shown += f" and {more} more (`git diff` on the file shows them all)"
+            print(
+                f"warning: {locale}: --preview wrote {len(written)} key(s) at every "
+                f"review status, approved or not: {shown}. A later pull will not "
+                f"remove them; discard this checkout or revert the file before "
+                f"publishing.",
+                file=sys.stderr,
+            )
+    elif translation_version is not None:
+        state.set_cursor(config.project_id, locale, translation_version)
+        state.save()
 
     return {
         "unchanged": False,
@@ -189,7 +176,6 @@ def _apply_payload(
         "reported_removed": len(removed),
         "not_ready": len(not_ready),
         "delta": is_delta,
-        "deleted": deleted,
     }
 
 
@@ -208,6 +194,4 @@ def _print_reports(reports: dict[str, dict[str, Any]], *, as_json: bool) -> None
             f"{locale}: written={report['written']} "
             f"reported_removed={report['reported_removed']} not_ready={report['not_ready']}"
         )
-        if report["deleted"]:
-            line += f" deleted={len(report['deleted'])}"
         print(line)

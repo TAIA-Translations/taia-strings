@@ -13,14 +13,13 @@ how many of them share a Taia language.
   "version": 2,
   "projects": {
     "<project_id>": {
-      "<locale>": {"cursor": 412, "preview_keys": ["draft.key"]}
+      "<locale>": {"cursor": 412}
     }
   }
 }
 ```
 
-`preview_keys` is the set of keys the most recent `--preview` pull wrote into
-that locale's file and that a plain pull has not yet reconciled (see
+Only plain pulls write a cursor; `--preview` never touches state (see
 `commands/pull.py`). A version-1 file, or any version this code does not
 recognise, is discarded outright: nothing has shipped yet, so there is no
 migration to write, and "no cursors" is always a safe state -- it just costs
@@ -46,7 +45,7 @@ class StateStore:
         self.root = Path(root)
         self.state_dir = self.root / STATE_DIRNAME
         self.path = self.state_dir / STATE_FILENAME
-        # project_id -> locale -> {"cursor": int | None, "preview_keys": [str, ...]}
+        # project_id -> locale -> {"cursor": int | None}
         self._projects: dict[str, dict[str, dict]] = self._load()
 
     def _load(self) -> dict[str, dict[str, dict]]:
@@ -104,18 +103,13 @@ class StateStore:
                         file=sys.stderr,
                     )
                     cursor = None
-                preview_keys = entry.get("preview_keys")
-                if not isinstance(preview_keys, list) or not all(
-                    isinstance(k, str) for k in preview_keys
-                ):
-                    preview_keys = []
-                clean_locales[locale] = {"cursor": cursor, "preview_keys": list(preview_keys)}
+                clean_locales[locale] = {"cursor": cursor}
             clean[project_id] = clean_locales
         return clean
 
     def _entry(self, project_id: str, locale: str) -> dict:
         return self._projects.setdefault(project_id, {}).setdefault(
-            locale, {"cursor": None, "preview_keys": []}
+            locale, {"cursor": None}
         )
 
     def get_cursor(self, project_id: str, locale: str) -> int | None:
@@ -123,18 +117,6 @@ class StateStore:
 
     def set_cursor(self, project_id: str, locale: str, version: int) -> None:
         self._entry(project_id, locale)["cursor"] = version
-
-    def get_preview_keys(self, project_id: str, locale: str) -> list[str]:
-        return list(self._projects.get(project_id, {}).get(locale, {}).get("preview_keys", []))
-
-    def add_preview_keys(self, project_id: str, locale: str, keys: list[str]) -> None:
-        entry = self._entry(project_id, locale)
-        existing = set(entry["preview_keys"])
-        existing.update(keys)
-        entry["preview_keys"] = sorted(existing)
-
-    def clear_preview_keys(self, project_id: str, locale: str) -> None:
-        self._entry(project_id, locale)["preview_keys"] = []
 
     def save(self) -> None:
         """Write the state file atomically (temp file + `os.replace`)."""
