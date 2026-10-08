@@ -10,6 +10,7 @@ from . import __version__
 from .commands import pull as pull_cmd
 from .commands import push as push_cmd
 from .commands import status as status_cmd
+from .commands import translate as translate_cmd
 from .config import resolve_config
 from .errors import TaiaStringsError
 from .formats import get_format
@@ -41,6 +42,12 @@ Things worth knowing before you rely on this:
 """
 
 
+INCLUDE_THEME_HELP = (
+    "Also handle Docusaurus' own theme.* labels, which are skipped by default "
+    "(config: include_theme = true)"
+)
+
+
 def _add_global_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--api-key", default=None, help="Taia API key (env: TAIA_API_KEY)")
     parser.add_argument("--project", default=None, help="Taia project id (env: TAIA_PROJECT_ID)")
@@ -55,7 +62,7 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="taia-strings",
-        description="Push i18n source strings to Taia and pull approved translations back.",
+        description="Push i18n source strings to Taia, translate them, pull approved ones back.",
         epilog=HELP_EPILOG,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -77,6 +84,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     push_parser.add_argument(
         "--allow-skipped", action="store_true", help="Do not exit 3 when the server skips entries"
+    )
+    push_parser.add_argument(
+        "--include-theme",
+        action="store_true",
+        default=None,
+        help=INCLUDE_THEME_HELP,
     )
     push_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
@@ -101,7 +114,31 @@ def build_parser() -> argparse.ArgumentParser:
     pull_parser.add_argument(
         "--dry-run", action="store_true", help="Print what would change; write nothing"
     )
+    pull_parser.add_argument(
+        "--include-theme",
+        action="store_true",
+        default=None,
+        help=INCLUDE_THEME_HELP,
+    )
     pull_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
+
+    translate_parser = subparsers.add_parser(
+        "translate",
+        help="Machine-translate everything still untranslated (spends credits).",
+    )
+    _add_global_options(translate_parser)
+    translate_parser.add_argument(
+        "--locale",
+        action="append",
+        default=None,
+        help="Locale to translate (repeatable; default: `locales` from config, else all)",
+    )
+    translate_parser.add_argument(
+        "--engine", default=None, help="Translation engine (default: the server's own, basic)"
+    )
+    translate_parser.add_argument(
+        "--json", action="store_true", help="Emit one JSON object on stdout"
+    )
 
     status_parser = subparsers.add_parser(
         "status", help="Show stored cursors and what pull would fetch."
@@ -126,6 +163,8 @@ def main(argv: list[str] | None = None) -> int:
             return push_cmd.run(args, config, fmt)
         if args.command == "pull":
             return pull_cmd.run(args, config, fmt)
+        if args.command == "translate":
+            return translate_cmd.run(args, config)
         if args.command == "status":
             return status_cmd.run(args, config)
         parser.error(f"Unknown command: {args.command}")

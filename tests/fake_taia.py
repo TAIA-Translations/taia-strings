@@ -69,6 +69,12 @@ class FakeTaiaState:
         self.api_key = api_key
         self.projects: dict[str, Project] = {}
         self.lock = threading.Lock()
+        # Knobs for `handle_translate`, set by tests.
+        self.credits_per_string = 10
+        self.engine_fails: set[str] = set()  # languages whose engine call raises
+        self.unusable: set[str] = set()  # languages whose answers all come back empty
+        self.out_of_credits = False
+        self.known_engines = {"basic", "standard", "advanced"}
 
     def _project(self, project_id: str) -> Project:
         return self.projects.setdefault(project_id, Project())
@@ -244,6 +250,77 @@ class FakeTaiaState:
                 "translation_version": version,
             }
 
+    def handle_translate(self, project_id: str, body: dict) -> tuple[int, dict]:
+        """POST .../translate, in the shape of taia-cat's `translate_pending`.
+
+        Every untranslated (segment, language) pair gets a draft
+        `[<language>] <source>`. 200 carries `translated`, `unusable`,
+        `failed`, `credits_deducted`, `credits_refunded`, `translation_version`;
+        when nothing at all was stored and something failed it is 402
+        (out of credits) or 500 (engine), with the same maps in the body.
+        """
+        engine = (body.get("engine") or "basic").lower()
+        if engine not in self.known_engines:
+            return 400, {
+                "error": f"Unknown engine '{engine}'",
+                "supported": sorted(self.known_engines),
+            }
+        with self.lock:
+            project = self._project(project_id)
+            requested = body.get("target_languages")
+            languages = sorted(
+                lang for lang in project.jobs if not requested or lang in requested
+            )
+            translated: dict[str, int] = {}
+            unusable: dict[str, int] = {}
+            failed: dict[str, str] = {}
+            deducted = refunded = 0
+            for lang in languages:
+                pending = [
+                    seg
+                    for seg in project.segments.values()
+                    if lang in seg.target_languages and lang not in seg.translations
+                ]
+                if not pending:
+                    continue
+                if self.out_of_credits:
+                    failed[lang] = "insufficient_credits"
+                    break
+                if lang in self.engine_fails:
+                    failed[lang] = "engine_error"
+                    continue
+                cost = len(pending) * self.credits_per_string
+                if lang in self.unusable:
+                    unusable[lang] = len(pending)
+                    refunded += cost
+                    continue
+                version = project.bump()
+                for seg in pending:
+                    seg.translations[lang] = Translation(
+                        text=f"[{lang}] {seg.source_text}", status="draft"
+                    )
+                    seg.events.append((version, lang, "changed"))
+                translated[lang] = len(pending)
+                deducted += cost
+            if not translated and failed:
+                payload = {
+                    "failed": failed,
+                    "unusable": unusable,
+                    "credits_deducted": deducted,
+                    "credits_refunded": refunded,
+                }
+                if self.out_of_credits:
+                    return 402, {**payload, "error": "Insufficient credits"}
+                return 500, {**payload, "error": "Translation failed"}
+            return 200, {
+                "translated": translated,
+                "unusable": unusable,
+                "failed": failed,
+                "credits_deducted": deducted,
+                "credits_refunded": refunded,
+                "translation_version": project.version,
+            }
+
     def handle_export(self, project_id: str, query: dict) -> tuple[int, dict]:
         if "language" not in query:
             return 400, {"error": "language is required"}
@@ -368,10 +445,15 @@ class _Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         parts = parsed.path.strip("/").split("/")
         # ["api", "v1", "strings", "<project_id>", "segments", "batch"]
-        if len(parts) != 6 or parts[:3] != ["api", "v1", "strings"] or parts[4:] != [
+        # ["api", "v1", "strings", "<project_id>", "translate"]
+        is_batch = len(parts) == 6 and parts[:3] == ["api", "v1", "strings"] and parts[4:] == [
             "segments",
             "batch",
-        ]:
+        ]
+        is_translate = (
+            len(parts) == 5 and parts[:3] == ["api", "v1", "strings"] and parts[4] == "translate"
+        )
+        if not (is_batch or is_translate):
             self._send_json(404, {"error": "not found"})
             return
         if not self._check_auth():
@@ -386,7 +468,9 @@ class _Handler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "invalid JSON"})
             return
         self.server.request_log.append(("POST", self.path, body))
-        status, payload = self.server.state.handle_push(project_id, body)
+        state = self.server.state
+        handler = state.handle_translate if is_translate else state.handle_push
+        status, payload = handler(project_id, body)
         self._send_json(status, payload)
 
     def do_GET(self) -> None:  # noqa: N802 - stdlib method name

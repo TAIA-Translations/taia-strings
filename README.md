@@ -4,9 +4,54 @@ A command-line tool for pushing UI strings to Taia and pulling translations back
 in your own repo or CI. It talks to the public Taia API with your own API key and holds none
 of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-Right now it understands one format: Docusaurus' `i18n/<locale>/code.json`, the file
-`npm run write-translations` produces. Push reads your source-locale file (English by
-default) and sends it to Taia. Pull writes translations back into each target locale's file.
+Right now it understands one format: the JSON files Docusaurus keeps under
+`i18n/<locale>/`, the ones `npm run write-translations` produces. Push reads your
+source-locale files (English by default) and sends them to Taia. Translate asks Taia to
+machine-translate what is still untranslated. Pull writes approved translations back into
+each target locale's files.
+
+Which files: `code.json`, plus every `*.json` directly inside a plugin or theme folder,
+for example `docusaurus-theme-classic/navbar.json`, `docusaurus-theme-classic/footer.json`
+and `docusaurus-plugin-content-docs/current.json`. So the "About us" menu item gets
+translated too, not only the strings in your own React code. Anything deeper is left alone,
+including the docs plugin's markdown and the `_category_.json` files beside it: those are
+content, not UI strings, and the CLI does not handle markdown.
+
+**How keys are named in Taia.** Keys from `code.json` are sent exactly as they are in the
+file, so a project pushed with an earlier version of this tool keeps its keys. Keys from any
+other file get the file's path in front, so two files can both have a `title`:
+
+```
+homepage.title                                   (from code.json)
+docusaurus-theme-classic/navbar.json#title       (from navbar.json)
+```
+
+You will see those longer names in the Taia editor. Pull uses the same name to put each
+translation back in the right file, and creates the file (and its folder) if the locale
+does not have it yet.
+
+## Docusaurus' own `theme.*` labels are skipped
+
+`npm run write-translations` also writes about 80 labels of Docusaurus' own into `code.json`
+("On this page", "Copy code", "Next"), all with keys starting `theme.`. Docusaurus already
+ships translations for those, and pre-fills them in your target locales. So by default this
+tool leaves them out, on push and on pull:
+
+- Push does not send them. You do not pay credits to translate strings that are already
+  translated, and the editor shows your own strings, not 80 labels you never wrote.
+- Pull never writes them, even if Taia holds an approved translation for one. Writing it
+  would overwrite the translation Docusaurus maintains.
+
+Push prints how many it left out. If you do want Taia to handle them, set
+`include_theme = true` in `taia-strings.toml`, or pass `--include-theme` to `push` and
+`pull`. Two things to know when you switch it on or off:
+
+- Turning it on does not make an ordinary `pull` fetch theme translations Taia already had:
+  the stored cursor is past them. Run `pull --full` once.
+- A project that was pushed with an earlier version of this tool still has its theme keys in
+  Taia. They stay there (this tool never deletes), and they are simply ignored on pull. You
+  can delete them in the Taia editor. Delete them before you run `translate`: it translates every
+  untranslated string in the project, theme keys included, and charges for them.
 
 ## Install
 
@@ -44,6 +89,7 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` |
+| `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 
 `taia-strings.toml`:
 
@@ -52,6 +98,7 @@ project_id = "00000000-0000-0000-0000-000000000000"
 base_url = "https://api.taia.io"
 source_locale = "en"
 locales = ["sl", "de"]
+# include_theme = true   # also push/pull Docusaurus' own theme.* labels; see above
 
 [locale_map]
 # Docusaurus locale dir name -> Taia language code, only where they differ.
@@ -62,11 +109,11 @@ You can put `api_key` in this file too, and the CLI will use it, but it will als
 warning every time it does. An API key belongs in a CI variable, not in a file that gets
 committed, so keep it out of this file and use `TAIA_API_KEY` in CI instead.
 
-## The three commands
+## The four commands
 
 ### `taia-strings push`
 
-Reads your source-locale `code.json` and sends every key to Taia, upserting by key. Chunks
+Reads your source-locale JSON files and sends every key to Taia, upserting by key. Chunks
 automatically (the server accepts at most 1000 entries per call; asking for a bigger
 `--chunk-size` gets capped, not rejected).
 
@@ -95,8 +142,9 @@ nothing is written.
 ### `taia-strings pull`
 
 Fetches translations for each locale you name (or the `locales` list in your TOML file) and
-writes them into `i18n/<locale>/code.json`, preserving `description` and any other field
-already on each entry.
+writes them into the matching files under `i18n/<locale>/`, preserving `description` and
+any other field already on each entry. A key that names a file outside that folder, or one of
+the files this tool does not read, is ignored with a warning, never written.
 
 ```
 taia-strings pull --locale sl --locale de
@@ -151,6 +199,46 @@ handles. If you need a string gone from your site, delete it from `code.json` yo
 
 `--dry-run` reports what would change without writing the file or advancing the cursor.
 
+### `taia-strings translate`
+
+Asks Taia to machine-translate every string that has no translation yet. This is the step
+between push and pull, and it spends credits.
+
+```
+taia-strings translate
+taia-strings translate --locale sl --locale de
+taia-strings translate --engine advanced
+```
+
+With `--locale` (or `locales` in your TOML) it translates only those, one request per
+language so each call stays well under the proxy's five minute limit; if a call times out
+the server may still be working, so wait a few minutes before running it again; Docusaurus locale
+names go through `locale_map` the same way push and pull do. With neither, it translates
+every language the project has. (That is one request for all of them and can outlast the proxy's five minute
+limit on a big project, so the CLI warns; name your locales.) `--engine` picks the translation engine; leave it out for
+the server's default.
+
+It prints one line per language with the number of strings translated, then the credits
+charged and refunded, then anything that did not work:
+
+```
+de: translated 12
+sl: translated 12
+credits: 240 charged, 0 refunded
+translation_version=7
+```
+
+- **Failed** languages (the engine errored, or you ran out of credits) are listed with the
+  reason. Nothing was stored and nothing was charged for them, so running `translate` again
+  is safe. The command exits `2` if any language failed, even when others succeeded.
+- **Unusable** strings (the engine sent back an empty answer) are listed too, refunded and
+  still untranslated. That is a warning, not a failure: run `translate` again for them.
+
+The new translations are drafts. Someone still has to approve them in the Taia editor before
+`pull` will write them. `--json` prints the server's answer as one JSON object.
+
+The full loop in CI is just `taia-strings push && taia-strings translate`.
+
 ### `taia-strings status`
 
 Shows the stored cursor for each locale and whether the next pull would be a full export or
@@ -192,8 +280,8 @@ above. Schedule it for the corrupt-cursor recovery, not because it's secretly a 
 | Code | Meaning |
 |---|---|
 | `0` | Ok. |
-| `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local `code.json`. Fix the invocation or the file, don't retry as-is. |
-| `2` | The Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason. Worth retrying; check the per-locale report for which one and why. |
+| `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local translation file. Fix the invocation or the file, don't retry as-is. |
+| `2` | The Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again. |
 | `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. |
 | `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report -- without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
 
@@ -214,7 +302,7 @@ looks identical to "never translated"). If a string gets deleted in Taia, remove
 `code.json` by hand. This is a known gap, not a "run `--full` occasionally and it'll sort
 itself out" situation.
 
-**Gitignore the temp files.** Both the state file and every locale's `code.json` are written
+**Gitignore the temp files.** Both the state file and every locale's JSON files are written
 atomically (a temp file, then an atomic rename), so under normal operation the temp file never
 lands on disk long enough to matter. If the process is killed between the write and the
 rename, though, one can be left behind, which would keep your tree permanently dirty. Add both
@@ -222,7 +310,7 @@ of these to your `.gitignore`:
 
 ```
 .taia-strings/.*.tmp
-i18n/**/.code.json.tmp
+i18n/**/.*.json.tmp
 ```
 
 **`--preview` means "everything", not "drafts only".** It sends `status=all` to the API. If

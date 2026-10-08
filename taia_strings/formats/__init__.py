@@ -13,15 +13,22 @@ from pathlib import Path
 
 from ..errors import ConfigError
 from . import code_json
-from .code_json import SourceEntry
+from .code_json import SourceEntry, SourceScan
 
 
 @dataclass(frozen=True)
 class Format:
     name: str
-    read_source_entries: Callable[[str | Path, str], list[SourceEntry]]
+    read_source_entries: Callable[..., list[SourceEntry]]
     write_translations: Callable[..., None]
     path_for_locale: Callable[[str | Path, str], Path]
+    # Like read_source_entries, but also says which keys it left out as theme
+    # labels, so push can tell the user instead of silently sending fewer keys.
+    scan_source: Callable[..., SourceScan] = code_json.scan_source
+    # (translations, include_theme) -> (kept, dropped keys)
+    split_theme_keys: Callable[..., tuple[dict[str, str], list[str]]] = (
+        code_json.split_theme_keys
+    )
 
 
 FORMATS: dict[str, Format] = {
