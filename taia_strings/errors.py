@@ -25,6 +25,16 @@ class ApiError(TaiaStringsError):
 
     exit_code = 2
 
+    def __init__(
+        self, message: str, payload: dict | None = None, status: int | None = None
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        # The server's JSON error body, when it sent one. `translate` reads
+        # `failed` / `credits_deducted` out of a 402/500 so a refused run still
+        # reports what it did and did not spend.
+        self.payload = payload
+
 
 class SkippedError(TaiaStringsError):
     """Push succeeded but the server skipped one or more entries.

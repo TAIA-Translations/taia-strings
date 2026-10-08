@@ -55,10 +55,25 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             f"Source locale file not found: {source_path} "
             f"(checked --source-locale '{source_locale}' under --dir '{config.dir}')"
         )
-    entries = fmt.read_source_entries(config.dir, source_locale)
+    scan = fmt.scan_source(config.dir, source_locale, include_theme=config.include_theme)
+    entries = scan.entries
+    if scan.skipped_theme:
+        # stderr, so `--json` output stays one object on stdout.
+        print(
+            f"note: left out {len(scan.skipped_theme)} theme.* key(s): Docusaurus "
+            f"translates those itself. Pass --include-theme (or set include_theme = "
+            f"true in taia-strings.toml) to send them.",
+            file=sys.stderr,
+        )
     if not entries:
+        hint = (
+            f" (the {len(scan.skipped_theme)} theme.* key(s) in it were left out; "
+            f"see --include-theme)"
+            if scan.skipped_theme
+            else ""
+        )
         raise ConfigError(
-            f"{source_path} exists but has no translatable entries; "
+            f"{source_path} exists but has no translatable entries{hint}; "
             f"check --source-locale and --dir"
         )
     chunk_size = min(args.chunk_size, MAX_CHUNK_SIZE)

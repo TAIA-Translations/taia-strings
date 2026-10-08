@@ -27,6 +27,8 @@ class Config:
     source_locale: str
     locales: tuple[str, ...]
     locale_map: dict[str, str] = field(default_factory=dict)
+    # Docusaurus' own `theme.*` labels: skipped on push and pull unless set (#406).
+    include_theme: bool = False
 
 
 def _load_toml(cwd: Path) -> dict[str, Any]:
@@ -90,6 +92,14 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
 
     locale_map = dict(toml_data.get("locale_map") or {})
 
+    toml_include_theme = toml_data.get("include_theme", False)
+    if not isinstance(toml_include_theme, bool):
+        raise ConfigError(
+            f"include_theme in {TOML_FILENAME} must be true or false, "
+            f"got {toml_include_theme!r}"
+        )
+    include_theme = bool(getattr(args, "include_theme", None)) or toml_include_theme
+
     return Config(
         api_key=api_key,
         project_id=project_id,
@@ -98,4 +108,5 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         source_locale=source_locale,
         locales=locales,
         locale_map=locale_map,
+        include_theme=include_theme,
     )

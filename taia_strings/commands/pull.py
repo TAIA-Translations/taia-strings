@@ -107,7 +107,12 @@ def _apply_payload(
             "delta": False,
         }
 
-    translations: dict[str, str] = payload.get("translations") or {}
+    # Docusaurus' own theme.* labels are never written (#406) unless the user
+    # opted in: an old project may still hold them on the server, and an
+    # approved one must not overwrite the translation Docusaurus maintains.
+    translations, skipped_theme = fmt.split_theme_keys(
+        payload.get("translations") or {}, config.include_theme
+    )
     is_delta = bool(payload.get("delta"))
     removed = payload.get("removed") or [] if is_delta else []
     not_ready = payload.get("not_ready") or [] if is_delta else []
@@ -136,10 +141,13 @@ def _apply_payload(
             "reported_removed": len(removed),
             "not_ready": len(not_ready),
             "delta": is_delta,
+            "skipped_theme": len(skipped_theme),
         }
 
     if translations:
-        fmt.write_translations(config.dir, locale, translations)
+        fmt.write_translations(
+            config.dir, locale, translations, include_theme=config.include_theme
+        )
 
     if args.preview:
         # --preview never deletes anything, now or later (Q-80, taia-ops #318).
@@ -176,6 +184,7 @@ def _apply_payload(
         "reported_removed": len(removed),
         "not_ready": len(not_ready),
         "delta": is_delta,
+        "skipped_theme": len(skipped_theme),
     }
 
 
@@ -194,4 +203,6 @@ def _print_reports(reports: dict[str, dict[str, Any]], *, as_json: bool) -> None
             f"{locale}: written={report['written']} "
             f"reported_removed={report['reported_removed']} not_ready={report['not_ready']}"
         )
+        if report.get("skipped_theme"):
+            line += f" skipped_theme={report['skipped_theme']}"
         print(line)

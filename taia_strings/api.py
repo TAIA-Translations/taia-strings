@@ -24,6 +24,11 @@ DEFAULT_BASE_URL = "https://api.taia.io"
 # for a JSON call this small, and it's overridable per-client for a caller
 # that genuinely needs longer (or shorter, in a test).
 DEFAULT_TIMEOUT = 60.0
+# `translate` runs the MT engine inside one request, and the server allows a
+# single engine call up to two minutes. api.taia.io sits behind nginx with a 300s
+# read timeout, so 290s is the most a request can usefully wait; `translate`
+# therefore asks for one language per request.
+TRANSLATE_TIMEOUT = 290.0
 
 
 class TaiaClient:
@@ -47,25 +52,32 @@ class TaiaClient:
         }
 
     def _request(
-        self, method: str, path: str, body: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
+        timeout = self.timeout if timeout is None else timeout
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers=self._headers())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as e:
             # e itself is the file-like response body; read() before it closes.
-            message = _error_message_from_http_error(e)
-            raise ApiError(f"{method} {path} failed ({e.code}): {message}") from e
+            message, payload = _error_from_http_error(e)
+            raise ApiError(
+                f"{method} {path} failed ({e.code}): {message}", payload, e.code
+            ) from e
         except urllib.error.URLError as e:
             raise ApiError(f"{method} {path} failed: {e.reason}") from e
         except TimeoutError as e:
             # socket.timeout is TimeoutError since Python 3.10. A connect
             # timeout is usually wrapped in URLError above; this catches the
             # read-timeout case, which is not.
-            raise ApiError(f"{method} {path} timed out after {self.timeout}s") from e
+            raise ApiError(f"{method} {path} timed out after {timeout}s") from e
         except http.client.IncompleteRead as e:
             raise ApiError(f"{method} {path} failed: connection dropped mid-response") from e
         if not raw:
@@ -82,6 +94,26 @@ class TaiaClient:
         """POST one chunk (already capped at 1000) to `.../segments/batch`."""
         path = f"/api/v1/strings/{project_id}/segments/batch"
         return self._request("POST", path, {"segments": segments})
+
+    def translate(
+        self,
+        project_id: str,
+        languages: list[str] | None = None,
+        engine: str | None = None,
+    ) -> dict[str, Any]:
+        """POST `.../translate`: machine-translate everything still pending.
+
+        `target_languages` and `engine` are only sent when set, so the server's
+        own defaults (every language of the project, the `basic` engine) apply
+        otherwise, same as `curl -d '{}'`.
+        """
+        body: dict[str, Any] = {}
+        if languages:
+            body["target_languages"] = languages
+        if engine:
+            body["engine"] = engine
+        path = f"/api/v1/strings/{project_id}/translate"
+        return self._request("POST", path, body, timeout=TRANSLATE_TIMEOUT)
 
     def export(
         self,
@@ -108,8 +140,8 @@ class TaiaClient:
         return self._request("GET", path)
 
 
-def _error_message_from_http_error(e: urllib.error.HTTPError) -> str:
-    """Pull the server's `error` field out of an HTTPError's body.
+def _error_from_http_error(e: urllib.error.HTTPError) -> tuple[str, dict[str, Any] | None]:
+    """Pull the server's `error` field (and the whole JSON body) out of an HTTPError.
 
     `HTTPError` is itself a file-like object over the response body, so it
     must be read here rather than discarded; the calling `except` block is
@@ -119,7 +151,9 @@ def _error_message_from_http_error(e: urllib.error.HTTPError) -> str:
         raw = e.read()
         payload = json.loads(raw.decode("utf-8"))
         if isinstance(payload, dict) and "error" in payload:
-            return str(payload["error"])
-        return raw.decode("utf-8", errors="replace") or e.reason
+            return str(payload["error"]), payload
+        return raw.decode("utf-8", errors="replace") or e.reason, (
+            payload if isinstance(payload, dict) else None
+        )
     except Exception:
-        return e.reason or "unknown error"
+        return e.reason or "unknown error", None
