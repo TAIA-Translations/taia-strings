@@ -106,6 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Report keys that left your files but archive nothing, even if archive_missing = true",
     )
+    push_parser.add_argument(
+        "--force-archive",
+        action="store_true",
+        help=(
+            "With --archive-missing: archive even when that would be more than half of the "
+            "project's keys (and more than 20). Without it, push refuses and exits 2"
+        ),
+    )
     push_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
     pull_parser = subparsers.add_parser(

@@ -76,6 +76,11 @@ true` to `taia-strings.toml`) and the same run archives them and prints `archive
 `--dry-run` it only lists what it would archive; that is the one case where a dry run makes a
 network call, a read-only one.
 
+- **Safety cap.** If `--archive-missing` would archive more than half of the project's active
+  keys (and more than 20), `push` archives nothing and exits `2`: that pattern almost always
+  means `--dir`, `--source-locale` or the locale folder is wrong. Check the list with a plain
+  `push`, then add `--force-archive` if it really is what you want. The upload still goes
+  through, and `--dry-run` reports the same verdict.
 - `--no-archive-missing` overrides the TOML setting for one run. Keep `archive_missing = true`
   for the one pipeline that pushes from your main branch: a push from an older branch would
   archive keys that only exist on main (the next push from main restores them).
@@ -89,8 +94,8 @@ network call, a read-only one.
 - It archives nothing when the push failed, stopped partway, or the server skipped entries.
   Pointing `--dir` or `--source-locale` at the wrong place looks like "everything left your
   files", so check the list on a first run before you add the flag to a schedule.
-- `push --json` carries a `missing_keys` array (`null` when the check was not run) and an
-  `archived` count. A server too old to support archiving prints one line saying so; the push
+- `push --json` carries a `missing_keys` array (`null` when the check was not run), an
+  `archived` count, `active_keys` (the project's key count before the push, only when archiving was asked for), `archive_blocked` (`true` when the cap refused) and `unexpected_archived_keys` (keys Taia archived that the push did not ask for; also warned about on stderr). A server too old to support archiving prints one line saying so; the push
   itself still succeeds and exits `0`.
 - `pull` treats a key archived in Taia like any other key the server stops reporting: it
   mentions it and keeps whatever you have in your files.
@@ -133,6 +138,7 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
+| `--force-archive` (push) | none | off | Archive even past the safety cap (more than half the keys) |
 
 `taia-strings.toml`:
 

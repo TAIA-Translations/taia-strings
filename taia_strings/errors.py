@@ -44,3 +44,14 @@ class SkippedError(TaiaStringsError):
     """
 
     exit_code = 3
+
+
+class ArchiveBlockedError(TaiaStringsError):
+    """`--archive-missing` refused to archive most of a project.
+
+    Raised by the safety cap in `push`; exit 2 like the other archive failures,
+    so an unattended run stops instead of archiving a project whose files were
+    merely looked up in the wrong place.
+    """
+
+    exit_code = 2

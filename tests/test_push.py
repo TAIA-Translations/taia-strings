@@ -280,6 +280,9 @@ def test_push_json_emits_exactly_one_parseable_object_and_nothing_else(
         "missing_keys",
         "archived",
         "archive_supported",
+        "archive_blocked",
+        "active_keys",
+        "unexpected_archived_keys",
     }
 
 
