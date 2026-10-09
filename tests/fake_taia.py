@@ -84,6 +84,10 @@ class FakeTaiaState:
         # Archive calls to answer with a 500, for "archiving failed midway" tests.
         self.fail_archive_calls: set[int] = set()
         self.archive_call_count = 0
+        # `archived_keys` in the archive reply: newer servers send it, older ones don't.
+        self.archive_reply_names_keys = True
+        # Keys a misbehaving server archives on top of the ones it was asked for.
+        self.archive_also: list[str] = []
 
     def _project(self, project_id: str) -> Project:
         return self.projects.setdefault(project_id, Project())
@@ -319,7 +323,8 @@ class FakeTaiaState:
             project = self._project(project_id)
             done = already = 0
             not_found: list[str] = []
-            for key in keys:
+            archived_keys: list[str] = []
+            for key in keys + ([] if restore else self.archive_also):
                 seg = project.segments.get(key)
                 if seg is None:
                     not_found.append(key)
@@ -331,15 +336,19 @@ class FakeTaiaState:
                     done += 1
                 else:
                     self._archive_segment(project, seg)
+                    archived_keys.append(key)
                     done += 1
             if restore:
                 return 200, {"restored": done}
-            return 200, {
+            reply = {
                 "archived": done,
                 "already_archived": already,
                 "not_found": not_found,
                 "translation_version": project.version,
             }
+            if self.archive_reply_names_keys:
+                reply["archived_keys"] = archived_keys
+            return 200, reply
 
     def handle_translate(self, project_id: str, body: dict) -> tuple[int, dict]:
         """POST .../translate, in the shape of taia-cat's `translate_pending`.

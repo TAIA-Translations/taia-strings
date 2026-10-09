@@ -16,7 +16,7 @@ from typing import Any
 
 from ..api import TaiaClient
 from ..config import Config
-from ..errors import ApiError, ConfigError, SkippedError
+from ..errors import ApiError, ArchiveBlockedError, ConfigError, SkippedError
 from ..formats import Format
 from ..formats.code_json import SourceEntry
 
@@ -25,6 +25,20 @@ MAX_CHUNK_SIZE = 1000
 # would bury the upload report.
 MISSING_KEYS_SHOWN = 10
 ARCHIVE_REASON = "removed_from_source"
+# Safety cap for --archive-missing: refuse when the keys to archive are more than
+# this fraction of the project's active keys AND more than the minimum. A wrong
+# --dir, source_locale or folder layout makes every key look like it left the
+# files; small projects are never blocked because deleting most of 20 strings is
+# plausible. --force-archive overrides.
+ARCHIVE_CAP_FRACTION = 0.5
+ARCHIVE_CAP_MIN_KEYS = 20
+
+
+def _exceeds_archive_cap(missing: int, active: int | None) -> bool:
+    """`active` None (project size unknown) fails closed: only the minimum applies."""
+    if missing <= ARCHIVE_CAP_MIN_KEYS:
+        return False
+    return active is None or missing > active * ARCHIVE_CAP_FRACTION
 
 
 def _entry_to_segment(entry: SourceEntry) -> dict[str, Any]:
@@ -94,21 +108,34 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         # real. The upload preview is client-side, computed from the local
         # file alone. Only when archiving was asked for does a dry run make
         # one read-only GET, to say what --archive-missing would archive.
-        missing: list[str] | None = []
+        found_dry: tuple[list[str], int] | None = ([], 0)
         supported = True
         if config.archive_missing:
-            missing = _find_missing(client, config.project_id, local_keys, pushed=False)
-            supported = missing is not None
+            found_dry = _find_missing(client, config.project_id, local_keys, pushed=False)
+            supported = found_dry is not None
+        missing, active = found_dry or ([], 0)
         _report_dry_run(
             entries,
             chunks,
-            missing or [],
+            missing,
             left_out_theme,
             would_archive=config.archive_missing and supported,
             supported=supported,
+            blocked=(
+                config.archive_missing
+                and supported
+                and not args.force_archive
+                and _exceeds_archive_cap(len(missing), active)
+            ),
+            active=active,
             as_json=args.json,
         )
         return 0
+
+    active_before: int | None = None
+    if config.archive_missing and not args.force_archive:
+        # Only the cap needs the size, and --force-archive skips the cap.
+        active_before = _active_before_push(client, config.project_id)
 
     created = 0
     updated = 0
@@ -186,16 +213,32 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             if archive.checked:  # not a failed check: the server has no /keys
                 archive.supported = False
         else:
-            archive.missing = found
-            archive.left_out_theme = sorted(set(found) & left_out_theme)
+            archive.missing = found[0]
+            archive.active = active_before
+            archive.left_out_theme = sorted(set(archive.missing) & left_out_theme)
 
     if config.archive_missing and archive.missing:
-        try:
-            archive.archived, archive.already_archived, archive.not_found, version = _archive(
-                client, config.project_id, archive.missing
+        if not args.force_archive and _exceeds_archive_cap(len(archive.missing), archive.active):
+            archive.blocked = True
+            _report(
+                created, updated, skipped, translation_version,
+                archive=archive, requested=True, as_json=args.json,
             )
+            raise ArchiveBlockedError(_blocked_message(
+                    len(archive.missing), archive.active, len(archive.left_out_theme)
+                )
+            )
+        try:
+            (
+                archive.archived,
+                archive.already_archived,
+                archive.not_found,
+                version,
+                archive.unexpected,
+            ) = _archive(client, config.project_id, archive.missing)
         except _PartialArchive as partial:
             archive.archived = partial.archived
+            archive.unexpected = partial.unexpected
             _report(
                 created, updated, skipped, translation_version,
                 archive=archive, requested=True, as_json=args.json,
@@ -230,6 +273,11 @@ class _MissingKeys:
     archived: int = 0
     already_archived: int = 0
     not_found: list[str] = field(default_factory=list)
+    # Active keys in Taia before this push (the cap compares against it); None if unreadable.
+    active: int | None = None
+    blocked: bool = False
+    # Keys the server says it archived that this run did not ask for.
+    unexpected: list[str] = field(default_factory=list)
 
 
 class _UntrustedListing(Exception):
@@ -239,16 +287,75 @@ class _UntrustedListing(Exception):
 
 
 class _PartialArchive(Exception):
-    def __init__(self, archived: int, error: ApiError) -> None:
+    def __init__(self, archived: int, error: ApiError, unexpected: list[str]) -> None:
         super().__init__(str(error))
         self.archived = archived
         self.error = error
+        self.unexpected = unexpected
+
+
+def _blocked_message(missing: int, active: int | None, theme_missing: int = 0) -> str:
+    what = (
+        f"{missing} of {active} active keys in Taia: that is more than half of the project"
+        if active is not None
+        else f"{missing} keys in Taia: the project's size could not be read to check whether "
+        f"that is most of it"
+    )
+    return (
+        f"refusing to archive {what}. This usually means --dir, --source-locale or the "
+        f"locale folder "
+        f"points at the wrong place, not that most strings were removed. Nothing was archived "
+        f"(the upload itself went through).\n"
+        f"Check the list with a plain `push` (without --archive-missing). If you do want these "
+        f"keys archived, run again with --force-archive."
+        + (f"\n{_theme_note(theme_missing)}" if theme_missing else "")
+    )
+
+
+def _remote_keys(resp: Any) -> set[str]:
+    if not isinstance(resp, dict):
+        raise ApiError("GET /keys returned an unexpected body")
+    return {
+        item["key"]
+        for item in resp.get("keys") or []
+        if isinstance(item, dict)
+        and isinstance(item.get("key"), str)
+        and not item.get("archived")
+    }
+
+
+def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
+    """Active keys in Taia before this push added anything; None when unknown.
+
+    The archive cap needs this number: after the upload every local key is
+    active too, so a project whose keys were all renamed (or a --dir pointing at
+    a bigger site) would look half-healthy and slip under the cap.
+    """
+    try:
+        return len(_remote_keys(client.list_keys(project_id, state="active")))
+    except ApiError as e:
+        # A server without /keys is reported by the listing after the upload. A
+        # failing read is not: without this number the cap cannot tell a
+        # renamed project from a normal one, so it fails closed (see
+        # `_exceeds_archive_cap`).
+        if e.status != 404:
+            print(
+                "note: could not read the project's key count before the upload; "
+                "--archive-missing will refuse more than "
+                f"{ARCHIVE_CAP_MIN_KEYS} keys unless --force-archive is given.",
+                file=sys.stderr,
+            )
+        return None
 
 
 def _find_missing(
     client: TaiaClient, project_id: str, local_keys: set[str], *, pushed: bool = True
-) -> list[str] | None:
+) -> tuple[list[str], int] | None:
     """Active keys in Taia that `local_keys` (what push just computed) lacks.
+
+    Returns (missing keys, number of active keys in Taia at the time of the
+    listing). With `pushed=False` (dry run) that is the project's size before the
+    push, which is what the archive safety cap compares against.
 
     `pushed=False` (dry run) skips the sanity check that those keys are active.
 
@@ -267,15 +374,7 @@ def _find_missing(
             )
             return None
         raise
-    if not isinstance(resp, dict):
-        raise ApiError("GET /keys returned an unexpected body")
-    remote = {
-        item["key"]
-        for item in resp.get("keys") or []
-        if isinstance(item, dict)
-        and isinstance(item.get("key"), str)
-        and not item.get("archived")
-    }
+    remote = _remote_keys(resp)
     absent = local_keys - remote
     if absent and pushed:
         # Push just upserted every one of these, and an upsert leaves a key
@@ -283,13 +382,14 @@ def _find_missing(
         # same key shape as push, or is truncated, or is another project's:
         # "everything else is missing" would then be wrong, so say nothing.
         raise _UntrustedListing(len(absent))
-    return sorted(remote - local_keys)
+    return sorted(remote - local_keys), len(remote)
 
 
 def _archive(
     client: TaiaClient, project_id: str, keys: list[str]
-) -> tuple[int, int, list[str], int | None]:
+) -> tuple[int, int, list[str], int | None, list[str]]:
     archived = 0
+    unexpected: list[str] = []
     already = 0
     not_found: list[str] = []
     version: int | None = None
@@ -297,10 +397,12 @@ def _archive(
         try:
             resp = client.archive_keys(project_id, batch, ARCHIVE_REASON)
         except ApiError as e:
-            raise _PartialArchive(archived, e) from e
+            raise _PartialArchive(archived, e, unexpected) from e
         if not isinstance(resp, dict):
             raise _PartialArchive(
-                archived, ApiError("POST /keys/archive returned an unexpected body")
+                archived,
+                ApiError("POST /keys/archive returned an unexpected body"),
+                unexpected,
             )
         archived += _count(resp.get("archived"), len(batch))
         already += _count(resp.get("already_archived"), 0)
@@ -308,7 +410,13 @@ def _archive(
         if isinstance(nf, list):
             not_found.extend(str(k) for k in nf)
         version = resp.get("translation_version", version)
-    return archived, already, not_found, version
+        # Newer servers name the keys they archived. Servers without the field
+        # (or with something else in it) are simply not checked.
+        named = resp.get("archived_keys")
+        if isinstance(named, list):
+            asked = set(batch)
+            unexpected.extend(sorted({k for k in named if isinstance(k, str) and k not in asked}))
+    return archived, already, not_found, version, unexpected
 
 
 def _count(value: Any, fallback: int) -> int:
@@ -345,6 +453,8 @@ def _report_dry_run(
     *,
     would_archive: bool,
     supported: bool,
+    blocked: bool,
+    active: int,
     as_json: bool,
 ) -> None:
     theme_missing = sorted(set(missing) & left_out_theme)
@@ -358,13 +468,25 @@ def _report_dry_run(
             payload["missing_keys"] = missing if supported else None
             payload["would_archive"] = len(missing)
             payload["archive_supported"] = supported
+            payload["archive_blocked"] = blocked
+            payload["active_keys"] = active if supported else None
         print(jsonlib.dumps(payload))
         return
     noun = "entry" if len(entries) == 1 else "entries"
     print(f"Would push {len(entries)} {noun} in {len(chunks)} chunk(s).")
     for entry in entries:
         print(f"  {entry.key}")
-    if would_archive and missing:
+    if would_archive and missing and blocked:
+        print(
+            f"Would refuse to archive {len(missing)} of {active} active keys: that is more "
+            f"than half of the project. Check --dir and --source-locale, or pass "
+            f"--force-archive if it is intended."
+        )
+        for line in _missing_lines(missing):
+            print(line)
+        if theme_missing:
+            print(_theme_note(len(theme_missing)))
+    elif would_archive and missing:
         print(f"Would archive {len(missing)} key(s) that are no longer in your files:")
         for line in _missing_lines(missing):
             print(line)
@@ -382,6 +504,13 @@ def _report(
     requested: bool = False,
     as_json: bool,
 ) -> None:
+    if archive is not None and archive.unexpected:
+        print(
+            f"warning: Taia says it archived {len(archive.unexpected)} key(s) this push did "
+            f"not ask for: {', '.join(archive.unexpected[:MISSING_KEYS_SHOWN])}. Check them "
+            f"in Taia; a key that is in your files comes back on the next push.",
+            file=sys.stderr,
+        )
     if as_json:
         payload: dict[str, Any] = {
             "created": created,
@@ -395,6 +524,10 @@ def _report(
             )
             payload["archived"] = archive.archived
             payload["archive_supported"] = archive.supported
+            payload["archive_blocked"] = archive.blocked
+            known = archive.checked and archive.supported and requested
+            payload["active_keys"] = archive.active if known else None
+            payload["unexpected_archived_keys"] = archive.unexpected
         print(jsonlib.dumps(payload))
         return
     print(f"created={created} updated={updated} skipped={len(skipped)}")
@@ -426,7 +559,10 @@ def _print_missing(archive: _MissingKeys, requested: bool) -> None:
     if not n:
         print("archived=0")
         return
-    if requested:
+    if archive.blocked:
+        print("archived=0")
+        print(f"{_missing_headline(n)} Nothing was archived.")
+    elif requested:
         print(f"archived={archive.archived}")
         if archive.already_archived:
             print(f"already_archived={archive.already_archived}")

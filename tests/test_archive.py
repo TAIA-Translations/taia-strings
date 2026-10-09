@@ -135,7 +135,7 @@ def test_archive_missing_in_toml_must_be_a_bool(repo_dir, base_env, run_cli, fak
 def test_archive_batches_of_1000(repo_dir, base_env, run_cli, fake_taia):
     _seed_server(fake_taia, [f"gone.{i:04d}" for i in range(2300)])
 
-    result = run_cli(["push", "--archive-missing"], base_env)
+    result = run_cli(["push", "--archive-missing", "--force-archive"], base_env)
 
     assert result.exit_code == 0, result.stderr
     assert "archived=2300" in result.stdout
@@ -295,7 +295,8 @@ def test_push_failure_means_no_archive(repo_dir, base_env, run_cli, fake_taia, m
     result = run_cli(["push", "--archive-missing"], base_env)
 
     assert result.exit_code == 2
-    assert _key_gets(fake_taia) == []
+    # Only the read taken before the upload (project size for the archive cap).
+    assert len(_key_gets(fake_taia)) == 1
     assert _archive_posts(fake_taia) == []
     assert not fake_taia.is_archived(PROJECT_ID, "old.one")
 
@@ -357,7 +358,7 @@ def test_archive_failure_midway_reports_partial_count_and_exits_2(
     _seed_server(fake_taia, [f"gone.{i:04d}" for i in range(1500)])
     fake_taia.state.fail_archive_calls = {2}
 
-    result = run_cli(["push", "--archive-missing"], base_env)
+    result = run_cli(["push", "--archive-missing", "--force-archive"], base_env)
 
     assert result.exit_code == 2
     assert "archiving failed after 1000 of 1500 key(s)" in result.stderr
