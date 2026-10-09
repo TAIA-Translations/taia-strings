@@ -11,6 +11,7 @@ from __future__ import annotations
 import json as jsonlib
 import sys
 from argparse import Namespace
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..api import TaiaClient
@@ -20,6 +21,10 @@ from ..formats import Format
 from ..formats.code_json import SourceEntry
 
 MAX_CHUNK_SIZE = 1000
+# `push` lists this many missing keys and counts the rest; thousands of lines
+# would bury the upload report.
+MISSING_KEYS_SHOWN = 10
+ARCHIVE_REASON = "removed_from_source"
 
 
 def _entry_to_segment(entry: SourceEntry) -> dict[str, Any]:
@@ -79,15 +84,32 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     chunk_size = min(args.chunk_size, MAX_CHUNK_SIZE)
     chunks = _chunks(entries, chunk_size)
 
+    client = TaiaClient(config.base_url, config.api_key)
+    local_keys = {e.key for e in entries}
+    left_out_theme = set(scan.skipped_theme)
+
     if args.dry_run:
-        # No network call at all: push's only call to the API is the mutating
-        # batch upsert, so a "dry run" that actually made it would push for
-        # real. The preview is client-side: what would be sent, in how many
-        # chunks, computed from the local file alone.
-        _report_dry_run(entries, chunks, as_json=args.json)
+        # No mutating call at all: push's only writes are the batch upsert
+        # and the archive call, so a "dry run" that made either would act for
+        # real. The upload preview is client-side, computed from the local
+        # file alone. Only when archiving was asked for does a dry run make
+        # one read-only GET, to say what --archive-missing would archive.
+        missing: list[str] | None = []
+        supported = True
+        if config.archive_missing:
+            missing = _find_missing(client, config.project_id, local_keys, pushed=False)
+            supported = missing is not None
+        _report_dry_run(
+            entries,
+            chunks,
+            missing or [],
+            left_out_theme,
+            would_archive=config.archive_missing and supported,
+            supported=supported,
+            as_json=args.json,
+        )
         return 0
 
-    client = TaiaClient(config.base_url, config.api_key)
     created = 0
     updated = 0
     skipped: list[dict[str, Any]] = []
@@ -115,7 +137,81 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         skipped.extend(resp.get("skipped", []))
         translation_version = resp.get("translation_version", translation_version)
 
-    _report(created, updated, skipped, translation_version, as_json=args.json)
+    # The upload ran to the end without an API failure. Only a *clean* upload
+    # is a complete picture of the source: if the server skipped entries, this
+    # run neither checks for departed keys nor archives anything.
+    archive = _MissingKeys(supported=True, checked=not skipped)
+    if skipped:
+        print(
+            "note: not checking for keys that left your files, because the server "
+            "skipped some entries; nothing was archived.",
+            file=sys.stderr,
+        )
+    else:
+        try:
+            found = _find_missing(client, config.project_id, local_keys)
+        except _UntrustedListing as e:
+            found = None
+            archive.checked = False
+            print(
+                f"warning: Taia's key list does not contain {e.absent} key(s) this push "
+                f"just sent, so it cannot be compared with your files; nothing was archived.",
+                file=sys.stderr,
+            )
+            if config.archive_missing:
+                _report(
+                    created, updated, skipped, translation_version,
+                    archive=archive, requested=True, as_json=args.json,
+                )
+                raise ApiError("key list from Taia is inconsistent with the push") from None
+        except ApiError:
+            if config.archive_missing:
+                archive.checked = False
+                _report(
+                    created, updated, skipped, translation_version,
+                    archive=archive, requested=True, as_json=args.json,
+                )
+                print("push succeeded, but listing the keys in Taia failed", file=sys.stderr)
+                raise
+            # Not asked to archive: a failing read-only check must not fail a
+            # push that worked.
+            print(
+                "note: could not list the keys in Taia, so the check for keys that left "
+                "your files was skipped.",
+                file=sys.stderr,
+            )
+            found = None
+            archive.checked = False
+        if found is None:
+            if archive.checked:  # not a failed check: the server has no /keys
+                archive.supported = False
+        else:
+            archive.missing = found
+            archive.left_out_theme = sorted(set(found) & left_out_theme)
+
+    if config.archive_missing and archive.missing:
+        try:
+            archive.archived, archive.already_archived, archive.not_found, version = _archive(
+                client, config.project_id, archive.missing
+            )
+        except _PartialArchive as partial:
+            archive.archived = partial.archived
+            _report(
+                created, updated, skipped, translation_version,
+                archive=archive, requested=True, as_json=args.json,
+            )
+            print(
+                f"archiving failed after {partial.archived} of {len(archive.missing)} key(s)",
+                file=sys.stderr,
+            )
+            raise partial.error from None
+        if version is not None:
+            translation_version = version
+
+    _report(
+        created, updated, skipped, translation_version,
+        archive=archive, requested=config.archive_missing, as_json=args.json,
+    )
 
     if skipped and not args.allow_skipped:
         noun = "entry" if len(skipped) == 1 else "entries"
@@ -123,16 +219,157 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     return 0
 
 
+@dataclass
+class _MissingKeys:
+    """What push learned about keys that are in Taia but not in the files."""
+
+    supported: bool
+    checked: bool = True
+    missing: list[str] = field(default_factory=list)
+    left_out_theme: list[str] = field(default_factory=list)
+    archived: int = 0
+    already_archived: int = 0
+    not_found: list[str] = field(default_factory=list)
+
+
+class _UntrustedListing(Exception):
+    def __init__(self, absent: int) -> None:
+        super().__init__(f"{absent} key(s) just pushed are not in the key list")
+        self.absent = absent
+
+
+class _PartialArchive(Exception):
+    def __init__(self, archived: int, error: ApiError) -> None:
+        super().__init__(str(error))
+        self.archived = archived
+        self.error = error
+
+
+def _find_missing(
+    client: TaiaClient, project_id: str, local_keys: set[str], *, pushed: bool = True
+) -> list[str] | None:
+    """Active keys in Taia that `local_keys` (what push just computed) lacks.
+
+    `pushed=False` (dry run) skips the sanity check that those keys are active.
+
+    None means the server predates key archiving (404 on `/keys`). Any other
+    API failure propagates. The comparison runs against the exact key set push
+    built, theme filter included, so key identity cannot drift from push.
+    """
+    try:
+        resp = client.list_keys(project_id, state="active")
+    except ApiError as e:
+        if e.status == 404:
+            print(
+                "note: this Taia server does not support archiving keys yet; "
+                "skipping the check for keys that left your files.",
+                file=sys.stderr,
+            )
+            return None
+        raise
+    if not isinstance(resp, dict):
+        raise ApiError("GET /keys returned an unexpected body")
+    remote = {
+        item["key"]
+        for item in resp.get("keys") or []
+        if isinstance(item, dict)
+        and isinstance(item.get("key"), str)
+        and not item.get("archived")
+    }
+    absent = local_keys - remote
+    if absent and pushed:
+        # Push just upserted every one of these, and an upsert leaves a key
+        # active. Finding some of them absent means the listing is not in the
+        # same key shape as push, or is truncated, or is another project's:
+        # "everything else is missing" would then be wrong, so say nothing.
+        raise _UntrustedListing(len(absent))
+    return sorted(remote - local_keys)
+
+
+def _archive(
+    client: TaiaClient, project_id: str, keys: list[str]
+) -> tuple[int, int, list[str], int | None]:
+    archived = 0
+    already = 0
+    not_found: list[str] = []
+    version: int | None = None
+    for batch in _chunks(keys, MAX_CHUNK_SIZE):
+        try:
+            resp = client.archive_keys(project_id, batch, ARCHIVE_REASON)
+        except ApiError as e:
+            raise _PartialArchive(archived, e) from e
+        if not isinstance(resp, dict):
+            raise _PartialArchive(
+                archived, ApiError("POST /keys/archive returned an unexpected body")
+            )
+        archived += _count(resp.get("archived"), len(batch))
+        already += _count(resp.get("already_archived"), 0)
+        nf = resp.get("not_found")
+        if isinstance(nf, list):
+            not_found.extend(str(k) for k in nf)
+        version = resp.get("translation_version", version)
+    return archived, already, not_found, version
+
+
+def _count(value: Any, fallback: int) -> int:
+    """A count from the server; anything else than an int falls back instead of crashing."""
+    return value if isinstance(value, int) and not isinstance(value, bool) else fallback
+
+
+def _missing_lines(keys: list[str]) -> list[str]:
+    lines = [f"  {k}" for k in keys[:MISSING_KEYS_SHOWN]]
+    if len(keys) > MISSING_KEYS_SHOWN:
+        lines.append(f"  and {len(keys) - MISSING_KEYS_SHOWN} more")
+    return lines
+
+
+def _missing_headline(n: int) -> str:
+    if n == 1:
+        return "1 key in Taia is no longer in your files."
+    return f"{n} keys in Taia are no longer in your files."
+
+
+def _theme_note(n: int) -> str:
+    return (
+        f"{n} of them {'is a' if n == 1 else 'are'} theme.* key{'' if n == 1 else 's'} "
+        f"this push leaves out; pass --include-theme to keep "
+        f"{'it' if n == 1 else 'them'} instead."
+    )
+
+
 def _report_dry_run(
-    entries: list[SourceEntry], chunks: list[list[SourceEntry]], *, as_json: bool
+    entries: list[SourceEntry],
+    chunks: list[list[SourceEntry]],
+    missing: list[str],
+    left_out_theme: set[str],
+    *,
+    would_archive: bool,
+    supported: bool,
+    as_json: bool,
 ) -> None:
+    theme_missing = sorted(set(missing) & left_out_theme)
     if as_json:
-        print(jsonlib.dumps({"dry_run": True, "entries": len(entries), "chunks": len(chunks)}))
+        payload: dict[str, Any] = {
+            "dry_run": True,
+            "entries": len(entries),
+            "chunks": len(chunks),
+        }
+        if would_archive or not supported:
+            payload["missing_keys"] = missing if supported else None
+            payload["would_archive"] = len(missing)
+            payload["archive_supported"] = supported
+        print(jsonlib.dumps(payload))
         return
     noun = "entry" if len(entries) == 1 else "entries"
     print(f"Would push {len(entries)} {noun} in {len(chunks)} chunk(s).")
     for entry in entries:
         print(f"  {entry.key}")
+    if would_archive and missing:
+        print(f"Would archive {len(missing)} key(s) that are no longer in your files:")
+        for line in _missing_lines(missing):
+            print(line)
+        if theme_missing:
+            print(_theme_note(len(theme_missing)))
 
 
 def _report(
@@ -141,19 +378,24 @@ def _report(
     skipped: list[dict[str, Any]],
     translation_version: int | None,
     *,
+    archive: _MissingKeys | None = None,
+    requested: bool = False,
     as_json: bool,
 ) -> None:
     if as_json:
-        print(
-            jsonlib.dumps(
-                {
-                    "created": created,
-                    "updated": updated,
-                    "skipped": skipped,
-                    "translation_version": translation_version,
-                }
+        payload: dict[str, Any] = {
+            "created": created,
+            "updated": updated,
+            "skipped": skipped,
+            "translation_version": translation_version,
+        }
+        if archive is not None:
+            payload["missing_keys"] = (
+                archive.missing if archive.checked and archive.supported else None
             )
-        )
+            payload["archived"] = archive.archived
+            payload["archive_supported"] = archive.supported
+        print(jsonlib.dumps(payload))
         return
     print(f"created={created} updated={updated} skipped={len(skipped)}")
     if translation_version is not None:
@@ -173,3 +415,33 @@ def _report(
         else:
             where = str(key)
         print(f"  skipped: {where}: {reason}", file=sys.stderr)
+    if archive is not None and (
+        archive.missing or (requested and archive.supported and archive.checked)
+    ):
+        _print_missing(archive, requested)
+
+
+def _print_missing(archive: _MissingKeys, requested: bool) -> None:
+    n = len(archive.missing)
+    if not n:
+        print("archived=0")
+        return
+    if requested:
+        print(f"archived={archive.archived}")
+        if archive.already_archived:
+            print(f"already_archived={archive.already_archived}")
+        if archive.not_found:
+            print(
+                f"warning: {len(archive.not_found)} key(s) were not found in Taia when "
+                f"archiving: {', '.join(archive.not_found[:MISSING_KEYS_SHOWN])}",
+                file=sys.stderr,
+            )
+        print("Archived keys are kept in Taia and come back if they return to your files.")
+    else:
+        print(
+            f"{_missing_headline(n)} Run push --archive-missing to archive them."
+        )
+    for line in _missing_lines(archive.missing):
+        print(line)
+    if archive.left_out_theme:
+        print(_theme_note(len(archive.left_out_theme)))

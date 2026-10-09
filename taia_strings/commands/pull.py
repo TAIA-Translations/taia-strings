@@ -88,6 +88,14 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     return 0
 
 
+def _shown(keys: list[str]) -> str:
+    ordered = sorted(keys)
+    text = ", ".join(ordered[:PREVIEW_KEYS_SHOWN])
+    if len(ordered) > PREVIEW_KEYS_SHOWN:
+        text += f" and {len(ordered) - PREVIEW_KEYS_SHOWN} more"
+    return text
+
+
 def _apply_payload(
     config: Config,
     fmt: Format,
@@ -127,10 +135,15 @@ def _apply_payload(
         # together too). Treat it as a row anomaly worth reporting, never as
         # permission to delete a customer's live production string. Nothing
         # in this tool deletes a key on the strength of a delta.
+        # Since key archiving, the usual reason is a key archived in Taia
+        # (`push --archive-missing`, or an editor): it left the export, and the
+        # delta reports it the way it reports a removal. Same handling: keep
+        # whatever the user has locally. If the key is still in a source file
+        # the next push restores it in Taia.
         print(
             f"warning: {locale}: delta reported {len(removed)} key(s) as removed "
-            f"({', '.join(sorted(removed))}); keeping them locally -- a delta never "
-            f"deletes.",
+            f"or archived in Taia ({_shown(removed)}); keeping them locally "
+            f"-- a delta never deletes.",
             file=sys.stderr,
         )
 

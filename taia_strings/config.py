@@ -29,6 +29,8 @@ class Config:
     locale_map: dict[str, str] = field(default_factory=dict)
     # Docusaurus' own `theme.*` labels: skipped on push and pull unless set (#406).
     include_theme: bool = False
+    # `push` archives keys that left the local files (never deletes them).
+    archive_missing: bool = False
 
 
 def _load_toml(cwd: Path) -> dict[str, Any]:
@@ -100,6 +102,16 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         )
     include_theme = bool(getattr(args, "include_theme", None)) or toml_include_theme
 
+    toml_archive_missing = toml_data.get("archive_missing", False)
+    if not isinstance(toml_archive_missing, bool):
+        raise ConfigError(
+            f"archive_missing in {TOML_FILENAME} must be true or false, "
+            f"got {toml_archive_missing!r}"
+        )
+    archive_missing = bool(getattr(args, "archive_missing", None)) or toml_archive_missing
+    if getattr(args, "no_archive_missing", False):
+        archive_missing = False
+
     return Config(
         api_key=api_key,
         project_id=project_id,
@@ -109,4 +121,5 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         locales=locales,
         locale_map=locale_map,
         include_theme=include_theme,
+        archive_missing=archive_missing,
     )

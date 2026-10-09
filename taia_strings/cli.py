@@ -91,6 +91,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=INCLUDE_THEME_HELP,
     )
+    push_parser.add_argument(
+        "--archive-missing",
+        action="store_true",
+        default=None,
+        help=(
+            "Archive keys that are in Taia but no longer in your files. Nothing is "
+            "deleted, and a key that comes back is restored by the next push "
+            "(config: archive_missing = true)"
+        ),
+    )
+    push_parser.add_argument(
+        "--no-archive-missing",
+        action="store_true",
+        help="Report keys that left your files but archive nothing, even if archive_missing = true",
+    )
     push_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
     pull_parser = subparsers.add_parser(

@@ -49,9 +49,51 @@ Push prints how many it left out. If you do want Taia to handle them, set
 - Turning it on does not make an ordinary `pull` fetch theme translations Taia already had:
   the stored cursor is past them. Run `pull --full` once.
 - A project that was pushed with an earlier version of this tool still has its theme keys in
-  Taia. They stay there (this tool never deletes), and they are simply ignored on pull. You
-  can delete them in the Taia editor. Delete them before you run `translate`: it translates every
+  Taia. They stay there (this tool never deletes), and they are simply ignored on pull. `push
+  --archive-missing` archives them, or you can delete them in the Taia editor. Delete them before you run `translate`: it translates every
   untranslated string in the project, theme keys included, and charges for them.
+
+## When keys leave your code
+
+Delete a string from your files and Taia keeps it. The CLI never deletes anything in Taia.
+What it does instead is **archive** the key: the key, its source text and every translation
+stay on record (proof of service, and ready for reuse), but the key stops appearing in your
+project's key list and in exports.
+
+Every `push` ends by checking which keys Taia holds that your files no longer have, and tells
+you:
+
+```
+12 keys in Taia are no longer in your files. Run push --archive-missing to archive them.
+  old.banner.title
+  old.banner.cta
+  ...
+  and 2 more
+```
+
+Nothing is archived until you ask. Add `--archive-missing` to `push` (or `archive_missing =
+true` to `taia-strings.toml`) and the same run archives them and prints `archived=12`. With
+`--dry-run` it only lists what it would archive; that is the one case where a dry run makes a
+network call, a read-only one.
+
+- `--no-archive-missing` overrides the TOML setting for one run. Keep `archive_missing = true`
+  for the one pipeline that pushes from your main branch: a push from an older branch would
+  archive keys that only exist on main (the next push from main restores them).
+- **Archive is not delete.** An archived key can be brought back; a deleted one cannot.
+- **Restore is automatic.** If the key returns to your files, the next `push` restores it with
+  its translations, no flag needed.
+- **Archived keys do not count** toward your plan's string limit.
+- The check compares against exactly what that push sent. `theme.*` keys are left out of a
+  default push, so Taia keys of that kind count as missing too, and the message says so. Pass
+  `--include-theme` if you want them kept.
+- It archives nothing when the push failed, stopped partway, or the server skipped entries.
+  Pointing `--dir` or `--source-locale` at the wrong place looks like "everything left your
+  files", so check the list on a first run before you add the flag to a schedule.
+- `push --json` carries a `missing_keys` array (`null` when the check was not run) and an
+  `archived` count. A server too old to support archiving prints one line saying so; the push
+  itself still succeeds and exits `0`.
+- `pull` treats a key archived in Taia like any other key the server stops reporting: it
+  mentions it and keeps whatever you have in your files.
 
 ## Install
 
@@ -90,6 +132,7 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
+| `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
 
 `taia-strings.toml`:
 
@@ -99,6 +142,7 @@ base_url = "https://api.taia.io"
 source_locale = "en"
 locales = ["sl", "de"]
 # include_theme = true   # also push/pull Docusaurus' own theme.* labels; see above
+# archive_missing = true # push archives keys that left your files; see "When keys leave your code"
 
 [locale_map]
 # Docusaurus locale dir name -> Taia language code, only where they differ.

@@ -272,7 +272,15 @@ def test_push_json_emits_exactly_one_parseable_object_and_nothing_else(
     lines = [line for line in result.stdout.splitlines() if line.strip()]
     assert len(lines) == 1
     payload = json.loads(lines[0])
-    assert set(payload) == {"created", "updated", "skipped", "translation_version"}
+    assert set(payload) == {
+        "created",
+        "updated",
+        "skipped",
+        "translation_version",
+        "missing_keys",
+        "archived",
+        "archive_supported",
+    }
 
 
 def test_push_mid_chunk_failure_prints_partial_totals_before_raising(
