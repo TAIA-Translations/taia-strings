@@ -95,6 +95,22 @@ class TaiaClient:
         path = f"/api/v1/strings/{project_id}/segments/batch"
         return self._request("POST", path, {"segments": segments})
 
+    def list_keys(self, project_id: str, state: str = "active") -> dict[str, Any]:
+        """GET `.../keys?state=active|archived|all`.
+
+        Raises `ApiError` with `status == 404` on a server that predates key
+        archiving; callers that can live without it check for that.
+        """
+        query = urllib.parse.urlencode({"state": state})
+        return self._request("GET", f"/api/v1/strings/{project_id}/keys?{query}")
+
+    def archive_keys(
+        self, project_id: str, keys: list[str], reason: str = "removed_from_source"
+    ) -> dict[str, Any]:
+        """POST one batch (already capped at 1000) to `.../keys/archive`."""
+        path = f"/api/v1/strings/{project_id}/keys/archive"
+        return self._request("POST", path, {"keys": keys, "reason": reason})
+
     def translate(
         self,
         project_id: str,
