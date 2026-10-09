@@ -423,20 +423,6 @@ def test_failed_read_before_upload_still_allows_a_small_archive(
     assert "archived=20" in result.stdout
 
 
-def test_failed_read_before_upload_is_overridden_by_force(
-    repo_dir, base_env, run_cli, fake_taia, monkeypatch
-):
-    _local(repo_dir, 5)
-    _seed_server(fake_taia, _gone(30))
-    _fail_first_listing(monkeypatch)
-
-    result = run_cli(["push", "--archive-missing", "--force-archive", "--json"], base_env)
-
-    assert result.exit_code == 0, result.stderr
-    assert result.json()["archived"] == 30
-    assert result.json()["active_keys"] is None
-
-
 def test_active_keys_is_only_reported_when_archiving_was_asked_for(
     repo_dir, base_env, run_cli, fake_taia
 ):
@@ -448,3 +434,60 @@ def test_active_keys_is_only_reported_when_archiving_was_asked_for(
 
     assert plain["active_keys"] is None
     assert asked["active_keys"] == 13  # second run: the first push already added the 10
+
+
+def test_force_archive_skips_the_pre_upload_read(repo_dir, base_env, run_cli, fake_taia):
+    _local(repo_dir, 5)
+    _seed_server(fake_taia, _gone(30))
+    fake_taia.request_log.clear()
+
+    result = run_cli(["push", "--archive-missing", "--force-archive"], base_env)
+
+    assert result.exit_code == 0, result.stderr
+    # One listing, after the upload; none before it.
+    gets = [i for i, (m, p, _) in enumerate(fake_taia.request_log) if m == "GET"]
+    posts = [i for i, (m, p, _) in enumerate(fake_taia.request_log) if "segments/batch" in p]
+    assert len(gets) == 1 and gets[0] > posts[0]
+    assert "could not read" not in result.stderr
+
+
+def _theme_project(repo_dir, fake_taia):
+    theme = [f"theme.Key{i:02d}" for i in range(25)]
+    _write(
+        _en(repo_dir),
+        {**{k: {"message": k} for k in _keep(2)}, **{k: {"message": k} for k in theme}},
+    )
+    _seed_server(fake_taia, theme)
+
+
+def test_blocked_error_mentions_include_theme_when_theme_keys_are_missing(
+    repo_dir, base_env, run_cli, fake_taia
+):
+    _theme_project(repo_dir, fake_taia)
+
+    result = run_cli(["push", "--archive-missing"], base_env)
+
+    assert result.exit_code == 2
+    assert "25 of them are theme.* keys this push leaves out" in result.stderr
+    assert "--include-theme" in result.stderr
+
+
+def test_blocked_dry_run_mentions_include_theme(repo_dir, base_env, run_cli, fake_taia):
+    _theme_project(repo_dir, fake_taia)
+
+    result = run_cli(["push", "--dry-run", "--archive-missing"], base_env)
+
+    assert "Would refuse to archive 25" in result.stdout
+    assert "25 of them are theme.* keys this push leaves out" in result.stdout
+
+
+def test_blocked_error_has_no_theme_hint_without_theme_keys(
+    repo_dir, base_env, run_cli, fake_taia
+):
+    _local(repo_dir, 5)
+    _seed_server(fake_taia, _gone(30))
+
+    result = run_cli(["push", "--archive-missing"], base_env)
+
+    assert result.exit_code == 2
+    assert "theme" not in result.stderr

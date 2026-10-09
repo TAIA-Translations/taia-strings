@@ -95,7 +95,7 @@ network call, a read-only one.
   Pointing `--dir` or `--source-locale` at the wrong place looks like "everything left your
   files", so check the list on a first run before you add the flag to a schedule.
 - `push --json` carries a `missing_keys` array (`null` when the check was not run), an
-  `archived` count, `active_keys` (the project's key count before the push, only when archiving was asked for), `archive_blocked` (`true` when the cap refused) and `unexpected_archived_keys` (keys Taia archived that the push did not ask for; also warned about on stderr). A server too old to support archiving prints one line saying so; the push
+  `archived` count, `active_keys` (the project's key count before the push, only when archiving was asked for, and not on a real run with `--force-archive`, which skips the read), `archive_blocked` (`true` when the cap refused) and `unexpected_archived_keys` (keys Taia archived that the push did not ask for; also warned about on stderr). A server too old to support archiving prints one line saying so; the push
   itself still succeeds and exits `0`.
 - `pull` treats a key archived in Taia like any other key the server stops reporting: it
   mentions it and keeps whatever you have in your files.
@@ -331,7 +331,7 @@ above. Schedule it for the corrupt-cursor recovery, not because it's secretly a 
 |---|---|
 | `0` | Ok. |
 | `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local translation file. Fix the invocation or the file, don't retry as-is. |
-| `2` | The Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again. |
+| `2` | `push --archive-missing` refused to archive more than half of the project (the safety cap): not worth retrying, check `--dir` and `--source-locale` or pass `--force-archive`. Otherwise: the Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again. |
 | `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. |
 | `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report -- without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
 

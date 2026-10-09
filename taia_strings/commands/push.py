@@ -133,7 +133,8 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         return 0
 
     active_before: int | None = None
-    if config.archive_missing:
+    if config.archive_missing and not args.force_archive:
+        # Only the cap needs the size, and --force-archive skips the cap.
         active_before = _active_before_push(client, config.project_id)
 
     created = 0
@@ -223,7 +224,10 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
                 created, updated, skipped, translation_version,
                 archive=archive, requested=True, as_json=args.json,
             )
-            raise ArchiveBlockedError(_blocked_message(len(archive.missing), archive.active))
+            raise ArchiveBlockedError(_blocked_message(
+                    len(archive.missing), archive.active, len(archive.left_out_theme)
+                )
+            )
         try:
             (
                 archive.archived,
@@ -290,7 +294,7 @@ class _PartialArchive(Exception):
         self.unexpected = unexpected
 
 
-def _blocked_message(missing: int, active: int | None) -> str:
+def _blocked_message(missing: int, active: int | None, theme_missing: int = 0) -> str:
     what = (
         f"{missing} of {active} active keys in Taia: that is more than half of the project"
         if active is not None
@@ -304,6 +308,7 @@ def _blocked_message(missing: int, active: int | None) -> str:
         f"(the upload itself went through).\n"
         f"Check the list with a plain `push` (without --archive-missing). If you do want these "
         f"keys archived, run again with --force-archive."
+        + (f"\n{_theme_note(theme_missing)}" if theme_missing else "")
     )
 
 
@@ -479,6 +484,8 @@ def _report_dry_run(
         )
         for line in _missing_lines(missing):
             print(line)
+        if theme_missing:
+            print(_theme_note(len(theme_missing)))
     elif would_archive and missing:
         print(f"Would archive {len(missing)} key(s) that are no longer in your files:")
         for line in _missing_lines(missing):
