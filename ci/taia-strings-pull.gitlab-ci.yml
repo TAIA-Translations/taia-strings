@@ -22,11 +22,29 @@
 #                             the package is published to PyPI.
 #   TAIA_STRINGS_PUSH_TOKEN - a token with push access to THIS (your) repo,
 #                             used to commit the pulled translations and open
-#                             the MR (a GitLab project access token or
-#                             personal access token with `write_repository`
-#                             AND `api` scope -- without `api` the merge-request
-#                             request below fails loudly instead of silently,
-#                             see --fail-with-body)
+#                             the MR, with `write_repository` AND `api` scope
+#                             -- without `api` the merge-request request below
+#                             fails loudly instead of silently (see
+#                             --fail-with-body). On gitlab.com Free this has
+#                             to be a personal access token: Free can't
+#                             create project access tokens, and a deploy
+#                             token can't push or carry `api` scope. On a paid
+#                             tier, prefer a project access token, so the
+#                             token isn't tied to one person's account.
+#
+# Optional CI/CD variables:
+#   TAIA_STRINGS_INSTALL_USER - the username that goes with
+#                             TAIA_STRINGS_INSTALL_TOKEN. A GitLab deploy
+#                             token only authenticates with its own username,
+#                             `gitlab+deploy-token-<N>` by default (shown
+#                             when the token is created), and 401s with
+#                             anything else. Leave it unset for a
+#                             personal access token (defaults to `oauth2`).
+#   TAIA_STRINGS_REF        - the taia-strings branch, tag or commit to install
+#                             (default `master`, the latest release). Set it
+#                             to a commit SHA (or a release tag, once there
+#                             are any) to pin the version you tested against,
+#                             so a new release can't change your nightly job.
 #
 # This job never passes --locale, so it relies entirely on `locales` being
 # set in your repo's taia-strings.toml. Without that, `pull` refuses
@@ -61,7 +79,7 @@
     # repo, authenticated with a read-only token. Swap this for
     # `pip install taia-strings` once it's published, and drop
     # TAIA_STRINGS_INSTALL_TOKEN entirely.
-    - pip install --quiet "git+https://oauth2:${TAIA_STRINGS_INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@master"
+    - pip install --quiet "git+https://${TAIA_STRINGS_INSTALL_USER:-oauth2}:${TAIA_STRINGS_INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@${TAIA_STRINGS_REF:-master}"
     # There is no `/gate` endpoint on the Strings API: nothing on the server
     # tells a delta consumer "this is what's mergeable right now" except the
     # `status` filter on export. So this job asks for `status=approved`
