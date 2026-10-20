@@ -103,13 +103,16 @@ network call, a read-only one.
 ## Install
 
 ```
-pip install "git+https://oauth2:<token>@gitlab.com/taia-team/taia-strings.git@master"
+pip install "git+https://<user>:<token>@gitlab.com/taia-team/taia-strings.git@master"
 ```
 
 This repo is private right now, so a plain `git+https://gitlab.com/...` URL 401s: you need a
-token with read access to it (a GitLab deploy token or personal access token) in the URL. It
-isn't on PyPI yet either. Both problems go away once the package is published: the install
-becomes `pip install taia-strings`, no token needed.
+token with read access to it in the URL. With a **deploy token** from Taia, `<user>` is the
+token's own username, `gitlab+deploy-token-<N>` by default (it comes with the token); any
+other username gets a 401. With a **personal access token**, use `oauth2`. `master` is the
+latest release; replace it with a commit SHA (or a release tag, once there are any) to pin a
+version. It isn't on PyPI yet either. Both problems go away once the package is published: the install becomes `pip install taia-strings`, no token
+needed.
 
 In CI, don't `include:` this repo's own `ci/taia-strings-pull.gitlab-ci.yml` -- your project
 has no access to a private repo it doesn't own, so the `include:` itself would fail the same
@@ -317,7 +320,10 @@ runs `pull`, and if anything changed, commits it to a new branch and opens a mer
 using the GitLab API. It needs `TAIA_API_KEY`, `TAIA_PROJECT_ID`, a read-capable token to
 install the package (`TAIA_STRINGS_INSTALL_TOKEN`, not needed once it's published), and a
 push-capable token for your own repo (`TAIA_STRINGS_PUSH_TOKEN`), all set as masked CI/CD
-variables. Full detail is in the comment at the top of the file.
+variables. A deploy token also needs its username in `TAIA_STRINGS_INSTALL_USER`. On
+gitlab.com Free the push token has to be a personal access token with `write_repository` and
+`api`: Free can't create project access tokens, and deploy tokens can't push or carry `api`. Full
+detail is in the comment at the top of the file.
 
 Set up **two** schedules: a frequent one for the ordinary delta pull, and a separate weekly
 one that adds `--full` to the same job. **Be precise about what that weekly run buys you**: it
