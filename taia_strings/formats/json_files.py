@@ -311,6 +311,7 @@ class JsonFiles:
         translations: dict[str, str],
         include_theme: bool = False,
         source_locale: str | None = None,
+        approved: bool = True,
     ) -> None:
         """Merge `translations` into the locale's files; write each changed one atomically.
 
