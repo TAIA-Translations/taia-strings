@@ -4,8 +4,10 @@ A command-line tool for pushing UI strings to Taia and pulling translations back
 in your own repo or CI. It talks to the public Taia API with your own API key and holds none
 of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-Right now it understands one format: the JSON files Docusaurus keeps under
-`i18n/<locale>/`, the ones `npm run write-translations` produces. Push reads your
+It understands two formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
+default, the ones `npm run write-translations` produces), and plain JSON locale files of the
+kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below).
+Push reads your
 source-locale files (English by default) and sends them to Taia. Translate asks Taia to
 machine-translate what is still untranslated. Pull writes approved translations back into
 each target locale's files.
@@ -29,6 +31,40 @@ docusaurus-theme-classic/navbar.json#title       (from navbar.json)
 You will see those longer names in the Taia editor. Pull uses the same name to put each
 translation back in the right file, and creates the file (and its folder) if the locale
 does not have it yet.
+
+## Plain JSON files (i18next, react-intl, vue-i18n)
+
+Set `format = "json"` in `taia-strings.toml` (or pass `--format json` to `push` and `pull`)
+and say where the files are with `path`, relative to `--dir`. It must contain `{locale}`:
+
+```toml
+format = "json"
+path = "locales/{locale}.json"        # one file per locale
+# path = "locales/{locale}/*.json"    # a folder per locale, one file per namespace
+```
+
+The default `path` is `{locale}.json`.
+
+- **Nested objects are fine.** `{"nav": {"home": "Home"}}` reaches Taia as the key
+  `nav.home`, and pull writes it back nested.
+- **A dot inside a key is escaped**, so it can't be mistaken for nesting: `{"v1.2": "..."}` is
+  sent as `v1\.2`, and a backslash in a key as `\\`. A flat file (`{"nav.home": "Home"}`,
+  i18next with `keySeparator: false`) therefore shows `nav\.home` in the Taia editor, and
+  pull writes it back flat, exactly as it was.
+- **With a `*` in `path`**, each key starts with what the `*` matched, so two namespaces can
+  both have a `title`: `common#title` for `locales/en/common.json`, `auth#title` for
+  `auth.json`. One `*` at most, and only in the file name.
+- **Only text is translated.** Arrays, numbers, `true`/`false`/`null` and empty objects are
+  listed on push and left alone. Pull never removes or changes them, and writes numbers back
+  exactly as your file had them.
+- **i18next plurals are just keys.** `items_one` and `items_other` are two strings, each
+  translated on its own. Taia only sees the forms your source file has, so a language with
+  more forms than English (Slovenian has four) doesn't get its extra ones yet.
+- **Pull only adds and overwrites.** It reads the locale's existing file, sets the translated
+  values in it and writes it back, so keys Taia doesn't know about (one you haven't pushed
+  yet, say) stay. Key order and indentation are kept, new keys go where the source file has
+  them, and a file with nothing new in it isn't rewritten at all. A missing file is created.
+- `theme.*` keys are an ordinary key here; `include_theme` is for Docusaurus only.
 
 ## Docusaurus' own `theme.*` labels are skipped
 
@@ -103,13 +139,16 @@ network call, a read-only one.
 ## Install
 
 ```
-pip install "git+https://oauth2:<token>@gitlab.com/taia-team/taia-strings.git@master"
+pip install "git+https://<user>:<token>@gitlab.com/taia-team/taia-strings.git@master"
 ```
 
 This repo is private right now, so a plain `git+https://gitlab.com/...` URL 401s: you need a
-token with read access to it (a GitLab deploy token or personal access token) in the URL. It
-isn't on PyPI yet either. Both problems go away once the package is published: the install
-becomes `pip install taia-strings`, no token needed.
+token with read access to it in the URL. With a **deploy token** from Taia, `<user>` is the
+token's own username, `gitlab+deploy-token-<N>` by default (it comes with the token); any
+other username gets a 401. With a **personal access token**, use `oauth2`. `master` is the
+latest release; replace it with a commit SHA (or a release tag, once there are any) to pin a
+version. It isn't on PyPI yet either. Both problems go away once the package is published: the install becomes `pip install taia-strings`, no token
+needed.
 
 In CI, don't `include:` this repo's own `ci/taia-strings-pull.gitlab-ci.yml` -- your project
 has no access to a private repo it doesn't own, so the `include:` itself would fail the same
@@ -135,7 +174,9 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--api-key` | `TAIA_API_KEY` | (required) | Your Taia API key |
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
-| `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` |
+| `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files |
+| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` | `json` only: where the files are, with `{locale}` |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
 | `--force-archive` (push) | none | off | Archive even past the safety cap (more than half the keys) |
@@ -317,7 +358,10 @@ runs `pull`, and if anything changed, commits it to a new branch and opens a mer
 using the GitLab API. It needs `TAIA_API_KEY`, `TAIA_PROJECT_ID`, a read-capable token to
 install the package (`TAIA_STRINGS_INSTALL_TOKEN`, not needed once it's published), and a
 push-capable token for your own repo (`TAIA_STRINGS_PUSH_TOKEN`), all set as masked CI/CD
-variables. Full detail is in the comment at the top of the file.
+variables. A deploy token also needs its username in `TAIA_STRINGS_INSTALL_USER`. On
+gitlab.com Free the push token has to be a personal access token with `write_repository` and
+`api`: Free can't create project access tokens, and deploy tokens can't push or carry `api`. Full
+detail is in the comment at the top of the file.
 
 Set up **two** schedules: a frequent one for the ordinary delta pull, and a separate weekly
 one that adds `--full` to the same job. **Be precise about what that weekly run buys you**: it

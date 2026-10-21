@@ -1,0 +1,7 @@
+[
+  ["auth#title", "Log in"],
+  ["auth#error.wrongPassword", "That password is not right."],
+  ["common#title", "Translate anything"],
+  ["common#nav.home", "Home"],
+  ["common#nav.docs", "Docs"]
+]
