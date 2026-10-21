@@ -31,6 +31,10 @@ class Config:
     include_theme: bool = False
     # `push` archives keys that left the local files (never deletes them).
     archive_missing: bool = False
+    # On-disk shape: "docusaurus-code-json" (default) or "json" (#455).
+    format: str = "docusaurus-code-json"
+    # `json` only: where the files are, relative to `dir`, with `{locale}`.
+    path: str | None = None
 
 
 def _load_toml(cwd: Path) -> dict[str, Any]:
@@ -112,6 +116,15 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
     if getattr(args, "no_archive_missing", False):
         archive_missing = False
 
+    format_ = getattr(args, "format", None) or toml_data.get("format") or "docusaurus-code-json"
+    if not isinstance(format_, str):
+        raise ConfigError(f"format in {TOML_FILENAME} must be a string, got {format_!r}")
+    path = getattr(args, "path", None)
+    if path is None:
+        path = toml_data.get("path")
+    if path is not None and not isinstance(path, str):
+        raise ConfigError(f"path in {TOML_FILENAME} must be a string, got {path!r}")
+
     return Config(
         api_key=api_key,
         project_id=project_id,
@@ -122,4 +135,6 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         locale_map=locale_map,
         include_theme=include_theme,
         archive_missing=archive_missing,
+        format=format_,
+        path=path,
     )

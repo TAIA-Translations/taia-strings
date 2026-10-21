@@ -69,7 +69,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     # created=0 updated=0 skipped=0, and exit 0 -- the exact CI failure the
     # exit-code contract exists to prevent.
     source_path = fmt.path_for_locale(config.dir, source_locale)
-    if not source_path.is_file():
+    if not fmt.has_source(config.dir, source_locale):
         raise ConfigError(
             f"Source locale file not found: {source_path} "
             f"(checked --source-locale '{source_locale}' under --dir '{config.dir}')"

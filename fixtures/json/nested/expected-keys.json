@@ -1,0 +1,12 @@
+[
+  ["nav.home", "Home"],
+  ["nav.pricing", "Pricing"],
+  ["nav.account.settings", "Settings"],
+  ["nav.account.logOut", "Log out"],
+  ["v1\\.2", "Version 1.2 is out"],
+  ["path\\\\to", "Backslash in a key"],
+  ["cart.items_one", "{{count}} item"],
+  ["cart.items_other", "{{count}} items"],
+  ["editor.approve", "Approve"],
+  ["greeting", "Grüß Gott, {{name}}"]
+]

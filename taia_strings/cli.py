@@ -15,8 +15,6 @@ from .config import resolve_config
 from .errors import TaiaStringsError
 from .formats import get_format
 
-DEFAULT_FORMAT = "docusaurus-code-json"
-
 # The three facts that must reach --help in plain words, per the spec: what a
 # source edit costs, why a delta-only schedule is not enough on its own, and
 # what --preview actually asks the server for.
@@ -55,7 +53,26 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
         "--base-url", default=None, help="API base URL (env: TAIA_BASE_URL, default https://api.taia.io)"
     )
     parser.add_argument(
-        "--dir", default=None, help="Repo root holding i18n/ (env: TAIA_STRINGS_DIR, default .)"
+        "--dir",
+        default=None,
+        help="Repo root holding the locale files (env: TAIA_STRINGS_DIR, default .)",
+    )
+
+
+def _add_format_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--format",
+        default=None,
+        help="File format: docusaurus-code-json (default) or json (config: format)",
+    )
+    parser.add_argument(
+        "--path",
+        default=None,
+        help=(
+            "json format only: where the files are, relative to --dir, with {locale}, "
+            "e.g. 'locales/{locale}.json' or 'locales/{locale}/*.json' "
+            "(config: path, default '{locale}.json')"
+        ),
     )
 
 
@@ -73,6 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
         "push", help="Send the source-locale file to Taia (upsert by key)."
     )
     _add_global_options(push_parser)
+    _add_format_options(push_parser)
     push_parser.add_argument(
         "--source-locale", default=None, help="Source locale dir (default: en)"
     )
@@ -120,6 +138,7 @@ def build_parser() -> argparse.ArgumentParser:
         "pull", help="Fetch translations back into the locale files."
     )
     _add_global_options(pull_parser)
+    _add_format_options(pull_parser)
     pull_parser.add_argument(
         "--locale",
         action="append",
@@ -181,10 +200,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         config = resolve_config(args, os.environ)
-        fmt = get_format(DEFAULT_FORMAT)
-        if args.command == "push":
-            return push_cmd.run(args, config, fmt)
-        if args.command == "pull":
+        if args.command in ("push", "pull"):
+            source_locale = getattr(args, "source_locale", None) or config.source_locale
+            fmt = get_format(config.format, config.path, source_locale)
+            if args.command == "push":
+                return push_cmd.run(args, config, fmt)
             return pull_cmd.run(args, config, fmt)
         if args.command == "translate":
             return translate_cmd.run(args, config)
