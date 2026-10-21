@@ -268,7 +268,7 @@ def test_bad_path_patterns_are_refused(pattern):
 
 
 def test_path_with_the_docusaurus_format_is_an_error():
-    with pytest.raises(ConfigError, match="only used by format 'json'"):
+    with pytest.raises(ConfigError, match="only used by formats 'json' and 'po'"):
         get_format("docusaurus-code-json", "{locale}.json")
 
 

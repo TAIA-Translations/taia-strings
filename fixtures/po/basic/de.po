@@ -1,0 +1,54 @@
+# German translations for subdomain_parser package.
+# Translator: Erika Muster, 2009.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: subdomain-parser 1.1\n"
+"Language-Team: German\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: ../parser_include.c:123
+#, c-format
+msgid "Error: basedir %s is not a directory, skipping.\n"
+msgstr "Fehler: Basisverzeichnis %s ist kein Verzeichnis, wird übersprungen.\n"
+
+# Translator note: please re-check this one.
+#: ../parser_include.c:113
+#, fuzzy
+#| msgid "Error: Out of memory"
+#| msgstr "Fehler: Speicher voll"
+msgid "Error: Out of memory.\n"
+msgstr "Fehler: Speicher voll\n"
+
+#. Translators: the verb, as on a button.
+#: ../ui.c:10
+msgctxt "menu"
+msgid "Open"
+msgstr "Öffnen"
+
+#: ../ui.c:20
+msgid ""
+"Quote \"this\", tab\there, backslash \\ and a "
+"newline\n"
+"second line of the same message"
+msgstr ""
+"Zitat \"dies\", Tab\there, Rückstrich \\ und ein Zeilenumbruch\n"
+"zweite Zeile derselben Nachricht"
+
+#: ../ui.c:30
+#, c-format
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] "%d Datei"
+msgstr[1] "%d Dateien"
+
+#. Only in the German file.
+msgid "Only German"
+msgstr "Nur Deutsch"
+
+#~ msgid "Old string"
+#~ msgstr "Alter Text"

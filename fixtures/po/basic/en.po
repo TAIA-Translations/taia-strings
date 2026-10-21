@@ -1,0 +1,66 @@
+# English translations for subdomain_parser package.
+# Copyright (C) 2005 Immunix, Inc.
+# This file is distributed under the same license as the subdomain_parser package.
+# Steve Beattie <steve@immunix.com>, 2005.
+#
+msgid ""
+msgstr ""
+"Project-Id-Version: subdomain-parser 1.1\n"
+"Report-Msgid-Bugs-To: apparmor-general@forge.novell.com\n"
+"POT-Creation-Date: 2010-10-06 14:19-0400\n"
+"PO-Revision-Date: 2008-04-25 15:23+0200\n"
+"Last-Translator: Steve Beattie <steve@immunix.com>\n"
+"Language-Team: English\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#: ../parser_include.c:123
+#, c-format
+msgid "Error: basedir %s is not a directory, skipping.\n"
+msgstr ""
+
+#: ../parser_include.c:113
+#, fuzzy
+msgid "Error: Out of memory.\n"
+msgstr "Error: Out of Memory\n"
+
+#. Translators: the verb, as on a button.
+#: ../ui.c:10
+msgctxt "menu"
+msgid "Open"
+msgstr ""
+
+#. Translators: the adjective, as in "the door is open".
+#: ../ui.c:11
+msgctxt "state"
+msgid "Open"
+msgstr ""
+
+#: ../ui.c:20
+msgid ""
+"Quote \"this\", tab\there, backslash \\ and a newline\n"
+"second line of the same message"
+msgstr ""
+
+#: ../ui.c:30
+#, c-format
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] ""
+msgstr[1] ""
+
+#: ../ui.c:40
+msgid "Save"
+msgstr ""
+
+#. Translators: keep it short.
+#. Shown on a button.
+#: ../ui.c:50
+msgid "Cancel"
+msgstr ""
+
+#~ msgid "Old string"
+#~ msgstr "Alter Text"

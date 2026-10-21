@@ -159,7 +159,11 @@ def _apply_payload(
 
     if translations:
         fmt.write_translations(
-            config.dir, locale, translations, include_theme=config.include_theme
+            config.dir,
+            locale,
+            translations,
+            include_theme=config.include_theme,
+            approved=not args.preview,
         )
 
     if args.preview:

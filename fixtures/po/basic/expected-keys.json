@@ -1,0 +1,30 @@
+[
+  [
+    "Error: basedir %s is not a directory, skipping.\n",
+    "Error: basedir %s is not a directory, skipping.\n"
+  ],
+  [
+    "Error: Out of memory.\n",
+    "Error: Out of memory.\n"
+  ],
+  [
+    "menu\u0004Open",
+    "Open"
+  ],
+  [
+    "state\u0004Open",
+    "Open"
+  ],
+  [
+    "Quote \"this\", tab\there, backslash \\ and a newline\nsecond line of the same message",
+    "Quote \"this\", tab\there, backslash \\ and a newline\nsecond line of the same message"
+  ],
+  [
+    "Save",
+    "Save"
+  ],
+  [
+    "Cancel",
+    "Cancel"
+  ]
+]

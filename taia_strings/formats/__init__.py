@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from ..errors import ConfigError
-from . import code_json, json_files
+from . import code_json, json_files, po_files
 from .code_json import SourceEntry, SourceScan
 
 
@@ -60,6 +60,19 @@ def json_format(path: str, source_locale: str) -> Format:
     )
 
 
+def po_format(path: str, source_locale: str, source_path: str | None = None) -> Format:
+    """The gettext `po` format for one `path` pattern (see `po_files`)."""
+    files = po_files.PoFiles(path, source_path, source_locale)
+    return Format(
+        name="po",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+    )
+
+
 FORMATS: dict[str, Format] = {
     "docusaurus-code-json": Format(
         name="docusaurus-code-json",
@@ -70,17 +83,27 @@ FORMATS: dict[str, Format] = {
 }
 
 
-KNOWN_FORMATS = ("docusaurus-code-json", "json")
+KNOWN_FORMATS = ("docusaurus-code-json", "json", "po")
 
 
 def get_format(
-    name: str, path: str | None = None, source_locale: str = "en"
+    name: str,
+    path: str | None = None,
+    source_locale: str = "en",
+    source_path: str | None = None,
 ) -> Format:
+    if source_path is not None and name != "po":
+        raise ConfigError(f"source_path is only used by format 'po', not '{name}'")
+    if name == "po":
+        return po_format(
+            po_files.DEFAULT_PATH if path is None else path, source_locale, source_path
+        )
     if name == "json":
         return json_format(json_files.DEFAULT_PATH if path is None else path, source_locale)
     if path is not None:
         raise ConfigError(
-            f"path is only used by format 'json'; format '{name}' always reads i18n/<locale>/"
+            f"path is only used by formats 'json' and 'po'; "
+            f"format '{name}' always reads i18n/<locale>/"
         )
     try:
         return FORMATS[name]
