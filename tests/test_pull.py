@@ -294,7 +294,7 @@ def test_cursor_not_saved_when_write_fails(base_env, repo_dir, run_cli, fake_tai
 
     real_fmt = get_format("docusaurus-code-json")
     broken_fmt = dataclasses.replace(real_fmt, write_translations=_boom)
-    monkeypatch.setattr(cli_mod, "get_format", lambda name: broken_fmt)
+    monkeypatch.setattr(cli_mod, "get_format", lambda *a, **kw: broken_fmt)
 
     result = run_cli(["pull", "--locale", "sl", "--json"], base_env)
 

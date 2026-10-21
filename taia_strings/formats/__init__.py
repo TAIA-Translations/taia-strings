@@ -1,18 +1,19 @@
 """Format registry.
 
 A format bundles the read (for `push`) and write (for `pull`) sides for one
-on-disk shape, so a second format can be added later without touching the
-`push`/`pull` commands themselves.
+on-disk shape, so a format can be added without touching the `push`/`pull`
+commands themselves.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from ..errors import ConfigError
-from . import code_json
+from . import code_json, json_files
 from .code_json import SourceEntry, SourceScan
 
 
@@ -29,6 +30,34 @@ class Format:
     split_theme_keys: Callable[..., tuple[dict[str, str], list[str]]] = (
         code_json.split_theme_keys
     )
+    # (root, locale) -> whether the source locale has anything to read. None:
+    # `path_for_locale(...)` is a file that must exist.
+    source_present: Callable[[str | Path, str], bool] | None = None
+
+    def has_source(self, root: str | Path, locale: str) -> bool:
+        if self.source_present is not None:
+            return self.source_present(root, locale)
+        return self.path_for_locale(root, locale).is_file()
+
+
+def _no_theme_keys(
+    translations: dict[str, str], include_theme: bool
+) -> tuple[dict[str, str], list[str]]:
+    return dict(translations), []
+
+
+def json_format(path: str, source_locale: str) -> Format:
+    """The generic `json` format for one `path` pattern (see `json_files`)."""
+    files = json_files.JsonFiles(path)
+    return Format(
+        name="json",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+        source_present=files.source_present,
+    )
 
 
 FORMATS: dict[str, Format] = {
@@ -41,9 +70,20 @@ FORMATS: dict[str, Format] = {
 }
 
 
-def get_format(name: str) -> Format:
+KNOWN_FORMATS = ("docusaurus-code-json", "json")
+
+
+def get_format(
+    name: str, path: str | None = None, source_locale: str = "en"
+) -> Format:
+    if name == "json":
+        return json_format(json_files.DEFAULT_PATH if path is None else path, source_locale)
+    if path is not None:
+        raise ConfigError(
+            f"path is only used by format 'json'; format '{name}' always reads i18n/<locale>/"
+        )
     try:
         return FORMATS[name]
     except KeyError:
-        known = ", ".join(sorted(FORMATS))
+        known = ", ".join(KNOWN_FORMATS)
         raise ConfigError(f"Unknown format '{name}'; known formats: {known}") from None
