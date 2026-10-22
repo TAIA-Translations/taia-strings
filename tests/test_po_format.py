@@ -956,6 +956,90 @@ def test_inserting_a_key_replaces_its_obsolete_entry(tmp_path):
     assert [e.key for e in _po().load(tmp_path / "de.po").entries()] == ["A", "B"]
 
 
+def test_reviving_an_obsolete_entry_takes_its_comment_and_flags_with_it(tmp_path):
+    # Hand-edited: an obsolete entry in the middle, with its own comment and fuzzy flag.
+    _write(tmp_path / "en.po", 'msgid "A"\nmsgstr ""\n\nmsgid "B"\nmsgstr ""\n\n'
+           'msgid "D"\nmsgstr ""\n')
+    _write(
+        tmp_path / "de.po",
+        'msgid "A"\nmsgstr "a"\n\n# old note\n#, fuzzy\n#~ msgid "B"\n#~ msgstr "b-old"\n\n'
+        'msgid "D"\nmsgstr "d"\n',
+    )
+    get_format("po", "{locale}.po", "en").write_translations(
+        tmp_path, "de", {"B": "b"}, source_locale="en"
+    )
+    text = (tmp_path / "de.po").read_text(encoding="utf-8")
+    assert "old note" not in text and "fuzzy" not in text and "b-old" not in text
+    entries = _po().load(tmp_path / "de.po").entries()
+    assert [e.key for e in entries] == ["A", "B", "D"]
+    assert not any(e.fuzzy for e in entries)
+
+
+def test_obsolete_entries_with_no_blank_line_between_are_removed_one_at_a_time(tmp_path):
+    _write(tmp_path / "en.po", 'msgid "A"\nmsgstr ""\n\nmsgid "B"\nmsgstr ""\n')
+    _write(
+        tmp_path / "de.po",
+        'msgid "A"\nmsgstr "a"\n\n#~ msgid "B"\n#~ msgstr "b-old"\n'
+        '#~ msgctxt "x"\n#~ msgid "C"\n#~ msgstr "c"\n',
+    )
+    get_format("po", "{locale}.po", "en").write_translations(
+        tmp_path, "de", {"B": "b"}, source_locale="en"
+    )
+    text = (tmp_path / "de.po").read_text(encoding="utf-8")
+    assert "b-old" not in text
+    assert '#~ msgctxt "x"\n#~ msgid "C"\n#~ msgstr "c"\n' in text
+
+
+def test_reviving_an_obsolete_entry_leaves_its_neighbours_byte_identical(tmp_path):
+    _write(tmp_path / "en.po", 'msgid "A"\nmsgstr ""\n\nmsgid "B"\nmsgstr ""\n')
+    above = (
+        '# orphan note\r\n\r\n'
+        'msgid "A"\r\nmsgstr "a"\r\n'
+        '#~| msgid "Y-prev"\r\n#~ msgid "Y"\r\n#~ msgstr "y"\r\n'
+        '#~ msgid "%d P"\r\n#~ msgid_plural "%d Ps"\r\n#~ msgstr[0] "p"\r\n#~ msgstr[1] "ps"\r\n'
+        '#~ # q note\r\n#~ msgctxt\t"q"\r\n#~ msgid "Q"\r\n#~ msgstr "q"\r\n'
+    )
+    below = '#~ # z note\r\n#~ msgctxt\t"z"\r\n#~ msgid "Z"\r\n#~ msgstr "z"\r\n'
+    # B follows Q's msgstr directly, with a tab after msgid: the split must still happen.
+    _write(tmp_path / "de.po", above + '#~ msgid\t"B"\r\n#~ msgstr "b-old"\r\n' + below)
+    get_format("po", "{locale}.po", "en").write_translations(
+        tmp_path, "de", {"B": "b"}, source_locale="en"
+    )
+    text = (tmp_path / "de.po").read_bytes().decode("utf-8")
+    first, rest = above.split('#~| msgid "Y-prev"', 1)
+    assert text == (
+        first + '\r\nmsgid "B"\r\nmsgstr "b"\r\n' + '#~| msgid "Y-prev"' + rest + below
+    )
+
+
+def test_an_obsolete_entry_glued_to_the_next_entry_lends_it_no_flags(tmp_path):
+    _write(tmp_path / "en.po", 'msgid "A"\nmsgstr ""\n\nmsgid "B"\nmsgstr ""\n')
+    _write(
+        tmp_path / "de.po",
+        '#, fuzzy\n#~ msgid "B"\n#~ msgstr "b-old"\nmsgid "A"\nmsgstr "a"\n',
+    )
+    entries = _po().load(tmp_path / "de.po").entries()
+    assert [(e.key, e.fuzzy) for e in entries] == [("A", False)]
+    get_format("po", "{locale}.po", "en").write_translations(
+        tmp_path, "de", {"B": "b"}, source_locale="en"
+    )
+    text = (tmp_path / "de.po").read_text(encoding="utf-8")
+    assert "b-old" not in text and "fuzzy" not in text
+    assert [e.key for e in _po().load(tmp_path / "de.po").entries()] == ["A", "B"]
+
+
+def test_a_created_target_leaves_the_source_obsolete_comments_behind(tmp_path):
+    _write(
+        tmp_path / "en.po",
+        'msgid "A"\nmsgstr ""\n\n# gone\n#, fuzzy\n#~ msgid "Z"\n#~ msgstr ""\n',
+    )
+    get_format("po", "{locale}.po", "en").write_translations(
+        tmp_path, "de", {"A": "a"}, source_locale="en"
+    )
+    text = (tmp_path / "de.po").read_text(encoding="utf-8")
+    assert "gone" not in text and "fuzzy" not in text and "#~" not in text
+
+
 def test_a_created_target_does_not_inherit_the_source_plural_translations(tmp_path):
     _write(
         tmp_path / "en.po",
