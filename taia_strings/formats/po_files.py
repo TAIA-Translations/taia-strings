@@ -300,6 +300,14 @@ def parse(text: str, path: Path | str) -> PoFile:
             if cur.msgid is not None or cur.msgctxt is not None:
                 finish()
                 cur.first_line = n
+            if stripped.startswith("#~"):
+                # An obsolete line ends the comments above it: they are that
+                # obsolete entry's, never the flags of an entry glued below it.
+                items.extend(cur.lines)
+                items.append(line)
+                cur = Entry(eol=eol)
+                last = None
+                continue
             cur.lines.append(line)
             last = None
             if stripped.startswith("#,"):
@@ -466,11 +474,26 @@ def _with_msgid_edges(msgid: str, text: str) -> str:
     return text
 
 
+# Where an obsolete entry starts inside a run of `#~` lines (msgid_plural does not).
+_OBSOLETE_START = re.compile(r"(msgctxt|msgid)[ \t]")
+
+
 def _obsolete_blocks(items: list[Entry | str]) -> dict[str, tuple[int, int]]:
-    """Key -> (start, end) item range of each obsolete `#~` entry kept as raw lines."""
+    """Key -> (start, end) item range of each obsolete `#~` entry kept as raw lines.
+
+    The range takes in the comments directly above the entry (its translator
+    comment, its `#,` flags), which go when the entry does.
+    """
+
+    def raw(item: Entry | str) -> str | None:
+        return item.strip() if isinstance(item, str) else None
 
     def obsolete(item: Entry | str) -> bool:
-        return isinstance(item, str) and item.strip().startswith("#~")
+        return (raw(item) or "").startswith("#~")
+
+    def comment(item: Entry | str) -> bool:
+        text = raw(item) or ""
+        return text.startswith("#") and not text.startswith("#~")
 
     blocks: dict[str, tuple[int, int]] = {}
     i = 0
@@ -481,18 +504,34 @@ def _obsolete_blocks(items: list[Entry | str]) -> dict[str, tuple[int, int]]:
         j = i
         while j < len(items) and obsolete(items[j]):
             j += 1
-        body = [
-            str(ln).strip()[2:].strip()
-            for ln in items[i:j]
-            if not str(ln).strip().startswith("#~|")
-        ]
-        try:
-            entries = parse("\n".join(body) + "\n", "obsolete").entries()
-        except ConfigError:
-            entries = []
-        for e in entries:
-            if not e.is_header:
-                blocks[e.key] = (i, j)
+        # Entries with no blank line between them are split where a new
+        # msgctxt, msgid, `#~|` or `#~ #` comment starts after a msgstr.
+        starts = [i]
+        after_msgstr = False
+        for k in range(i, j):
+            body = str(items[k]).strip()[2:].strip()
+            if after_msgstr and (_OBSOLETE_START.match(body) or body.startswith(("|", "#"))):
+                starts.append(k)
+                after_msgstr = False
+            if body.startswith("msgstr"):
+                after_msgstr = True
+        for start, end in zip(starts, starts[1:] + [j], strict=True):
+            body = [
+                str(ln).strip()[2:].strip()
+                for ln in items[start:end]
+                if not str(ln).strip().startswith("#~|")
+            ]
+            try:
+                entries = parse("\n".join(body) + "\n", "obsolete").entries()
+            except ConfigError:
+                entries = []
+            first = start
+            if start == i:
+                while first > 0 and comment(items[first - 1]):
+                    first -= 1
+            for e in entries:
+                if not e.is_header:
+                    blocks[e.key] = (first, end)
         i = j
     return blocks
 
@@ -670,10 +709,13 @@ class PoFiles:
     def _new_from_source(source: PoFile, locale: str) -> PoFile:
         """A target file for `locale`: the source's header and entries, every msgstr empty."""
         items: list[Entry | str] = []
-        for item in source.items:
+        # Obsolete `#~` entries, and the comments above them, belong to the
+        # source's own history.
+        history = {k for start, end in _obsolete_blocks(source.items).values()
+                   for k in range(start, end)}
+        for n, item in enumerate(source.items):
             if not isinstance(item, Entry):
-                # Obsolete `#~` entries belong to the source's own history.
-                if not item.lstrip().startswith("#~"):
+                if n not in history and not item.lstrip().startswith("#~"):
                     items.append(item)
                 continue
             clone = Entry(**{**item.__dict__, "lines": list(item.lines),
