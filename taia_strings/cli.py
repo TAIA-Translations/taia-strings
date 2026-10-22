@@ -63,15 +63,16 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format",
         default=None,
-        help="File format: docusaurus-code-json (default) or json (config: format)",
+        help="File format: docusaurus-code-json (default), json or po (config: format)",
     )
     parser.add_argument(
         "--path",
         default=None,
         help=(
-            "json format only: where the files are, relative to --dir, with {locale}, "
-            "e.g. 'locales/{locale}.json' or 'locales/{locale}/*.json' "
-            "(config: path, default '{locale}.json')"
+            "json and po formats: where the files are, relative to --dir, with {locale}, "
+            "e.g. 'locales/{locale}.json', 'locales/{locale}/*.json' or "
+            "'locale/{locale}/LC_MESSAGES/django.po' "
+            "(config: path, default '{locale}.json' or '{locale}.po')"
         ),
     )
 
@@ -202,7 +203,7 @@ def main(argv: list[str] | None = None) -> int:
         config = resolve_config(args, os.environ)
         if args.command in ("push", "pull"):
             source_locale = getattr(args, "source_locale", None) or config.source_locale
-            fmt = get_format(config.format, config.path, source_locale)
+            fmt = get_format(config.format, config.path, source_locale, config.source_path)
             if args.command == "push":
                 return push_cmd.run(args, config, fmt)
             return pull_cmd.run(args, config, fmt)

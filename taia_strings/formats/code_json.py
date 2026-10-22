@@ -274,8 +274,11 @@ def write_translations(
     locale: str,
     translations: dict[str, str],
     include_theme: bool = False,
+    approved: bool = True,
 ) -> None:
     """Merge `translations` into the locale's JSON files and write each atomically.
+
+    `approved` (False on `pull --preview`) only matters to formats with a fuzzy state.
 
     Server keys are routed to their file by `split_key`; a missing file (and
     its folder) is created. Existing sibling fields (`description` and anything
