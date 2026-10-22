@@ -1088,3 +1088,78 @@ def test_msgfmt_accepts_every_file_pull_writes(tmp_path):
             capture_output=True, text=True,
         )
         assert result.returncode == 0, result.stderr
+
+
+POT_WITH_PLACEHOLDERS = (
+    '# SOME DESCRIPTIVE TITLE.\n#, fuzzy\nmsgid ""\nmsgstr ""\n'
+    '"Project-Id-Version: PACKAGE VERSION\\n"\n"Language-Team: LANGUAGE <LL@li.org>\\n"\n'
+    '"MIME-Version: 1.0\\n"\n"Content-Type: text/plain; charset=CHARSET\\n"\n'
+    '"Content-Transfer-Encoding: 8bit\\n"\n'
+    '"Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;\\n"\n\n'
+    'msgid "Open"\nmsgstr ""\n'
+)
+
+
+def _create_from_pot(tmp_path: Path, locale: str = "de") -> Path:
+    _write(tmp_path / "messages.pot", POT_WITH_PLACEHOLDERS)
+    get_format("po", "{locale}.po", "en", "messages.pot").write_translations(
+        tmp_path, locale, {"Open": "Öffnen"}, source_locale="en"
+    )
+    return tmp_path / f"{locale}.po"
+
+
+def test_a_target_created_from_a_pot_has_no_placeholder_plural_forms(tmp_path):
+    text = _create_from_pot(tmp_path).read_text(encoding="utf-8")
+    assert "INTEGER" not in text and "EXPRESSION" not in text
+    assert "Plural-Forms" not in text
+    assert "charset=UTF-8" in text and "Language: de" in text
+    assert "fuzzy" not in text
+
+
+def test_an_existing_targets_plural_forms_header_is_not_touched(tmp_path):
+    _write(tmp_path / "messages.pot", POT_WITH_PLACEHOLDERS)
+    real = "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : 1);"
+    _write(
+        tmp_path / "ru.po",
+        'msgid ""\nmsgstr ""\n"Language: ru\\n"\n"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        f'"Plural-Forms: {real}\\n"\n\nmsgid "Open"\nmsgstr ""\n',
+    )
+    get_format("po", "{locale}.po", "en", "messages.pot").write_translations(
+        tmp_path, "ru", {"Open": "Открыть"}, source_locale="en"
+    )
+    assert f"Plural-Forms: {real}" in (tmp_path / "ru.po").read_text(encoding="utf-8")
+
+
+def test_a_real_plural_forms_rule_in_the_source_survives_creation(tmp_path):
+    rule = "nplurals=2; plural=(n != 1);"
+    _write(
+        tmp_path / "messages.pot",
+        POT_WITH_PLACEHOLDERS.replace("nplurals=INTEGER; plural=EXPRESSION;", rule),
+    )
+    get_format("po", "{locale}.po", "en", "messages.pot").write_translations(
+        tmp_path, "de", {"Open": "Öffnen"}, source_locale="en"
+    )
+    assert f"Plural-Forms: {rule}" in (tmp_path / "de.po").read_text(encoding="utf-8")
+
+
+def test_a_leading_space_placeholder_plural_forms_field_is_dropped(tmp_path):
+    _write(
+        tmp_path / "messages.pot",
+        POT_WITH_PLACEHOLDERS.replace('"Plural-Forms', '" Plural-Forms'),
+    )
+    get_format("po", "{locale}.po", "en", "messages.pot").write_translations(
+        tmp_path, "de", {"Open": "Öffnen"}, source_locale="en"
+    )
+    assert "EXPRESSION" not in (tmp_path / "de.po").read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(shutil.which("msgfmt") is None, reason="gettext's msgfmt is not installed")
+def test_a_target_created_from_a_pot_loads_in_pythons_gettext(tmp_path):
+    import gettext
+
+    po = _create_from_pot(tmp_path)
+    mo = tmp_path / "de.mo"
+    result = subprocess.run(["msgfmt", "-o", str(mo), str(po)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    with open(mo, "rb") as f:
+        assert gettext.GNUTranslations(f).gettext("Open") == "Öffnen"
