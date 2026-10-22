@@ -441,10 +441,31 @@ def _header_with_language(header: Entry, locale: str) -> list[str]:
         # After Language-Team, where msginit puts it; else first.
         at = next((i + 1 for i, f in enumerate(fields) if f.startswith("Language-Team:")), 0)
         fields.insert(at, f"Language: {locale}")
+    # A POT's `Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;` is a placeholder
+    # that Python's gettext refuses to load from a compiled .mo, so a new target
+    # does not get it. No per-locale rule is invented: without the field,
+    # gettext falls back to the Germanic default, and pull writes singulars only.
+    fields = [
+        f
+        for f in fields
+        if not (
+            f.strip().lower().startswith("plural-forms:") and ("INTEGER" in f or "EXPRESSION" in f)
+        )
+    ]
     new_msgstr = "\n".join(fields).replace("charset=CHARSET", "charset=UTF-8")
     assert header.msgstr_at is not None
+    # A new file is not fuzzy any more than msginit's output is: drop the POT's flag.
+    head: list[str] = []
+    for line in header.lines[: header.msgstr_at]:
+        s = line.strip()
+        if s.startswith("#,"):
+            flags = [f.strip() for f in s[2:].split(",") if f.strip() and f.strip() != "fuzzy"]
+            if flags:
+                head.append("#, " + ", ".join(flags) + header.eol)
+            continue
+        head.append(line)
     # One header field per line, as gettext writes it (`_render` does exactly that).
-    return header.lines[: header.msgstr_at] + [
+    return head + [
         ln + header.eol for ln in _render("msgstr", new_msgstr)
     ]
 
