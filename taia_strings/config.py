@@ -35,6 +35,8 @@ class Config:
     format: str = "docusaurus-code-json"
     # `json` only: where the files are, relative to `dir`, with `{locale}`.
     path: str | None = None
+    # `po` only: the source file when it is a POT or otherwise not at `path`.
+    source_path: str | None = None
 
 
 def _load_toml(cwd: Path) -> dict[str, Any]:
@@ -124,6 +126,11 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         path = toml_data.get("path")
     if path is not None and not isinstance(path, str):
         raise ConfigError(f"path in {TOML_FILENAME} must be a string, got {path!r}")
+    source_path = toml_data.get("source_path")
+    if source_path is not None and not isinstance(source_path, str):
+        raise ConfigError(
+            f"source_path in {TOML_FILENAME} must be a string, got {source_path!r}"
+        )
 
     return Config(
         api_key=api_key,
@@ -137,4 +144,5 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         archive_missing=archive_missing,
         format=format_,
         path=path,
+        source_path=source_path,
     )

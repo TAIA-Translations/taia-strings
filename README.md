@@ -4,9 +4,11 @@ A command-line tool for pushing UI strings to Taia and pulling translations back
 in your own repo or CI. It talks to the public Taia API with your own API key and holds none
 of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-It understands two formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
-default, the ones `npm run write-translations` produces), and plain JSON locale files of the
-kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below).
+It understands three formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
+default, the ones `npm run write-translations` produces), plain JSON locale files of the
+kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below),
+and gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
+see "Gettext PO files" below).
 Push reads your
 source-locale files (English by default) and sends them to Taia. Translate asks Taia to
 machine-translate what is still untranslated. Pull writes approved translations back into
@@ -65,6 +67,43 @@ The default `path` is `{locale}.json`.
   yet, say) stay. Key order and indentation are kept, new keys go where the source file has
   them, and a file with nothing new in it isn't rewritten at all. A missing file is created.
 - `theme.*` keys are an ordinary key here; `include_theme` is for Docusaurus only.
+
+## Gettext PO files (Django, WordPress, Python, PHP)
+
+Set `format = "po"` and say where each locale's file is with `path`, relative to `--dir`:
+
+```toml
+format = "po"
+path = "locale/{locale}/LC_MESSAGES/django.po"     # Django
+# path = "languages/my-plugin-{locale}.po"         # WordPress
+# source_path = "languages/my-plugin.pot"          # when the source is a POT template
+```
+
+The default `path` is `{locale}.po`. Push reads the source locale's file at `path`, or
+`source_path` when you set one, which is how a WordPress plugin with only a `.pot` template
+works. If your file names use other locale codes than Taia (`de_DE`), map them with
+`locale_map`.
+
+- **The source text is `msgid`.** That's gettext's own rule, so a source-locale PO whose
+  `msgstr` lines are all empty (what `makemessages` writes) is exactly right.
+- **Keys are the `msgid`**, or `msgctxt` + U+0004 + `msgid` when the entry has a context, the
+  same convention gettext uses inside a compiled `.mo`. Two entries that differ only in
+  `msgctxt` stay two strings.
+- **Translator comments go to Taia.** `#.` lines (Django's and WordPress's
+  `Translators:` notes) and the `msgctxt` are shown to the translator as context.
+- **Pull only sets `msgstr`.** Comments, references, flags, wrapping and order stay as they
+  were, and every entry pull didn't change is byte-identical. A file with nothing new isn't
+  rewritten. A key the file lacks is added after the entry that precedes it in the source. A
+  missing file is created from the source file with `Language:` set in its header.
+- **Leading and trailing whitespace follows the `msgid`.** Taia trims source text, so a
+  `msgid` ending in `\n` gets a `msgstr` ending in `\n` too, which is what `msgfmt` insists on.
+- **`#, fuzzy` entries** are overwritten only by an approved translation, and then lose the
+  fuzzy flag, as msgmerge would. `pull --preview` leaves them alone.
+- **Plurals aren't translated yet.** Entries with `msgid_plural` are counted, named on push
+  and pull, and left exactly as they are. Server-side plural support is on its way.
+- **Left alone as well:** the header (other than `Language:` in a file pull creates) and
+  obsolete `#~` entries. Files must be UTF-8; convert others with `msgconv --to-code=UTF-8`.
+- Compiling `.mo` files stays your build's job (`compilemessages`, `msgfmt`).
 
 ## Docusaurus' own `theme.*` labels are skipped
 
@@ -175,8 +214,9 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
-| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files |
-| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` | `json` only: where the files are, with `{locale}` |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext |
+| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` | `json` and `po`: where the files are, with `{locale}` |
+| none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
 | `--force-archive` (push) | none | off | Archive even past the safety cap (more than half the keys) |
