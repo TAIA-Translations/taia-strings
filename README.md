@@ -4,11 +4,12 @@ A command-line tool for pushing UI strings to Taia and pulling translations back
 in your own repo or CI. It talks to the public Taia API with your own API key and holds none
 of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-It understands three formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
+It understands four formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
 default, the ones `npm run write-translations` produces), plain JSON locale files of the
 kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below),
-and gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
-see "Gettext PO files" below).
+gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
+see "Gettext PO files" below), and Android `strings.xml` (`format = "android"`, see
+"Android strings.xml" below).
 Push reads your
 source-locale files (English by default) and sends them to Taia. Translate asks Taia to
 machine-translate what is still untranslated. Pull writes approved translations back into
@@ -104,6 +105,49 @@ works. If your file names use other locale codes than Taia (`de_DE`), map them w
 - **Left alone as well:** the header (other than `Language:` in a file pull creates) and
   obsolete `#~` entries. Files must be UTF-8; convert others with `msgconv --to-code=UTF-8`.
 - Compiling `.mo` files stays your build's job (`compilemessages`, `msgfmt`).
+
+## Android strings.xml
+
+Set `format = "android"`. The default `path` is the standard Gradle layout, with
+`{qualifier}` where Android puts the locale:
+
+```toml
+format = "android"
+path = "app/src/main/res/values{qualifier}/strings.xml"   # the default
+```
+
+The source locale is the unqualified `values/`. Every target maps to Android's resource
+qualifier, and the short form is used only where Android has one:
+
+| Taia locale | Directory |
+|---|---|
+| `de` | `values-de` |
+| `pt-BR` | `values-pt-rBR` |
+| `sr-Latn` | `values-b+sr+Latn` |
+| `es-419` | `values-b+es+419` |
+| `fil` | `values-b+fil` |
+
+If the project still has the old codes Android Studio creates (`values-iw`, `values-in`,
+`values-ji`) and the new one (`he`, `id`, `yi`) has no file yet, pull uses the old directory.
+
+- **Keys are the `name`** of each `<string>`. A `<!-- ... -->` comment directly above it goes
+  to Taia as context for the translator.
+- **Left alone, and named in a note on push and pull:** `translatable="false"`, `<plurals>`,
+  `<string-array>`, resource references (`@string/app_name`) and every other resource
+  (`<integer>`, `<color>`, ...). Plurals and arrays are not translated yet.
+- **Android's escaping round-trips.** `\'` `\"` `\n` `\@` `\?` `\uXXXX`, quoted runs, CDATA
+  and inline markup (`<b>`, `<i>`, `<u>`, `<xliff:g id="n">%1$s</xliff:g>`) all survive. The
+  markup stays in the text Taia shows, as tags. An apostrophe is always written back as `\'`,
+  which aapt needs.
+- **A translation that drops or adds a placeholder or tag is refused.** If it loses a `%1$s`
+  or an `xliff:g`, pull names the key in a warning and writes nothing for it; the other keys
+  in the file are still written. Strings marked `formatted="false"` skip the placeholder check.
+- **Pull only edits the text of the `<string>` elements it has a translation for.** Comments,
+  attribute order, indentation, `tools:` attributes and every other element stay
+  byte-identical, and a file with nothing new isn't rewritten. A key the file lacks is added
+  after the nearest preceding source key. A missing file is created from the source file,
+  with the untranslated strings left out.
+- Files must be UTF-8. A `<!DOCTYPE` or `<!ENTITY` is refused: a real `strings.xml` has none.
 
 ## Docusaurus' own `theme.*` labels are skipped
 
@@ -214,8 +258,8 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
-| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext |
-| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` | `json` and `po`: where the files are, with `{locale}` |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml` |
+| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
