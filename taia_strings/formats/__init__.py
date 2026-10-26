@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from ..errors import ConfigError
-from . import code_json, json_files, po_files
+from . import android_files, code_json, json_files, po_files
 from .code_json import SourceEntry, SourceScan
 
 
@@ -73,6 +73,19 @@ def po_format(path: str, source_locale: str, source_path: str | None = None) -> 
     )
 
 
+def android_format(path: str, source_locale: str) -> Format:
+    """The Android `strings.xml` format for one `path` pattern (see `android_files`)."""
+    files = android_files.AndroidFiles(path, source_locale)
+    return Format(
+        name="android",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+    )
+
+
 FORMATS: dict[str, Format] = {
     "docusaurus-code-json": Format(
         name="docusaurus-code-json",
@@ -83,7 +96,7 @@ FORMATS: dict[str, Format] = {
 }
 
 
-KNOWN_FORMATS = ("docusaurus-code-json", "json", "po")
+KNOWN_FORMATS = ("docusaurus-code-json", "json", "po", "android")
 
 
 def get_format(
@@ -100,9 +113,13 @@ def get_format(
         )
     if name == "json":
         return json_format(json_files.DEFAULT_PATH if path is None else path, source_locale)
+    if name == "android":
+        return android_format(
+            android_files.DEFAULT_PATH if path is None else path, source_locale
+        )
     if path is not None:
         raise ConfigError(
-            f"path is only used by formats 'json' and 'po'; "
+            f"path is only used by formats 'json' and 'po' (and 'android'); "
             f"format '{name}' always reads i18n/<locale>/"
         )
     try:

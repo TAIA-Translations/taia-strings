@@ -63,7 +63,7 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format",
         default=None,
-        help="File format: docusaurus-code-json (default), json or po (config: format)",
+        help="File format: docusaurus-code-json (default), json, po or android (config: format)",
     )
     parser.add_argument(
         "--path",
@@ -71,8 +71,9 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
         help=(
             "json and po formats: where the files are, relative to --dir, with {locale}, "
             "e.g. 'locales/{locale}.json', 'locales/{locale}/*.json' or "
-            "'locale/{locale}/LC_MESSAGES/django.po' "
-            "(config: path, default '{locale}.json' or '{locale}.po')"
+            "'locale/{locale}/LC_MESSAGES/django.po'; android format: with {qualifier}, "
+            "e.g. 'app/src/main/res/values{qualifier}/strings.xml' "
+            "(config: path, default '{locale}.json', '{locale}.po' or that android path)"
         ),
     )
 
