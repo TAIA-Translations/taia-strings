@@ -58,9 +58,12 @@ _TOKEN = re.compile(
     r"|(?P<stray>[<&])",
     re.DOTALL,
 )
-# printf conversions as Android's formatter reads them. No space flag, so the French
-# "100 % de" is not a placeholder. `%%`, `%n` and `%t..` are not counted.
-_PLACEHOLDER = re.compile(r"%(?:\d+\$)?[-#+0,(]*\d*(?:\.\d+)?[bBhHsScCdoxXeEfgGaA]")
+# printf conversions as Android's formatter reads them, date/time ones (`%tY`, `%1$tB`) included
+# as one placeholder each. No space flag, so the French "100 % de" is not a placeholder.
+# `%%` and `%n` are not counted.
+_PLACEHOLDER = re.compile(
+    r"%(?:\d+\$)?[-#+0,(]*\d*(?:(?:\.\d+)?[bBhHsScCdoxXeEfgGaA]|[tT][A-Za-z])"
+)
 # aapt2 treats these as transparent: they do not split a whitespace run or make a string styled.
 _XLIFF = re.compile(r"</?xliff:")
 _ENTITIES = {"amp": "&", "lt": "<", "gt": ">", "quot": '"', "apos": "'"}
@@ -379,7 +382,8 @@ def decode_inner(inner: str) -> Decoded:
     """The Taia text of a `<string>`'s content, by aapt2's rules.
 
     Whitespace collapses per text run (a run ends at a tag), and the quotes split runs,
-    so `a "" b` is two spaces. Only a string with no tag is trimmed.
+    so `a "" b` is two spaces. A string with no markup other than `xliff:g` is trimmed on
+    its first and last raw text segment, before collapsing.
     """
     pieces: list[tuple[str, str, bool]] = []  # (kind, text, from CDATA)
     tags: Counter[str] = Counter()
@@ -420,13 +424,26 @@ def decode_inner(inner: str) -> Decoded:
             runs.append(("run", []))
         runs[-1][1].extend((ch, cd) for ch in s)  # type: ignore[union-attr]
 
-    # (char, trimmable collapsed space, from CDATA)
-    out: list[tuple[str, bool, bool]] = []
+    # An unstyled string is trimmed on the raw text, before whitespace collapses: leading
+    # whitespace of the first text segment and trailing whitespace of the last. Segments
+    # split at every tag, xliff:g included. Quotes are not whitespace, but an escaped
+    # trailing space (`a\\ `) is trimmed, as aapt2 does. An empty CDATA is not a segment.
+    if all(_XLIFF.match(t) for t in tags):
+        texts = [content for kind, content in runs if kind == "run" and content]
+        if texts:
+            first: list[tuple[str, bool]] = texts[0]  # type: ignore[assignment]
+            while first and first[0][0] in _SPACE:
+                first.pop(0)
+            last: list[tuple[str, bool]] = texts[-1]  # type: ignore[assignment]
+            while last and last[-1][0] in _SPACE:
+                last.pop()
+
+    out: list[tuple[str, bool]] = []  # (char, from CDATA)
     quoted = False
     last_space = False
     for kind, content in runs:
         if kind in ("tag", "xtag"):
-            out.extend((ch, False, False) for ch in content)  # type: ignore[union-attr]
+            out.extend((ch, False) for ch in content)  # type: ignore[union-attr]
             if kind == "tag":
                 # A span tag ends the text run and aapt2 starts unquoted after it.
                 quoted = False
@@ -445,36 +462,28 @@ def decode_inner(inner: str) -> Decoded:
                 last_space = False
                 hexa = "".join(c for c, _ in chars[i : i + 4])
                 if nxt == "n":
-                    out.append(("\n", False, ncd))
+                    out.append(("\n", ncd))
                 elif nxt == "t":
-                    out.append(("\t", False, ncd))
+                    out.append(("\t", ncd))
                 elif nxt == "u" and re.match(r"[0-9a-fA-F]{1,4}", hexa):
                     digits = re.match(r"[0-9a-fA-F]{1,4}", hexa).group()  # type: ignore[union-attr]
-                    out.append((chr(int(digits, 16)), False, ncd))
+                    out.append((chr(int(digits, 16)), ncd))
                     i += len(digits)
                 else:
-                    out.append((nxt, False, ncd))
+                    out.append((nxt, ncd))
             elif ch == '"':
                 quoted = not quoted
                 last_space = False
-                # A quote ends trimming: `x ""` keeps its space.
-                if out and out[-1][1]:
-                    out[-1] = (out[-1][0], False, out[-1][2])
             elif ch in _SPACE and not quoted:
                 if not last_space:
-                    out.append((" ", True, cd))
+                    out.append((" ", cd))
                     last_space = True
             else:
-                out.append((ch, False, cd))
+                out.append((ch, cd))
                 last_space = False
-    if all(_XLIFF.match(t) for t in tags):
-        while out and out[0][1]:
-            out.pop(0)
-        while out and out[-1][1]:
-            out.pop()
-    text = "".join(c for c, _, _ in out)
+    text = "".join(c for c, _ in out)
     cdata_tags: Counter[str] = Counter(
-        m.group() for m in _TAG.finditer(text) if out[m.start()][2]
+        m.group() for m in _TAG.finditer(text) if out[m.start()][1]
     )
     return Decoded(text, tags, only_cdata, reference, cdata_tags, has_comment)
 
@@ -500,17 +509,26 @@ def encode_text(text: str, real_tags: Counter[str], cdata: bool) -> str:
     # aapt2 trims a string without tags and leaves a styled one alone.
     styled = any(kind == "tag" and not _XLIFF.match(s) for kind, s in units)
 
+    # aapt2 trims the first text segment's start and the last one's end, whichever tags
+    # (xliff:g included) come before or after them.
+    t_units = [n for n, (kind, _) in enumerate(units) if kind == "t"]
+    first_t = t_units[0] if t_units else -1
+    last_t = t_units[-1] if t_units else -1
+
     out: list[str] = []
     sp = False  # the last thing written was a plain space (it would swallow the next)
-    for kind, s in units:
+    for n, (kind, s) in enumerate(units):
         if kind == "tag":
             out.append(s)
             if not _XLIFF.match(s):
                 sp = False  # a span tag ends the run; an xliff tag does not
             continue
-        for ch in s:
+        for i, ch in enumerate(s):
             if ch == " ":
-                if (not styled and not out) or sp:
+                trimmed = not styled and (
+                    (n == first_t and i == 0) or (n == last_t and i == len(s) - 1)
+                )
+                if trimmed or sp:
                     out.append("\\u0020")
                     sp = False
                 else:
@@ -540,9 +558,6 @@ def encode_text(text: str, real_tags: Counter[str], cdata: bool) -> str:
                 out.append("\\" + ch)
             else:
                 out.append(ch)
-    # A space last of all is one aapt2 would trim.
-    if not styled and out and out[-1] == " ":
-        out[-1] = "\\u0020"
     body = "".join(out)
     return f"<![CDATA[{body}]]>" if cdata else body
 
@@ -555,6 +570,50 @@ def _has_stray_percent(text: str) -> bool:
     return "%" in _PLACEHOLDER.sub("", _ALLOWED_PERCENT.sub("", text))
 
 
+def _is_formatted(attrs: dict[str, str]) -> bool:
+    """Whether an element is a format string for aapt2 (`formatted="false"`, any case, is not)."""
+    return attrs.get("formatted", "true").strip().lower() != "false"
+
+
+def _aapt2_refuses_format(text: str) -> bool:
+    """aapt2's `VerifyJavaStringFormat`: more than one substitution with at least one
+    that is not numbered (`%1$s`). A `%` that ends the string is not read, `%%` is skipped,
+    and a `%` followed (after flags) by one of `DFKMWZkmwyz` means a Time format that aapt2
+    does not check at all. So `50 % à 70 %` passes and `%s %d` does not."""
+    n = len(text)
+    i = 0
+    arg_count = 0
+    nonpositional = False
+    while i < n:
+        if text[i] == "%" and i + 1 < n:
+            i += 1
+            if text[i] in "%n":
+                i += 1
+                continue
+            arg_count += 1
+            j = i
+            while j < n and text[j] in "0123456789":
+                j += 1
+            if j > i:
+                i = j
+                if i < n and text[i] != "$":
+                    nonpositional = True
+            elif text[i] == "<":
+                nonpositional = True
+                i += 1
+                if i < n and text[i] == "$":
+                    i += 1
+            else:
+                nonpositional = True
+            while i < n and text[i] in "-#+ ,(0123456789":
+                i += 1
+            if i < n and text[i] in "DFKMWZkmwyz":
+                return False
+        if i < n:
+            i += 1
+    return arg_count > 1 and nonpositional
+
+
 def _strip_tags(text: str, wanted: Counter[str]) -> str:
     return _TAG.sub(lambda m: "" if m.group() in wanted else m.group(), text)
 
@@ -563,23 +622,38 @@ def _placeholders(text: str, wanted: Counter[str]) -> Counter[str]:
     return Counter(_PLACEHOLDER.findall(_strip_tags(text, wanted).replace("%%", "")))
 
 
-def _drift(source: Decoded, translation: str, check_placeholders: bool) -> str | None:
+def _drift(
+    source: Decoded, translation: str, check_placeholders: bool, check_format: bool = True
+) -> str | None:
     """Why `translation` may not stand in for `source`, or None.
 
     A tag is a `<...>` that the source has as markup or as HTML inside CDATA. Any other
     `<...>` in the translation is plain text (`Press <Enter>`) and is escaped on write.
+    `check_placeholders` follows the source element's `formatted`; `check_format` (aapt2's
+    own non-positional rule) follows the element being written.
     """
     wanted = source.tags + source.cdata_tags
     problems: list[str] = []
+    bare = _strip_tags(translation, wanted)
+    stray = False
     if check_placeholders:
         want = _placeholders(source.text, wanted)
         got = _placeholders(translation, wanted)
         problems += [f"missing {p}" for p in sorted((want - got).elements())]
         problems += [f"extra {p}" for p in sorted((got - want).elements())]
-        if want and _has_stray_percent(_strip_tags(translation, wanted)):
+        if want and _has_stray_percent(bare):
             # aapt2 reads `% d` or `% f` as a substitution, and a second one in a
             # format with `%1$s` fails the build.
             problems.append("stray '%': write %% for a literal percent sign")
+            stray = True
+    # A styled string (markup other than xliff:g) is not checked by aapt2.
+    styled = any(not _XLIFF.match(t) for t in source.tags)
+    if check_format and not stray and not styled and _aapt2_refuses_format(bare):
+        # Even when the source has no placeholder: `%s %d` or `% à 20 % x`.
+        problems.append(
+            "multiple non-positional '%' substitutions: number them (%1$s) "
+            "or write %% for a literal percent sign"
+        )
     got_t = Counter(m.group() for m in _TAG.finditer(translation) if m.group() in wanted)
     problems += [f"missing {t}" for t in sorted((wanted - got_t).elements())]
     problems += [f"extra {t}" for t in sorted((got_t - wanted).elements())]
@@ -600,14 +674,54 @@ def _nested_xliff(content: str) -> bool:
     return False
 
 
-def _well_formed(doc: Doc, content: str) -> bool:
-    """Whether `content` parses as the inside of a `<string>` under this file's root."""
-    root_tag = doc.data[doc.root_start : doc.root_cstart].decode("utf-8")
-    if doc.root_self_closing:
-        root_tag = "<resources>"
-    xml = f"{root_tag}<string>{content}</string></resources>".encode()
+_XMLNS = re.compile(r"""xmlns:([^\s=/>]+)\s*=\s*(?:"[^"]*"|'[^']*')""")
+_TAG_NAME = re.compile(r"^<[^\s/>]*")
+_QUOTED = re.compile(r""""[^"]*"|'[^']*'""")
+_PREFIXED = re.compile(r"(?<![\w.:-])([A-Za-z_][\w.-]*):[A-Za-z_]")
+
+
+def _root_tag(doc: Doc) -> bytes:
+    """The root start tag without its closing `>` (and without a self-closing `/`)."""
+    tag = doc.data[doc.root_start : doc.root_cstart]
+    return tag[:-2].rstrip() if doc.root_self_closing else tag[:-1]
+
+
+def _decls(tag: str) -> dict[str, str]:
+    """prefix -> the `xmlns:prefix="..."` text, as written in a start tag."""
+    return {m.group(1): m.group(0) for m in _XMLNS.finditer(_TAG_NAME.sub("", tag, count=1))}
+
+
+def _declared(doc: Doc) -> dict[str, str]:
+    """The namespace declarations on the root."""
+    return _decls(_root_tag(doc).decode("utf-8"))
+
+
+def _element_decls(doc: Doc, child: Child) -> dict[str, str]:
+    """The namespace declarations on a child's own start tag."""
+    return _decls(doc.data[child.start : child.cstart].decode("utf-8"))
+
+
+def _local_prefixes(content: str) -> set[str]:
+    """Prefixes the tags inside `content` declare themselves (`<q:b xmlns:q="u">`)."""
+    return {p for m in _TAG.finditer(content) for p in _decls(m.group())}
+
+
+def _used_prefixes(content: str) -> set[str]:
+    """Namespace prefixes the markup in `content` uses (element and attribute names)."""
+    used: set[str] = set()
+    for m in _TAG.finditer(content):
+        used.update(_PREFIXED.findall(_QUOTED.sub('""', m.group())))
+    return used - {"xml", "xmlns"}
+
+
+def _well_formed(doc: Doc, content: str, extra: str = "", string_attrs: str = "") -> bool:
+    """Whether `content` parses, namespaces resolved, as the inside of a `<string>` under
+    this file's root (plus the `extra` declarations that would be added to it)."""
+    root_tag = _root_tag(doc).decode("utf-8") + (" " + extra if extra else "") + ">"
+    open_string = "<string" + (" " + string_attrs if string_attrs else "") + ">"
+    xml = f"{root_tag}{open_string}{content}</string></resources>".encode()
     try:
-        expat.ParserCreate().Parse(xml, True)
+        expat.ParserCreate(namespace_separator=" ").Parse(xml, True)
     except expat.ExpatError:
         return False
     return True
@@ -770,6 +884,9 @@ class AndroidFiles:
         unwritable: list[tuple[str, str]] = []
         edits: list[tuple[int, int, bytes]] = []
         new: dict[str, str] = {}
+        ns_add: dict[str, str] = {}  # prefix -> declaration to add to the target root
+        have_ns = _declared(base)
+        source_ns = _declared(source) if source is not None else {}
 
         for key, text in translations.items():
             if not isinstance(text, str) or not text.strip():
@@ -804,7 +921,15 @@ class AndroidFiles:
                 cdata = cur.only_cdata or (ref_doc is source and ref_dec.cdata_special)
             else:
                 cdata = ref_dec.only_cdata
-            why = _drift(ref_dec, text, ref.attrs.get("formatted") != "false")
+            # Placeholders are checked when the source is a format string; aapt2's own
+            # non-positional rule follows the element being written (the target's attribute,
+            # else the source's).
+            why = _drift(
+                ref_dec,
+                text,
+                _is_formatted(ref.attrs),
+                _is_formatted((t if t is not None else ref).attrs),
+            )
             if why:
                 refused.append((key, why))
                 continue
@@ -816,12 +941,42 @@ class AndroidFiles:
                 unwritable.append((key, "contains ]]>, which cannot sit in CDATA"))
                 continue
             content = encode_text(text, ref_dec.tags, cdata)
-            if decode_inner(content).text != text or not _well_formed(base, content):
+            # Prefixes the written element can see: the target root, the element's own start
+            # tag (the copied source element's, when the file is created from the source) and
+            # the tags in the content. Anything else is taken from the source and put on the
+            # target root.
+            own: dict[str, str] = {}
+            if t is not None:
+                assert tgt is not None
+                own = _element_decls(tgt, t)
+            elif tgt is None and s is not None and source is not None:
+                own = _element_decls(source, s)
+            avail = dict(source_ns)
+            if s is not None and source is not None:
+                avail.update(_element_decls(source, s))
+            missing = (
+                set()
+                if cdata
+                else _used_prefixes(content)
+                - set(have_ns) - set(ns_add) - set(own) - _local_prefixes(content)
+            )
+            unbound = sorted(p for p in missing if p not in avail)
+            if unbound:
+                unwritable.append(
+                    (key, f"uses the namespace prefix {unbound[0]!r}, which no file declares")
+                )
+                continue
+            extra = " ".join([*ns_add.values(), *(avail[p] for p in sorted(missing))])
+            if decode_inner(content).text != text or not _well_formed(
+                base, content, extra, " ".join(own.values())
+            ):
                 unwritable.append((key, "tags are not properly nested"))
                 continue
             if not cdata and _nested_xliff(content):
                 unwritable.append((key, "xliff:g tags are nested, which aapt2 rejects"))
                 continue
+            for p in sorted(missing):
+                ns_add[p] = avail[p]
             if t is not None:
                 assert tgt is not None
                 body = content.encode("utf-8")
@@ -870,7 +1025,7 @@ class AndroidFiles:
                 return
             _left_alone_note(target, source, "left out")
         else:
-            out = self._edit(tgt, source, edits, new)
+            out = self._edit(tgt, source, edits, new, list(ns_add.values()))
             if out is None:
                 return
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -910,10 +1065,21 @@ class AndroidFiles:
 
     @staticmethod
     def _edit(
-        tgt: Doc, source: Doc | None, edits: list[tuple[int, int, bytes]], new: dict[str, str]
+        tgt: Doc,
+        source: Doc | None,
+        edits: list[tuple[int, int, bytes]],
+        new: dict[str, str],
+        ns_decls: list[str] | None = None,
     ) -> bytes | None:
         """The target's bytes with the changed strings replaced and the new ones inserted."""
         eol = tgt.eol.encode()
+        decl = b"".join(b" " + d.encode("utf-8") for d in ns_decls or [])
+        if decl and not tgt.root_self_closing:
+            # Only the start tag of `<resources>` changes: the declarations go in before `>`.
+            pos = tgt.root_cstart - 1
+            while tgt.data[pos - 1 : pos] in (b" ", b"\t", b"\r", b"\n"):
+                pos -= 1
+            edits.append((pos, pos, decl))
         if new:
             assert source is not None
             tgt_strings = tgt.strings()
@@ -938,7 +1104,7 @@ class AndroidFiles:
                 inserted = b"".join(eol + indents[pos] + e for e in elements)
                 if tgt.root_self_closing:
                     # `<resources .../>`: open it in place, keeping its attributes.
-                    head = tgt.data[tgt.root_start : tgt.root_cstart - 2].rstrip() + b">"
+                    head = _root_tag(tgt) + decl + b">"
                     edits.append(
                         (tgt.root_start, tgt.root_cstart,
                          head + inserted + eol + b"</resources>")

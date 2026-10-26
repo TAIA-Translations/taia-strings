@@ -1343,3 +1343,329 @@ def test_xliff_translations_round_trip_with_their_spaces(text):
     assert android.decode_inner(content).text == text
     if text.endswith("</xliff:g> "):
         assert content.endswith("\\u0020")
+
+
+# --- review round 3 ---------------------------------------------------------------------------
+
+XLIFF_URI = "urn:oasis:names:tc:xliff:document:1.2"
+BARE_ROOT = '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n{body}\n</resources>\n'
+
+
+def _fr(root: Path) -> Path:
+    return root / RES / "values-fr" / "strings.xml"
+
+
+def test_a_target_root_without_the_xliff_namespace_gets_it_added(tmp_path, capsys):
+    root = _source(
+        tmp_path, '    <string name="k">Hi <xliff:g id="n" example="Ana">%1$s</xliff:g></string>'
+    )
+    existing = (
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources\n    xmlns:tools="x"\n    >\n'
+        '    <!-- keep -->\n    <string name="k" tools:ignore="a">Salut</string>\n'
+        '    <string name="other">Autre</string>\n</resources>\n'
+    )
+    _write(root, "app/src/main/res/values-fr/strings.xml", existing)
+    _pull(root, {"k": 'Salut <xliff:g id="n" example="Ana">%1$s</xliff:g>'}, locale="fr")
+    data = _fr(root).read_text(encoding="utf-8")
+    assert "refused" not in capsys.readouterr().err
+    assert f'xmlns:xliff="{XLIFF_URI}"' in data
+    expected = existing.replace(
+        '    xmlns:tools="x"\n    >', f'    xmlns:tools="x" xmlns:xliff="{XLIFF_URI}"\n    >'
+    ).replace("Salut</string>", 'Salut <xliff:g id="n" example="Ana">%1$s</xliff:g></string>')
+    assert data == expected
+    import xml.dom.minidom as md
+
+    md.parseString(data.encode())  # a namespace-aware parse: no unbound prefix
+
+
+def test_a_new_element_into_a_bare_root_adds_the_namespace_too(tmp_path):
+    root = _source(
+        tmp_path,
+        '    <string name="a">A</string>\n'
+        '    <string name="k"><xliff:g id="n">%1$s</xliff:g> items</string>',
+    )
+    _write(root, "app/src/main/res/values-fr/strings.xml",
+           BARE_ROOT.format(body='    <string name="a">A</string>'))
+    _pull(root, {"k": '<xliff:g id="n">%1$s</xliff:g> objets'}, locale="fr")
+    data = _fr(root).read_text(encoding="utf-8")
+    assert data.startswith(
+        f'<?xml version="1.0" encoding="utf-8"?>\n<resources xmlns:xliff="{XLIFF_URI}">\n'
+    )
+    assert "objets</string>" in data
+
+
+def test_well_formed_is_namespace_aware():
+    android = _android()
+    doc = android.parse(BARE_ROOT.format(body="").encode(), "x.xml")
+    assert not android._well_formed(doc, '<xliff:g id="n">%1$s</xliff:g>')
+    assert android._well_formed(
+        doc, '<xliff:g id="n">%1$s</xliff:g>', f'xmlns:xliff="{XLIFF_URI}"'
+    )
+
+
+@pytest.mark.parametrize(
+    "translation",
+    ["%s et %d", "10 % à 20 % x", "%tY und %tB", "%s % fini", "%1$s et %d", "%d % x"],
+)
+def test_two_non_positional_substitutions_are_refused_without_a_source_placeholder(
+    tmp_path, capsys, translation
+):
+    root = _source(tmp_path, '    <string name="k">Plain text</string>')
+    _pull(root, {"k": translation}, locale="fr")
+    assert not _fr(root).exists()
+    err = capsys.readouterr().err
+    assert "'k'" in err and "%%" in err
+
+
+def test_two_non_positional_substitutions_are_fine_when_the_target_is_formatted_false(
+    tmp_path, capsys
+):
+    root = _source(tmp_path, '    <string name="k">Plain text</string>')
+    _write(root, "app/src/main/res/values-fr/strings.xml", _resources(
+        '    <string name="k" formatted="false">Texte</string>'))
+    _pull(root, {"k": "10 % à 20 % x"}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert _texts(_fr(root))["k"] == "10 % à 20 % x"
+
+
+def test_formatted_false_on_the_target_only_lifts_the_non_positional_rule(tmp_path, capsys):
+    root = _source(tmp_path, '    <string name="k">Plain text</string>')
+    _write(root, "app/src/main/res/values-fr/strings.xml", _resources(
+        '    <string name="k" formatted="False">Texte</string>'))
+    _pull(root, {"k": "10 % à 20 % x"}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert _texts(_fr(root))["k"] == "10 % à 20 % x"
+
+
+@pytest.mark.parametrize("translation", ["Seulement %1$s et %2$s", "100 % sûr", "Seulement"])
+def test_a_formatted_false_target_still_keeps_the_sources_placeholders(
+    tmp_path, capsys, translation
+):
+    root = _source(tmp_path, '    <string name="k">Only %1$s</string>')
+    _write(root, "app/src/main/res/values-fr/strings.xml", _resources(
+        '    <string name="k" formatted="false">Texte</string>'))
+    _pull(root, {"k": translation}, locale="fr")
+    assert "'k'" in capsys.readouterr().err
+    assert _texts(_fr(root))["k"] == "Texte"
+
+
+def test_formatted_true_on_the_target_is_checked_even_if_the_source_says_false(
+    tmp_path, capsys
+):
+    root = _source(tmp_path, '    <string name="k" formatted="false">Only 100% sure</string>')
+    _write(root, "app/src/main/res/values-fr/strings.xml", _resources(
+        '    <string name="k">Seulement</string>'))
+    _pull(root, {"k": "10 % à 20 % x"}, locale="fr")
+    assert "'k'" in capsys.readouterr().err
+    assert _texts(_fr(root))["k"] == "Seulement"
+
+
+@pytest.mark.parametrize(
+    ("source", "translation", "ok"),
+    [
+        ("Today is %1$tB", "Heute ist %1$tB", True),
+        ("Today is %1$tB", "Heute ist", False),
+        ("Year %tY", "Jahr", False),
+        ("Year %1$tY", "Jahr %1$tY und %2$tH", False),
+        ("At %1$tH:%1$tM", "Um %1$tH:%1$tM", True),
+        ("At %1$tH:%1$tM", "Um %1$tH", False),
+    ],
+)
+def test_date_time_conversions_count_as_placeholders(tmp_path, capsys, source, translation, ok):
+    root = _source(tmp_path, f'    <string name="k">{source}</string>')
+    _pull(root, {"k": translation}, locale="fr")
+    assert _fr(root).exists() == ok
+    if not ok:
+        assert "'k'" in capsys.readouterr().err
+
+
+def test_date_time_placeholders_are_counted():
+    android = _android()
+    from collections import Counter
+
+    assert android._placeholders("%1$tB %tY %TH %%", Counter()) == Counter(
+        ["%1$tB", "%tY", "%TH"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("inner", "text"),
+    [
+        (' "a"', "a"),
+        ('  "  a  "  ', "  a  "),
+        (' "a"  "b" ', "a b"),
+        ('  "a b"  x', "a b x"),
+        ('x  "  a "  ', "x   a "),
+        ('"a"  b', "a b"),
+        ('x ""', "x "),
+    ],
+)
+def test_leading_whitespace_around_quotes_follows_aapt2(inner, text):
+    assert _android().decode_inner(inner).text == text
+
+
+@pytest.mark.parametrize(
+    ("inner", "text"),
+    [
+        # Measured with aapt2 2.19.
+        (' <xliff:g id="x"> %1$s</xliff:g> items', '<xliff:g id="x"> %1$s</xliff:g> items'),
+        ('<xliff:g id="n"> %1$s</xliff:g> items', '<xliff:g id="n">%1$s</xliff:g> items'),
+        ("Total: <xliff:g>%d </xliff:g>", "Total: <xliff:g>%d</xliff:g>"),
+        ('<xliff:g id="n">%1$s </xliff:g>', '<xliff:g id="n">%1$s</xliff:g>'),
+        ('<xliff:g id="n"/> b', '<xliff:g id="n"/>b'),
+        ("  <xliff:g>a </xliff:g> b  ", "<xliff:g>a </xliff:g>b"),
+    ],
+)
+def test_xliff_g_splits_the_raw_segments_that_aapt2_trims(inner, text):
+    android = _android()
+    decoded = android.decode_inner(inner)
+    assert decoded.text == text
+    again = android.decode_inner(android.encode_text(decoded.text, decoded.tags, False))
+    assert again.text == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '<xliff:g id="n"> %1$s</xliff:g> items',
+        "Total: <xliff:g>%d </xliff:g>",
+        ' <xliff:g id="n">%1$s</xliff:g>',
+        '<xliff:g id="n">%1$s </xliff:g>',
+        '<xliff:g id="n"/> b',
+        "<xliff:g>a </xliff:g> b",
+    ],
+)
+def test_a_meaningful_space_at_a_segment_end_is_written_so_it_survives(text):
+    android = _android()
+    tags = android.decode_inner(
+        '<xliff:g id="n">%1$s</xliff:g><xliff:g>x</xliff:g><xliff:g id="n"/>'
+    ).tags
+    import re
+    from collections import Counter
+
+    found = set(tags) | set(re.findall(r"</?xliff:[^>]*>", text))
+    tags = Counter({t: 1 for t in found})
+    content = android.encode_text(text, tags, False)
+    assert android.decode_inner(content).text == text
+
+
+# --- review round 3, cold review (aapt2 2.19) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "refused"),
+    [
+        ("50 % à 70 %", False),  # the last % is not read
+        ("% %", False),
+        ("10 % m", False),  # `% m`: a Time format, aapt2 skips the whole check
+        ("Heute %tY, 5 % d", True),
+        ("%s %d", True),
+        ("%1$s et %d", True),
+        ("%1$s et %2$s", False),
+        ("%% et %%", False),
+        ("10 % à 20 % x", True),
+        ("100%", False),
+        ("%1$s%n%2$s", False),  # %n is a line separator, not a substitution
+        ("%n %1$s", False),
+        ("%s%n", False),
+        ("a%nb %s", False),
+        ("%n%n", False),
+    ],
+)
+def test_the_aapt2_non_positional_rule_is_matched_exactly(text, refused):
+    assert _android()._aapt2_refuses_format(text) is refused
+
+
+def test_a_styled_string_is_not_checked_for_non_positional_substitutions(tmp_path, capsys):
+    root = _source(tmp_path, '    <string name="k"><b>Plain</b> text</string>')
+    _pull(root, {"k": "<b>10 %</b> à 20 % x"}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert _fr(root).exists()
+
+
+@pytest.mark.parametrize("value", ["False", "FALSE"])
+def test_formatted_is_compared_case_insensitively(tmp_path, capsys, value):
+    root = _source(tmp_path, f'    <string name="k" formatted="{value}">Plain</string>')
+    _pull(root, {"k": "10 % à 20 % x"}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert _fr(root).exists()
+
+
+def test_a_prefix_declared_on_the_target_string_element_is_bound(tmp_path, capsys):
+    root = _source(
+        tmp_path, '    <string name="k">Hi <xliff:g id="n">%1$s</xliff:g></string>'
+    )
+    _write(root, "app/src/main/res/values-fr/strings.xml", BARE_ROOT.format(
+        body=f'    <string name="k" xmlns:xliff="{XLIFF_URI}">Salut</string>'))
+    _pull(root, {"k": 'Salut <xliff:g id="n">%1$s</xliff:g>'}, locale="fr")
+    data = _fr(root).read_text(encoding="utf-8")
+    assert "refused" not in capsys.readouterr().err
+    assert data.startswith('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n')
+    assert 'Salut <xliff:g id="n">%1$s</xliff:g></string>' in data
+
+
+def test_a_prefix_declared_inside_the_content_is_bound(tmp_path, capsys):
+    root = _source(
+        tmp_path,
+        '    <string name="k">Hi <q:b xmlns:q="urn:q">there</q:b></string>',
+    )
+    _write(root, "app/src/main/res/values-fr/strings.xml", BARE_ROOT.format(
+        body='    <string name="k">Salut</string>'))
+    _pull(root, {"k": 'Salut <q:b xmlns:q="urn:q">la</q:b>'}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert 'Salut <q:b xmlns:q="urn:q">la</q:b>' in _fr(root).read_text(encoding="utf-8")
+
+
+def test_a_prefix_declared_on_the_source_element_is_copied_when_creating(tmp_path, capsys):
+    root = tmp_path / "proj"
+    _write(root, SOURCE_REL, BARE_ROOT.format(
+        body=f'    <string name="k" xmlns:xliff="{XLIFF_URI}">Hi <xliff:g id="n">%1$s</xliff:g>'
+        "</string>"))
+    _pull(root, {"k": 'Salut <xliff:g id="n">%1$s</xliff:g>'}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    data = _fr(root).read_text(encoding="utf-8")
+    assert f'<string name="k" xmlns:xliff="{XLIFF_URI}">Salut' in data
+
+
+def test_a_prefix_declared_only_on_the_source_element_goes_to_the_target_root(tmp_path, capsys):
+    root = tmp_path / "proj"
+    _write(root, SOURCE_REL, BARE_ROOT.format(
+        body='    <string name="a">A</string>\n'
+        f'    <string name="k" xmlns:xliff="{XLIFF_URI}">Hi <xliff:g id="n">%1$s</xliff:g>'
+        "</string>"))
+    _write(root, "app/src/main/res/values-fr/strings.xml", BARE_ROOT.format(
+        body='    <string name="a">A</string>'))
+    _pull(root, {"k": 'Salut <xliff:g id="n">%1$s</xliff:g>'}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert f'<resources xmlns:xliff="{XLIFF_URI}">' in _fr(root).read_text(encoding="utf-8")
+
+
+def test_namespace_declarations_are_added_in_a_stable_order(tmp_path):
+    root = tmp_path / "proj"
+    _write(root, SOURCE_REL, BARE_ROOT.replace(
+        "<resources>", '<resources xmlns:b="urn:b" xmlns:a="urn:a">'
+    ).format(body='    <string name="k"><a:x>1</a:x><b:y>2</b:y></string>'))
+    _write(root, "app/src/main/res/values-fr/strings.xml", BARE_ROOT.format(
+        body='    <string name="k">x</string>'))
+    _pull(root, {"k": "<a:x>1</a:x><b:y>2</b:y>"}, locale="fr")
+    assert '<resources xmlns:a="urn:a" xmlns:b="urn:b">' in _fr(root).read_text(encoding="utf-8")
+
+
+def test_a_newline_specifier_does_not_block_a_pull(tmp_path, capsys):
+    root = _source(tmp_path, '    <string name="k">Line%n%1$s</string>')
+    _pull(root, {"k": "Ligne%n%1$s"}, locale="fr")
+    assert "refused" not in capsys.readouterr().err
+    assert "Ligne%n%1$s" in _fr(root).read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("inner", "text"),
+    [
+        ("a\\ ", "a"),  # aapt2 trims raw whitespace without looking at escapes
+        ("a\\  ", "a"),
+        ("<![CDATA[]]><xliff:g> a</xliff:g>", "<xliff:g>a</xliff:g>"),
+        ("<xliff:g>a </xliff:g><![CDATA[]]>", "<xliff:g>a</xliff:g>"),
+    ],
+)
+def test_trim_matches_aapt2_for_escaped_spaces_and_empty_cdata(inner, text):
+    assert _android().decode_inner(inner).text == text
