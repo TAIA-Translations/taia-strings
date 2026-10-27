@@ -245,7 +245,8 @@ def test_scan_reads_every_translatable_string_in_file_order(tmp_path):
     entries = _fmt().scan_source(_root(tmp_path), "en").entries
     assert [e.key for e in entries] == [
         "welcome", "cancel", "empty_state", "quoted", "escapes", "at_sign", "markup",
-        "html_cdata", "entities", "price", "seats_left", "multiline", "logout",
+        "html_cdata", "entities", "price", "seats_left", "multiline", "cart_items", "trip_days",
+        "logout",
     ]
 
 
@@ -291,10 +292,12 @@ def test_every_skipped_kind_is_counted_and_named_on_stderr(tmp_path, capsys):
     err = capsys.readouterr().err
     assert str(Path("values") / "strings.xml") in err
     for label in (
-        "1 <plurals>", "1 <string-array>", '1 translatable="false"', "1 resource reference",
+        "1 <string-array>", '1 translatable="false"', "1 resource reference",
         "2 other resources",
     ):
         assert label in err, err
+    # the fixture's plural is pushed, so it is not "left alone"
+    assert "<plurals>" not in err
     assert "'app_name'" in err  # names are shown, up to three
     assert err.count("note:") == 1
 
@@ -302,7 +305,7 @@ def test_every_skipped_kind_is_counted_and_named_on_stderr(tmp_path, capsys):
 def test_skipped_kinds_never_reach_the_keys(tmp_path):
     keys = set(_entries(_root(tmp_path)))
     assert not keys & {
-        "app_name", "app_alias", "cart_items", "colors", "max_passengers", "brand",
+        "app_name", "app_alias", "colors", "max_passengers", "brand",
     }
 
 
@@ -498,7 +501,7 @@ def test_pull_notes_what_the_target_leaves_alone(tmp_path, capsys):
     root = _root(tmp_path)
     _pull(root, {"cancel": "Stornieren"})
     err = capsys.readouterr().err
-    assert "1 <plurals>" in err and '1 translatable="false"' in err
+    assert '1 translatable="false"' in err and "<plurals>" not in err
 
 
 def test_writing_to_the_source_locale_is_refused_with_a_warning(tmp_path, capsys):
@@ -507,7 +510,9 @@ def test_writing_to_the_source_locale_is_refused_with_a_warning(tmp_path, capsys
     _fmt().write_translations(root, "en", {"cancel": "Abort"})
     assert (root / SOURCE_REL).read_bytes() == before
     assert "source locale" in capsys.readouterr().err
-    assert sorted(p.name for p in (root / RES).iterdir()) == ["values", "values-de"]
+    assert sorted(p.name for p in (root / RES).iterdir()) == [
+        "values", "values-de", "values-pl", "values-sl",
+    ]
 
 
 # --- pull: escaping on the way out ----------------------------------------------------------
@@ -980,9 +985,10 @@ def test_cli_push_sends_the_keys_with_context_and_names_the_skipped_kinds(
         "Greeting on the home screen. %1$s is the user's first name."
     )
     assert segments["empty_state"].source_text == "You haven't booked anything yet."
-    for label in ("<plurals>", "<string-array>", 'translatable="false"', "resource reference",
+    for label in ("<string-array>", 'translatable="false"', "resource reference",
                   "other resources"):
         assert label in result.stderr, result.stderr
+    assert "<plurals>" not in result.stderr
 
 
 def test_pushing_twice_creates_nothing_new(tmp_path, base_env, run_cli, fake_taia):
@@ -1004,7 +1010,9 @@ def test_cli_round_trip_push_then_pull_every_key_back_unchanged(
     env = _env(base_env, root)
     fake_taia.add_job(PROJECT_ID, "de")
     assert run_cli(["push", "--format", "android"], env).exit_code == 0
-    source_texts = {e.key: e.source_text for e in _fmt().scan_source(root, "en").entries}
+    source_texts = {
+        e.key: e.source_text for e in _fmt().scan_source(root, "en").entries if e.forms is None
+    }
     for key, text in source_texts.items():
         fake_taia.set_translation(PROJECT_ID, key, "de", text, status="approved")
     before = _de(root).read_bytes()
@@ -1022,7 +1030,9 @@ def test_cli_round_trip_of_changed_texts_into_a_new_locale(
     env = _env(base_env, root)
     fake_taia.add_job(PROJECT_ID, "fr")
     assert run_cli(["push", "--format", "android"], env).exit_code == 0
-    source_texts = {e.key: e.source_text for e in _fmt().scan_source(root, "en").entries}
+    source_texts = {
+        e.key: e.source_text for e in _fmt().scan_source(root, "en").entries if e.forms is None
+    }
     for key, text in source_texts.items():
         fake_taia.set_translation(PROJECT_ID, key, "fr", f"T:{text}", status="approved")
     result = run_cli(["pull", "--format", "android", "--locale", "fr"], env)

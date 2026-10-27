@@ -9,10 +9,16 @@ with a script (`sr-Latn`) uses the BCP 47 form `values-b+sr+Latn`.
 The server key is the `<string>` `name`. A `<!-- ... -->` comment directly before the
 element goes to Taia as context, the way PO's `#.` does.
 
+Plurals (taia-ops #593). A `<plurals name="x">` is pushed as one key with a form per
+`<item quantity="...">` (`zero one two few many other`), each decoded exactly like a
+`<string>`; the comment above it is the context. It needs an `other` item and nothing
+else odd: an unknown or repeated quantity, an empty item or a resource reference leaves
+the whole element alone.
+
 Left alone, never pushed and never rewritten, and counted in a note on stderr that
-names each kind: `translatable="false"` strings, `<plurals>`, `<string-array>`,
-resource references (`@string/app_name`, `?attr/x`) and every other resource
-(`<integer>`, `<color>`, ...).
+names each kind: `translatable="false"` strings and plurals, the `<plurals>` just
+described that cannot be pushed, `<string-array>`, resource references
+(`@string/app_name`, `?attr/x`) and every other resource (`<integer>`, `<color>`, ...).
 
 The text follows aapt's rules, so it round-trips: `\\'` `\\"` `\\n` `\\@` `\\?` `\\uXXXX`,
 quoted runs keep their whitespace, other whitespace collapses, entities and CDATA are
@@ -24,8 +30,19 @@ Pull never regenerates a file from server state. It replaces only the inside of 
 changed, so comments, attribute order, indentation, `tools:` attributes and every other
 element stay byte-identical. A translation that drops or adds a placeholder (`%1$s`) or
 a tag is refused, with the key named, and not written. A key the target lacks goes after
-the nearest preceding source key; a missing target file is created from the source file
-with the untranslated strings left out.
+the nearest preceding source key (a string or a plurals element); a missing target file is
+created from the source file with the untranslated strings left out.
+
+A plural key from the export replaces the items of the target's `<plurals>` with one
+`<item quantity="...">` per category Taia sent, in CLDR order, written like a string (the
+apostrophe is `\\'`). The `<plurals>` start tag, its attributes and everything outside the items
+stay as they are, and a `<plurals>` whose forms already equal Taia's is not touched. Every form
+is checked against the source's `other` form: adding a placeholder or tag is refused, and
+leaving a placeholder out is allowed for every category but `other` ("one file" for "%d file"),
+because the source language's `one` says nothing about a language whose `one` covers more
+numbers. A plural key that is absent from an export (not every form ready) is never touched.
+A `<plurals>` with a comment inside, or an `<item>` attribute other than `quantity`, is left as
+it is and named in the warning.
 
 Files must be UTF-8. A DOCTYPE or entity declaration is refused (a real strings.xml has
 none, and it is how a billion-laughs file would arrive).
@@ -46,6 +63,7 @@ from .code_json import SourceEntry, SourceScan
 
 DEFAULT_PATH = "app/src/main/res/values{qualifier}/strings.xml"
 QUALIFIER_PLACEHOLDER = "{qualifier}"
+CLDR_ORDER = ("zero", "one", "two", "few", "many", "other")
 # Android still creates these old ISO 639 codes (`values-iw`), so a project may have them.
 _LEGACY_LANGUAGES = {"he": "iw", "id": "in", "yi": "ji"}
 
@@ -156,6 +174,18 @@ class Child:
 
 
 @dataclass
+class Item:
+    """One `<item quantity="...">` of a `<plurals>`, with its byte offsets in the file."""
+
+    quantity: str | None
+    attrs: dict[str, str]
+    start: int
+    cstart: int
+    cend: int
+    end: int
+
+
+@dataclass
 class Decoded:
     """What the inside of a `<string>` says."""
 
@@ -187,17 +217,55 @@ class Doc:
     children: list[Child]
     eol: str
     _cache: dict[int, Decoded] = field(default_factory=dict)
+    _items: dict[int, list[Item] | None] = field(default_factory=dict)
 
     def inner(self, child: Child) -> str:
         return self.data[child.cstart : child.cend].decode("utf-8")
+
+    def items(self, child: Child) -> list[Item] | None:
+        """The `<item>` children of a `<plurals>`; None if it holds anything else.
+
+        Whitespace between the items is fine; another element, text or a comment is not
+        a plain list of items, and pull leaves such a `<plurals>` alone.
+        """
+        if child.start not in self._items:
+            self._items[child.start] = _parse_items(self.data, child, self.path)
+        return self._items[child.start]
+
+    def item_decoded(self, item: Item) -> Decoded:
+        if item.start not in self._cache:
+            self._cache[item.start] = decode_inner(
+                self.data[item.cstart : item.cend].decode("utf-8")
+            )
+        return self._cache[item.start]
+
+    def plural_problem(self, child: Child) -> str | None:
+        """Why a `<plurals>` cannot be pushed, or None. Pull is more tolerant (see `kind`)."""
+        items = self.items(child)
+        if not items:
+            return "no items"
+        seen: set[str] = set()
+        for it in items:
+            if it.quantity not in CLDR_ORDER or it.quantity in seen:
+                return "unknown or repeated quantity"
+            seen.add(it.quantity)
+            dec = self.item_decoded(it)
+            if dec.reference:
+                return "resource reference"
+            if not dec.text.strip():
+                return "empty item"
+        if "other" not in seen:
+            return "no 'other' item"
+        return None
 
     def decoded(self, child: Child) -> Decoded:
         if child.start not in self._cache:
             self._cache[child.start] = decode_inner(self.inner(child))
         return self._cache[child.start]
 
-    def kind(self, child: Child) -> str:
-        """`ok` for a translatable string, else why it is left alone."""
+    def kind(self, child: Child, push: bool = False) -> str:
+        """`ok` for a translatable string, `plural` for a `<plurals>` taia-strings handles,
+        else why it is left alone. `push` asks the stricter question: can it be sent?"""
         if child.tag == "string":
             if child.attrs.get("translatable") == "false":
                 return "translatable=false"
@@ -206,9 +274,20 @@ class Doc:
             if self.decoded(child).reference:
                 return "reference"
             return "ok"
-        if child.tag in ("plurals", "string-array"):
+        if child.tag == "plurals":
+            if child.attrs.get("translatable") == "false":
+                return "translatable=false"
+            if child.name is None or self.items(child) is None or (
+                push and self.plural_problem(child)
+            ):
+                return "plurals"
+            return "plural"
+        if child.tag == "string-array":
             return child.tag
         return "other"
+
+    def plurals(self) -> dict[str, Child]:
+        return {c.name: c for c in self.children if c.tag == "plurals" and c.name is not None}
 
     def strings(self) -> dict[str, Child]:
         return {
@@ -216,6 +295,55 @@ class Doc:
             for c in self.children
             if c.tag == "string" and c.name is not None and "product" not in c.attrs
         }
+
+
+def _parse_items(data: bytes, child: Child, path: Path | str) -> list[Item] | None:
+    """The `<item>`s of a `<plurals>` child, or None if its content is not just items."""
+    if child.self_closing:
+        return []
+    if b"<!--" in data[child.cstart : child.cend]:
+        return None
+    parser = expat.ParserCreate()
+    base = child.start
+    depth = 0
+    items: list[Item] = []
+    open_item: list[Item] = []
+    plain = True
+
+    def on_start(name: str, attrs: dict[str, str]) -> None:
+        nonlocal depth, plain
+        depth += 1
+        if depth != 2:
+            return
+        idx = base + parser.CurrentByteIndex
+        cstart = _tag_end(data, idx, path)
+        if name != "item" or data[cstart - 2 : cstart] == b"/>":
+            plain = False
+            return
+        open_item.append(Item(attrs.get("quantity"), dict(attrs), idx, cstart, 0, 0))
+
+    def on_end(name: str) -> None:
+        nonlocal depth
+        if depth == 2 and open_item:
+            item = open_item.pop()
+            item.cend = base + parser.CurrentByteIndex
+            item.end = data.index(b">", item.cend) + 1
+            items.append(item)
+        depth -= 1
+
+    def on_text(text: str) -> None:
+        nonlocal plain
+        if depth == 1 and text.strip():
+            plain = False
+
+    parser.StartElementHandler = on_start
+    parser.EndElementHandler = on_end
+    parser.CharacterDataHandler = on_text
+    try:
+        parser.Parse(data[child.start : child.end], True)
+    except expat.ExpatError:
+        return None
+    return items if plain else None
 
 
 def _tag_end(data: bytes, start: int, path: Path | str) -> int:
@@ -623,14 +751,20 @@ def _placeholders(text: str, wanted: Counter[str]) -> Counter[str]:
 
 
 def _drift(
-    source: Decoded, translation: str, check_placeholders: bool, check_format: bool = True
+    source: Decoded,
+    translation: str,
+    check_placeholders: bool,
+    check_format: bool = True,
+    allow_dropped_placeholders: bool = False,
 ) -> str | None:
     """Why `translation` may not stand in for `source`, or None.
 
     A tag is a `<...>` that the source has as markup or as HTML inside CDATA. Any other
     `<...>` in the translation is plain text (`Press <Enter>`) and is escaped on write.
     `check_placeholders` follows the source element's `formatted`; `check_format` (aapt2's
-    own non-positional rule) follows the element being written.
+    own non-positional rule) follows the element being written. `allow_dropped_placeholders`
+    is for a plural form other than `other` ("one file" for "%d file"): it may leave a
+    placeholder out, never add one.
     """
     wanted = source.tags + source.cdata_tags
     problems: list[str] = []
@@ -639,7 +773,8 @@ def _drift(
     if check_placeholders:
         want = _placeholders(source.text, wanted)
         got = _placeholders(translation, wanted)
-        problems += [f"missing {p}" for p in sorted((want - got).elements())]
+        if not allow_dropped_placeholders:
+            problems += [f"missing {p}" for p in sorted((want - got).elements())]
         problems += [f"extra {p}" for p in sorted((got - want).elements())]
         if want and _has_stray_percent(bare):
             # aapt2 reads `% d` or `% f` as a substitution, and a second one in a
@@ -739,12 +874,12 @@ _NOTE_LABELS = {
 }
 
 
-def _left_alone_note(path: Path | str, doc: Doc, verb: str) -> None:
+def _left_alone_note(path: Path | str, doc: Doc, verb: str, push: bool = False) -> None:
     counts: Counter[str] = Counter()
     names: list[str] = []
     for c in doc.children:
-        kind = doc.kind(c)
-        if kind == "ok":
+        kind = doc.kind(c, push=push)
+        if kind in ("ok", "plural"):
             continue
         counts[kind] += 1
         names.append(c.name or c.tag)
@@ -772,6 +907,74 @@ def _indent_of(data: bytes, child: Child) -> bytes:
     nl = data.rfind(b"\n", 0, child.start)
     seg = data[nl + 1 : child.start]
     return seg if nl >= 0 and not seg.strip() else b"    "
+
+
+def _at_line_start(data: bytes, pos: int) -> bool:
+    nl = data.rfind(b"\n", 0, pos)
+    return nl >= 0 and not data[nl + 1 : pos].strip()
+
+
+def _item_xml(quantity: str, content: str) -> bytes:
+    return f'<item quantity="{quantity}">{content}</item>'.encode()
+
+
+def _items_separator(doc: Doc, plurals: Child, items: list[Item]) -> bytes:
+    """What sits between two `<item>`s of this `<plurals>`: the file's own, else a new line."""
+    if len(items) >= 2:
+        return doc.data[items[0].end : items[1].start]
+    if _at_line_start(doc.data, items[0].start):
+        return doc.eol.encode() + _indent_of(doc.data, items[0])
+    return doc.eol.encode() + _indent_of(doc.data, plurals) + b"    "
+
+
+def _plural_edit(
+    tgt: Doc, tp: Child, written: list[tuple[str, str]], sp: Child | None, source: Doc | None
+) -> tuple[int, int, bytes]:
+    """The byte range of a target `<plurals>`'s items and what replaces it.
+
+    Everything outside the first and last `<item>` (the start tag with its attributes,
+    the indentation, the end tag) is left as the file has it.
+    """
+    xml = [_item_xml(q, c) for q, c in written]
+    items = tgt.items(tp) or []
+    if items:
+        return items[0].start, items[-1].end, _items_separator(tgt, tp, items).join(xml)
+    eol = tgt.eol.encode()
+    base = _indent_of(tgt.data, tp)
+    src_items = (source.items(sp) if source is not None and sp is not None else None) or []
+    ind = _indent_of(source.data, src_items[0]) if src_items and source is not None else (
+        base + b"    "
+    )
+    body = b"".join(eol + ind + x for x in xml) + eol + base
+    if tp.self_closing:
+        return tp.start, tp.end, _expand(tgt, tp) + body + b"</plurals>"
+    return tp.cstart, tp.cend, body
+
+
+def _item_step(doc: Doc, plurals: Child) -> bytes | None:
+    """How far this `<plurals>`'s first item is indented beyond the element, or None."""
+    items = doc.items(plurals) or []
+    if not items or not _at_line_start(doc.data, items[0].start):
+        return None
+    own = _indent_of(doc.data, plurals)
+    step = _indent_of(doc.data, items[0])
+    return step[len(own) :] if step.startswith(own) and len(step) > len(own) else None
+
+
+def _new_plural_element(
+    source: Doc, c: Child, written: list[tuple[str, str]], eol: bytes, indent: bytes,
+    step: bytes | None = None,
+) -> bytes:
+    """A fresh `<plurals name="...">` for a target that lacks it. Its items are indented like
+    the target's own plurals (`step`), else like the source's."""
+    step = step or _item_step(source, c) or b"    "
+    name = _xml_attr(c.name or "")
+    formatted = c.attrs.get("formatted")
+    extra = f' formatted="{_xml_attr(formatted)}"' if formatted is not None else ""
+    out = f'<plurals name="{name}"{extra}>'.encode()
+    for q, content in written:
+        out += eol + indent + step + _item_xml(q, content)
+    return out + eol + indent + b"</plurals>"
 
 
 class AndroidFiles:
@@ -816,14 +1019,24 @@ class AndroidFiles:
         doc = load(path)
         entries: list[SourceEntry] = []
         for c in doc.children:
-            if doc.kind(c) != "ok":
+            kind = doc.kind(c, push=True)
+            if kind == "plural" and c.name is not None:
+                items = doc.items(c)
+                assert items
+                forms = {it.quantity: doc.item_decoded(it).text for it in items if it.quantity}
+                forms = {q: forms[q] for q in CLDR_ORDER if q in forms}
+                entries.append(
+                    SourceEntry(c.name, forms["other"], "\n".join(c.comments) or None, forms=forms)
+                )
+                continue
+            if kind != "ok":
                 continue
             text = doc.decoded(c).text
             if not text.strip():
                 continue
             assert c.name is not None
             entries.append(SourceEntry(c.name, text, "\n".join(c.comments) or None))
-        _left_alone_note(path, doc, "left alone")
+        _left_alone_note(path, doc, "left alone", push=True)
         return SourceScan(entries, [])
 
     def read_source_entries(
@@ -841,8 +1054,14 @@ class AndroidFiles:
         include_theme: bool = False,
         source_locale: str | None = None,
         approved: bool = True,
+        plurals: dict[str, dict[str, str]] | None = None,
+        language: str | None = None,
     ) -> None:
-        """Set the text of each translated `<string>`; write the file only if it changed."""
+        """Set the text of each translated `<string>` and `<plurals>` (`plurals` is the
+        export's `{key: {cldr category: text}}`); write the file only if it changed.
+        `language` is accepted for symmetry with the other formats: the categories come
+        from the export itself, so Android needs no plural rule table."""
+        plurals = plurals or {}
         if self._is_source(locale) or (source_locale is not None and locale == source_locale):
             print(
                 f"warning: {locale} is the source locale; nothing written to "
@@ -877,6 +1096,12 @@ class AndroidFiles:
             if tgt else set()
         )
         src_strings = source.strings() if source is not None else {}
+        tgt_plurals = tgt.plurals() if tgt is not None else {}
+        src_plurals = source.plurals() if source is not None else {}
+        # Names the target has as something other than a plural.
+        tgt_not_plural = (
+            {c.name for c in tgt.children if c.name and c.tag != "plurals"} if tgt else set()
+        )
 
         skipped: list[str] = []
         commented: list[str] = []
@@ -884,9 +1109,57 @@ class AndroidFiles:
         unwritable: list[tuple[str, str]] = []
         edits: list[tuple[int, int, bytes]] = []
         new: dict[str, str] = {}
+        new_plurals: dict[str, list[tuple[str, str]]] = {}
         ns_add: dict[str, str] = {}  # prefix -> declaration to add to the target root
         have_ns = _declared(base)
         source_ns = _declared(source) if source is not None else {}
+
+        def build(
+            key: str, text: str, ref_dec: Decoded, cdata: bool, own: dict[str, str],
+            avail: dict[str, str],
+        ) -> str | None:
+            """The element content for `text`, or None (and `unwritable` says why).
+
+            `own` are the declarations the written element's start tag already has, `avail`
+            the ones that can be copied from the source when the content needs more. The
+            prefixes it needs are added to `ns_add`.
+            """
+            if "<!DOCTYPE" in text or "<!ENTITY" in text:
+                # The file would be refused on every later read.
+                unwritable.append((key, "contains a DOCTYPE or entity declaration"))
+                return None
+            if cdata and "]]>" in text:
+                unwritable.append((key, "contains ]]>, which cannot sit in CDATA"))
+                return None
+            content = encode_text(text, ref_dec.tags, cdata)
+            # Prefixes the written element can see: the target root, the element's own start
+            # tag (the copied source element's, when the file is created from the source) and
+            # the tags in the content. Anything else is taken from the source and put on the
+            # target root.
+            missing = (
+                set()
+                if cdata
+                else _used_prefixes(content)
+                - set(have_ns) - set(ns_add) - set(own) - _local_prefixes(content)
+            )
+            unbound = sorted(p for p in missing if p not in avail)
+            if unbound:
+                unwritable.append(
+                    (key, f"uses the namespace prefix {unbound[0]!r}, which no file declares")
+                )
+                return None
+            extra = " ".join([*ns_add.values(), *(avail[p] for p in sorted(missing))])
+            if decode_inner(content).text != text or not _well_formed(
+                base, content, extra, " ".join(own.values())
+            ):
+                unwritable.append((key, "tags are not properly nested"))
+                return None
+            if not cdata and _nested_xliff(content):
+                unwritable.append((key, "xliff:g tags are nested, which aapt2 rejects"))
+                return None
+            for p in sorted(missing):
+                ns_add[p] = avail[p]
+            return content
 
         for key, text in translations.items():
             if not isinstance(text, str) or not text.strip():
@@ -933,18 +1206,6 @@ class AndroidFiles:
             if why:
                 refused.append((key, why))
                 continue
-            if "<!DOCTYPE" in text or "<!ENTITY" in text:
-                # The file would be refused on every later read.
-                unwritable.append((key, "contains a DOCTYPE or entity declaration"))
-                continue
-            if cdata and "]]>" in text:
-                unwritable.append((key, "contains ]]>, which cannot sit in CDATA"))
-                continue
-            content = encode_text(text, ref_dec.tags, cdata)
-            # Prefixes the written element can see: the target root, the element's own start
-            # tag (the copied source element's, when the file is created from the source) and
-            # the tags in the content. Anything else is taken from the source and put on the
-            # target root.
             own: dict[str, str] = {}
             if t is not None:
                 assert tgt is not None
@@ -954,29 +1215,9 @@ class AndroidFiles:
             avail = dict(source_ns)
             if s is not None and source is not None:
                 avail.update(_element_decls(source, s))
-            missing = (
-                set()
-                if cdata
-                else _used_prefixes(content)
-                - set(have_ns) - set(ns_add) - set(own) - _local_prefixes(content)
-            )
-            unbound = sorted(p for p in missing if p not in avail)
-            if unbound:
-                unwritable.append(
-                    (key, f"uses the namespace prefix {unbound[0]!r}, which no file declares")
-                )
+            content = build(key, text, ref_dec, cdata, own, avail)
+            if content is None:
                 continue
-            extra = " ".join([*ns_add.values(), *(avail[p] for p in sorted(missing))])
-            if decode_inner(content).text != text or not _well_formed(
-                base, content, extra, " ".join(own.values())
-            ):
-                unwritable.append((key, "tags are not properly nested"))
-                continue
-            if not cdata and _nested_xliff(content):
-                unwritable.append((key, "xliff:g tags are nested, which aapt2 rejects"))
-                continue
-            for p in sorted(missing):
-                ns_add[p] = avail[p]
             if t is not None:
                 assert tgt is not None
                 body = content.encode("utf-8")
@@ -987,12 +1228,109 @@ class AndroidFiles:
             else:
                 new[key] = content
 
+        for key, forms in plurals.items():
+            if (
+                not isinstance(forms, dict)
+                or "other" not in forms
+                or any(
+                    c not in CLDR_ORDER or not isinstance(t, str) or not t.strip()
+                    for c, t in forms.items()
+                )
+            ):
+                skipped.append(key)
+                continue
+            tp = tgt_plurals.get(key)
+            sp = src_plurals.get(key)
+            if sp is not None and source is not None and source.kind(sp, push=True) != "plural":
+                skipped.append(key)
+                continue
+            if tp is not None:
+                assert tgt is not None
+                if tgt.kind(tp) != "plural":
+                    skipped.append(key)
+                    continue
+            elif key in tgt_not_plural or sp is None:
+                skipped.append(key)
+                continue
+            ref_doc, ref = (source, sp) if sp is not None and source is not None else (tgt, tp)
+            assert ref_doc is not None and ref is not None
+            ref_items = ref_doc.items(ref) or []
+            ref_forms = {it.quantity: ref_doc.item_decoded(it) for it in ref_items}
+            if "other" not in ref_forms or any(d.reference for d in ref_forms.values()):
+                skipped.append(key)
+                continue
+            cats = [c for c in CLDR_ORDER if c in forms]
+            cur_items: dict[str | None, Item] = {}
+            if tp is not None:
+                assert tgt is not None
+                tp_items = tgt.items(tp) or []
+                cur_items = {it.quantity: it for it in tp_items}
+                if any(set(it.attrs) - {"quantity"} for it in tp_items) or len(cur_items) != len(
+                    tp_items
+                ):
+                    # Replacing the items would drop an attribute, or merge repeated ones.
+                    unwritable.append((
+                        key,
+                        "an <item> has attributes other than quantity"
+                        if any(set(i.attrs) - {"quantity"} for i in tp_items)
+                        else "a quantity is repeated",
+                    ))
+                    continue
+                if {q: tgt.item_decoded(it).text for q, it in cur_items.items()} == forms:
+                    continue
+                if b"<!--" in tgt.data[tp.cstart : tp.cend]:
+                    commented.append(key)
+                    continue
+            ref_attrs_formatted = _is_formatted(ref.attrs)
+            target_formatted = _is_formatted((tp if tp is not None else ref).attrs)
+            own = _element_decls(tgt, tp) if tp is not None and tgt is not None else {}
+            if tp is None and tgt is None and sp is not None and source is not None:
+                own = _element_decls(source, sp)
+            avail = dict(source_ns)
+            if sp is not None and source is not None:
+                avail.update(_element_decls(source, sp))
+            written: list[tuple[str, str]] = []
+            failed = False
+            for cat in cats:
+                # `other` is held to the source's `other`. Any other category is too: the source
+                # language's `one` ("One file") says nothing about a language whose `one`
+                # covers more numbers, so only an added placeholder or tag is refused.
+                ref_dec = ref_forms["other"]
+                text = forms[cat]
+                why = _drift(
+                    ref_dec, text, ref_attrs_formatted, target_formatted,
+                    allow_dropped_placeholders=cat != "other",
+                )
+                if why:
+                    refused.append((key, f"{cat}: {why}"))
+                    failed = True
+                    break
+                cur_item = cur_items.get(cat)
+                cdata = (
+                    tgt.item_decoded(cur_item).only_cdata
+                    if cur_item is not None and tgt is not None
+                    else ref_dec.only_cdata
+                ) or (ref_doc is source and ref_dec.cdata_special)
+                content = build(f"{key}[{cat}]", text, ref_dec, cdata, own, avail)
+                if content is None:
+                    failed = True
+                    break
+                written.append((cat, content))
+            if failed:
+                continue
+            if tp is not None:
+                assert tgt is not None
+                edits.append(_plural_edit(tgt, tp, written, sp, source))
+            else:
+                new_plurals[key] = written
+
         if skipped or commented:
             reasons: list[str] = []
             if skipped:
                 shown = ", ".join(repr(k) for k in sorted(skipped)[:5])
                 reasons.append(
-                    f"no matching translatable <string> in {target} or the source file, "
+                    f"no matching translatable <string> or <plurals> in {target} or the source "
+                    f"file, "
                     f"or the translation was empty ({shown})"
                 )
             if commented:
@@ -1020,12 +1358,12 @@ class AndroidFiles:
 
         if tgt is None:
             assert source is not None
-            out = self._create(source, new)
+            out = self._create(source, new, new_plurals)
             if out is None:
                 return
             _left_alone_note(target, source, "left out")
         else:
-            out = self._edit(tgt, source, edits, new, list(ns_add.values()))
+            out = self._edit(tgt, source, edits, new, list(ns_add.values()), new_plurals)
             if out is None:
                 return
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -1040,17 +1378,31 @@ class AndroidFiles:
         return f'<string name="{_xml_attr(name)}"{extra}>{content}</string>'.encode()
 
     @staticmethod
-    def _create(source: Doc, new: dict[str, str]) -> bytes | None:
-        """A target from the source's bytes: only the translated strings, tags verbatim."""
+    def _create(
+        source: Doc, new: dict[str, str], new_plurals: dict[str, list[tuple[str, str]]]
+    ) -> bytes | None:
+        """A target from the source's bytes: only the translated strings and plurals, tags
+        verbatim."""
         data = source.data
         out = bytearray(data[: source.root_cstart])
         count = 0
         for c in source.children:
-            if c.tag != "string" or c.name not in new or "product" in c.attrs:
+            is_plural = c.tag == "plurals" and c.name in new_plurals
+            if not is_plural and (c.tag != "string" or c.name not in new or "product" in c.attrs):
                 continue
             ws_start = c.lead
             while ws_start > 0 and data[ws_start - 1 : ws_start] in (b" ", b"\t", b"\r", b"\n"):
                 ws_start -= 1
+            if is_plural:
+                items = source.items(c) or []
+                xml = [_item_xml(q, t) for q, t in new_plurals[c.name or ""]]
+                out += (
+                    data[ws_start : items[0].start]
+                    + _items_separator(source, c, items).join(xml)
+                    + data[items[-1].end : c.end]
+                )
+                count += 1
+                continue
             body = new[c.name].encode("utf-8")
             if c.self_closing:
                 out += data[ws_start : c.start] + _expand(source, c) + body + b"</string>"
@@ -1070,6 +1422,7 @@ class AndroidFiles:
         edits: list[tuple[int, int, bytes]],
         new: dict[str, str],
         ns_decls: list[str] | None = None,
+        new_plurals: dict[str, list[tuple[str, str]]] | None = None,
     ) -> bytes | None:
         """The target's bytes with the changed strings replaced and the new ones inserted."""
         eol = tgt.eol.encode()
@@ -1080,9 +1433,14 @@ class AndroidFiles:
             while tgt.data[pos - 1 : pos] in (b" ", b"\t", b"\r", b"\n"):
                 pos -= 1
             edits.append((pos, pos, decl))
-        if new:
+        new_plurals = new_plurals or {}
+        if new or new_plurals:
             assert source is not None
             tgt_strings = tgt.strings()
+            tgt_plurals = tgt.plurals()
+            step = next(
+                (st for p in tgt_plurals.values() if (st := _item_step(tgt, p)) is not None), None
+            )
             groups: dict[int, list[bytes]] = {}
             indents: dict[int, bytes] = {}
             first = tgt.children[0] if tgt.children else None
@@ -1090,6 +1448,18 @@ class AndroidFiles:
             anchor = tgt.root_cstart
             indents[anchor] = root_indent
             for c in source.children:
+                if c.tag == "plurals" and c.name is not None:
+                    # Plurals are anchors too: a new string can follow one, and the other way.
+                    if c.name in tgt_plurals:
+                        anchor = tgt_plurals[c.name].end
+                        indents.setdefault(anchor, _indent_of(tgt.data, tgt_plurals[c.name]))
+                    elif c.name in new_plurals:
+                        groups.setdefault(anchor, []).append(
+                            _new_plural_element(
+                                source, c, new_plurals[c.name], eol, indents[anchor], step
+                            )
+                        )
+                    continue
                 if c.tag != "string" or c.name is None or "product" in c.attrs:
                     continue
                 if c.name in tgt_strings:
