@@ -53,6 +53,17 @@ class Segment:
     # `/keys?state=active` and of every export. Archiving a key is reported to
     # a delta consumer like a removal; restoring one is a normal change.
     archived: bool = False
+    # A plural key (taia-ops #593): CLDR category -> source text, and per language the
+    # translation of each category. `source_text` is then forms["other"].
+    forms: dict[str, str] | None = None
+    plural_translations: dict[str, dict[str, Translation]] = field(default_factory=dict)
+
+
+CLDR_ORDER = ("zero", "one", "two", "few", "many", "other")
+PLURALITY_CHANGE = (
+    "this key is {kind}; converting a key between singular and plural is not supported, "
+    "so push it under a new key"
+)
 
 
 class Project:
@@ -118,11 +129,36 @@ class FakeTaiaState:
             version = project.bump()
             segment.events.append((version, language, "changed"))
 
+    def set_plural_translation(
+        self, project_id: str, key: str, language: str, forms: dict[str, str],
+        status: str = "approved",
+    ) -> None:
+        """Set every form of a plural key's translation for one language.
+
+        Creates the plural segment if it does not exist yet (its source forms are the
+        translation's own categories with the key as text).
+        """
+        with self.lock:
+            project = self._project(project_id)
+            segment = project.segments.setdefault(
+                key, Segment(key=key, source_text=key, forms={c: key for c in forms})
+            )
+            segment.target_languages.add(language)
+            segment.plural_translations[language] = {
+                c: Translation(text=t, status=status) for c, t in forms.items()
+            }
+            version = project.bump()
+            segment.events.append((version, language, "changed"))
+
     def approve(self, project_id: str, key: str, language: str) -> None:
         with self.lock:
             project = self._project(project_id)
             segment = project.segments[key]
-            segment.translations[language].status = "approved"
+            if segment.forms is not None:
+                for tr in segment.plural_translations[language].values():
+                    tr.status = "approved"
+            else:
+                segment.translations[language].status = "approved"
             version = project.bump()
             segment.events.append((version, language, "changed"))
 
@@ -227,7 +263,23 @@ class FakeTaiaState:
                 # Match the real server's `(entry.get('source_text') or
                 # '').strip()`: a whitespace-only source_text is skipped just
                 # like a missing one, not accepted as real content.
-                source_text = (entry.get("source_text") or "").strip()
+                forms = entry.get("forms")
+                if forms is not None:
+                    # A plural item: forms and no source_text. `other` is required, every
+                    # value non-empty, and only CLDR categories are known.
+                    if (
+                        not isinstance(forms, dict)
+                        or not key
+                        or "other" not in forms
+                        or any(c not in CLDR_ORDER for c in forms)
+                        or any(not isinstance(t, str) or not t.strip() for t in forms.values())
+                    ):
+                        skipped.append({"key": key, "reason": "invalid forms"})
+                        continue
+                    forms = {c: forms[c].strip() for c in CLDR_ORDER if c in forms}
+                    source_text = forms["other"]
+                else:
+                    source_text = (entry.get("source_text") or "").strip()
                 if not source_text or not key:
                     skipped.append({"key": key, "reason": "source_text and key required"})
                     continue
@@ -235,6 +287,14 @@ class FakeTaiaState:
                 context = entry.get("context")
                 target_languages = set(entry.get("target_languages") or project.jobs)
                 existing = project.segments.get(key)
+                if existing is not None and (existing.forms is None) != (forms is None):
+                    skipped.append({
+                        "key": key,
+                        "reason": PLURALITY_CHANGE.format(
+                            kind="plural" if existing.forms is not None else "singular"
+                        ),
+                    })
+                    continue
 
                 if existing is None:
                     # A brand-new key creates one TranslationUnit PER target
@@ -247,6 +307,7 @@ class FakeTaiaState:
                         source_text=source_text,
                         context=context,
                         target_languages=set(target_languages),
+                        forms=forms,
                     )
                     project.segments[key] = seg
                     created += len(target_languages)
@@ -270,9 +331,11 @@ class FakeTaiaState:
                 if new_languages:
                     existing.target_languages |= new_languages
                     changed = True
-                if existing.source_text != source_text:
+                if existing.source_text != source_text or existing.forms != forms:
                     existing.source_text = source_text
+                    existing.forms = forms
                     existing.translations.clear()  # source edit clears translations
+                    existing.plural_translations.clear()
                     changed = True
                 if context is not None and existing.context != context:
                     existing.context = context
@@ -463,18 +526,27 @@ class FakeTaiaState:
 
             if since_version is None:
                 translations = {}
+                plurals: dict[str, dict[str, str]] = {}
                 for key, seg in project.segments.items():
                     if seg.archived or language not in seg.target_languages:
+                        continue
+                    if seg.forms is not None:
+                        ready = _ready_forms(seg, language, status)
+                        if ready is not None:
+                            plurals[key] = ready
                         continue
                     tr = seg.translations.get(language)
                     if tr and _status_matches(tr.status, status):
                         translations[key] = tr.text
-                return 200, {
+                body = {
                     "language": language,
                     "status": status,
                     "translation_version": project.version,
                     "translations": translations,
                 }
+                if plurals:
+                    body["plurals"] = plurals
+                return 200, body
 
             # Every other case falls through to a delta envelope below, even
             # when it turns out to carry nothing for this language --
@@ -484,6 +556,7 @@ class FakeTaiaState:
             # still bumps the same project-wide counter. Collapsing "nothing
             # to report" into `unchanged` here would hide that shape entirely.
             translations = {}
+            plurals = {}
             removed: list[str] = []
             not_ready: list[str] = []
             for key, seg in project.segments.items():
@@ -500,13 +573,20 @@ class FakeTaiaState:
                     # language and wasn't tombstoned as such: treat as
                     # not-ours any more, nothing to report.
                     continue
+                if seg.forms is not None:
+                    ready = _ready_forms(seg, language, status)
+                    if ready is not None:
+                        plurals[key] = ready
+                    else:
+                        not_ready.append(key)
+                    continue
                 tr = seg.translations.get(language)
                 if tr and _status_matches(tr.status, status):
                     translations[key] = tr.text
                 else:
                     not_ready.append(key)
 
-            return 200, {
+            body = {
                 "language": language,
                 "status": status,
                 "translation_version": project.version,
@@ -515,6 +595,17 @@ class FakeTaiaState:
                 "removed": sorted(removed),
                 "not_ready": sorted(not_ready),
             }
+            if plurals:
+                body["plurals"] = plurals
+            return 200, body
+
+
+def _ready_forms(seg: Segment, language: str, requested: str) -> dict[str, str] | None:
+    """A plural key's forms in CLDR order, only when every form is ready (else None)."""
+    forms = seg.plural_translations.get(language)
+    if not forms or not all(_status_matches(t.status, requested) for t in forms.values()):
+        return None
+    return {c: forms[c].text for c in CLDR_ORDER if c in forms}
 
 
 def _status_matches(actual: str, requested: str) -> bool:
@@ -647,6 +738,9 @@ class FakeTaia:
 
     def set_translation(self, *a, **kw):
         self.state.set_translation(*a, **kw)
+
+    def set_plural_translation(self, *a, **kw):
+        return self.state.set_plural_translation(*a, **kw)
 
     def approve(self, *a, **kw):
         self.state.approve(*a, **kw)

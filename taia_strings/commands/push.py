@@ -42,7 +42,12 @@ def _exceeds_archive_cap(missing: int, active: int | None) -> bool:
 
 
 def _entry_to_segment(entry: SourceEntry) -> dict[str, Any]:
-    segment: dict[str, Any] = {"key": entry.key, "source_text": entry.source_text}
+    segment: dict[str, Any] = {"key": entry.key}
+    if entry.forms:
+        # A plural key sends its forms and no source_text (the server's contract).
+        segment["forms"] = dict(entry.forms)
+    else:
+        segment["source_text"] = entry.source_text
     if entry.context:
         segment["context"] = entry.context
     if entry.max_length:

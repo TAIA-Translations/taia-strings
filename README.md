@@ -100,8 +100,13 @@ works. If your file names use other locale codes than Taia (`de_DE`), map them w
   `msgid` ending in `\n` gets a `msgstr` ending in `\n` too, which is what `msgfmt` insists on.
 - **`#, fuzzy` entries** are overwritten only by an approved translation, and then lose the
   fuzzy flag, as msgmerge would. `pull --preview` leaves them alone.
-- **Plurals aren't translated yet.** Entries with `msgid_plural` are counted, named on push
-  and pull, and left exactly as they are. Server-side plural support is on its way.
+- **Plurals.** An entry with `msgid_plural` is pushed as one key with a `one` and an `other`
+  form. On pull, Taia sends a text per plural form of the target language and pull writes
+  `msgstr[0]` to `msgstr[N-1]` using the `nplurals` in the file's `Plural-Forms:` header (taia-strings
+  knows the gettext rule of the common languages and checks the header against it; a new file gets
+  the rule). If the header is missing or disagrees, the entry is left untouched and named in a
+  warning that says which header to set. A plural that isn't fully approved yet is simply not
+  exported, so its existing forms are never blanked.
 - **Left alone as well:** the header (other than `Language:` in a file pull creates) and
   obsolete `#~` entries. Files must be UTF-8; convert others with `msgconv --to-code=UTF-8`.
 - Compiling `.mo` files stays your build's job (`compilemessages`, `msgfmt`).
@@ -132,9 +137,14 @@ If the project still has the old codes Android Studio creates (`values-iw`, `val
 
 - **Keys are the `name`** of each `<string>`. A `<!-- ... -->` comment directly above it goes
   to Taia as context for the translator.
-- **Left alone, and named in a note on push and pull:** `translatable="false"`, `<plurals>`,
+- **`<plurals>`** are pushed as one key with a form per `<item quantity="...">` (an `other`
+  item is required). On pull the items are replaced with one per form Taia sends, in CLDR order,
+  and the `<plurals>` start tag is left as it is. A translation may leave a placeholder out of
+  every form but `other` ("one file" for "%d file"), and may not add one.
+- **Left alone, and named in a note on push and pull:** `translatable="false"`, a `<plurals>`
+  with no `other` item, an unknown quantity, an empty item or a resource reference,
   `<string-array>`, resource references (`@string/app_name`) and every other resource
-  (`<integer>`, `<color>`, ...). Plurals and arrays are not translated yet.
+  (`<integer>`, `<color>`, ...). Arrays are not translated yet.
 - **Android's escaping round-trips.** `\'` `\"` `\n` `\@` `\?` `\uXXXX`, quoted runs, CDATA
   and inline markup (`<b>`, `<i>`, `<u>`, `<xliff:g id="n">%1$s</xliff:g>`) all survive. The
   markup stays in the text Taia shows, as tags. An apostrophe is always written back as `\'`,

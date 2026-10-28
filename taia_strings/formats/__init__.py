@@ -33,6 +33,9 @@ class Format:
     # (root, locale) -> whether the source locale has anything to read. None:
     # `path_for_locale(...)` is a file that must exist.
     source_present: Callable[[str | Path, str], bool] | None = None
+    # Whether `write_translations` takes `plurals=` and `language=` (pull passes the
+    # export's plural forms only to such a format; for the others it says what it left out).
+    supports_plurals: bool = False
 
     def has_source(self, root: str | Path, locale: str) -> bool:
         if self.source_present is not None:
@@ -70,6 +73,7 @@ def po_format(path: str, source_locale: str, source_path: str | None = None) -> 
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
         split_theme_keys=_no_theme_keys,
+        supports_plurals=True,
     )
 
 
@@ -83,6 +87,7 @@ def android_format(path: str, source_locale: str) -> Format:
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
         split_theme_keys=_no_theme_keys,
+        supports_plurals=True,
     )
 
 

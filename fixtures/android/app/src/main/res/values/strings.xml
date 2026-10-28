@@ -31,6 +31,12 @@
         <item quantity="other">%d items</item>
     </plurals>
 
+    <!-- Length of a trip, shown in the booking summary. -->
+    <plurals name="trip_days">
+        <item quantity="one">%d day</item>
+        <item quantity="other">%d days</item>
+    </plurals>
+
     <string-array name="colors">
         <item>Red</item>
         <item>Blue</item>
