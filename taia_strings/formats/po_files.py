@@ -172,7 +172,20 @@ def plural_rule(language: str) -> tuple[int, str, tuple[str, ...]] | None:
 
 def rule_tag(locale: str, language: str | None) -> str:
     """The tag whose rule applies: the locale if the table knows it (`pt-BR` finds the `pt-br`
-    row even when `locale_map` sends it to the Taia language `pt`), else the Taia language."""
+    row even when `locale_map` sends it to the Taia language `pt`), else the Taia language.
+    One exception: a bare locale that the Taia language refines takes the language's own row,
+    so `pt` mapped to `pt-BR` gets `pt-br`. A region-tagged locale such as `pt-PT` keeps its
+    own base row, whatever language it maps to."""
+    norm_locale = locale.strip().lower().replace("_", "-")
+    if norm_locale in GETTEXT_PLURALS:
+        norm_language = (language or "").strip().lower().replace("_", "-")
+        if (
+            "-" not in norm_locale
+            and norm_language in GETTEXT_PLURALS
+            and norm_language.split("-")[0] == norm_locale
+        ):
+            return language or locale
+        return locale
     return locale if plural_rule(locale) is not None else (language or locale)
 
 
@@ -1220,14 +1233,22 @@ class PoFiles:
                 f"says nplurals={nplurals}" if nplurals is not None
                 else "has no usable Plural-Forms header (no nplurals)"
             )
+            header = (
+                plural_forms_header(rule) if rule is not None
+                else "nplurals=1; plural=0;" if have == 1
+                else "nplurals=2; plural=(n != 1);" if have == 2
+                else None
+            )
             fix = (
-                f'Set its Plural-Forms header to "{plural_forms_header(rule)}"'
-                if rule is not None
-                else f"Set its Plural-Forms header to nplurals={have}"
+                f'Set its Plural-Forms header to "{header}", then run pull --full.'
+                if header is not None
+                # Outside the table only one or two forms are accepted, so no header would do.
+                else f"{language} is not in taia-strings' gettext table, and outside it only "
+                f"languages with one form, or two (n != 1), are accepted."
             )
             parts.append(
                 f"{head} {says}{' but' if nplurals is not None else ' and'} "
-                f"{language} has {forms} plural forms {keys}. {fix}, then run pull --full."
+                f"{language} has {forms} plural forms {keys}. {fix}"
             )
         if refused["expr"]:
             head, keys = lead(refused["expr"])

@@ -1143,6 +1143,13 @@ def test_the_classic_irish_expression_is_still_accepted(tmp_path):
 def test_the_rule_lookup_tries_the_locale_before_the_taia_language():
     assert po.rule_tag("pt-BR", "pt") == "pt-BR"
     assert po.plural_rule(po.rule_tag("pt-BR", "pt")) == po.GETTEXT_PLURALS["pt-br"]
+    assert po.plural_rule(po.rule_tag("de-AT", "de")) == po.GETTEXT_PLURALS["de"]
+    # An exact language row beats the locale's base row: `pt` mapped to Taia `pt-BR`.
+    assert po.rule_tag("pt", "pt-BR") == "pt-BR"
+    assert po.rule_tag("pt_BR", "pt") == "pt_BR"
+    # A region-tagged locale keeps its own base row, even mapped to Taia `pt-BR`.
+    for locale in ("pt-PT", "pt_PT", "pt-AO"):
+        assert po.plural_rule(po.rule_tag(locale, "pt-BR")) == po.GETTEXT_PLURALS["pt"], locale
     assert po.rule_tag("de-AT", "de") == "de-AT"
     assert po.rule_tag("custom", "fr") == "fr"  # a locale the table does not know
     assert po.rule_tag("xx", None) == "xx"
@@ -1158,6 +1165,38 @@ def test_po_a_brazilian_locale_mapped_to_pt_uses_the_pt_br_rule(tmp_path):
     )
     _po_pull(root, "pt-BR", {FILE_KEY: {"one": "a", "other": "b"}}, language="pt")
     assert _msgstrs(root, "pt-BR", FILE_KEY) == ["a", "b"]  # (n > 1) is not the `pt` row
+
+
+def test_po_a_pt_locale_mapped_to_taia_pt_br_uses_the_pt_br_rule(tmp_path):
+    root = _po_root(tmp_path)
+    (root / "pt.po").write_text(
+        'msgid ""\nmsgstr ""\n"Language: pt\\n"\n"Content-Type: text/plain; charset=UTF-8\\n"\n'
+        '"Plural-Forms: nplurals=2; plural=(n > 1);\\n"\n\n'
+        'msgid "%d file"\nmsgid_plural "%d files"\nmsgstr[0] ""\nmsgstr[1] ""\n',
+        encoding="utf-8",
+    )
+    _po_pull(root, "pt", {FILE_KEY: {"one": "a", "other": "b"}}, language="pt-BR")
+    assert _msgstrs(root, "pt", FILE_KEY) == ["a", "b"]
+
+
+def test_po_a_new_pt_file_for_taia_pt_br_gets_the_pt_br_header(tmp_path):
+    root = _po_root(tmp_path)
+    _po_pull(root, "pt", {FILE_KEY: {"one": "a", "other": "b"}}, language="pt-BR")
+    assert '"Plural-Forms: nplurals=2; plural=(n > 1);\\n"' in (root / "pt.po").read_text("utf-8")
+
+
+def test_po_header_refusal_outside_the_table_never_advises_more_than_two_forms(tmp_path, capsys):
+    root = _po_root(tmp_path)
+    (root / "xx.po").write_text(
+        'msgid ""\nmsgstr ""\n"Language: xx\\n"\n"Content-Type: text/plain; charset=UTF-8\\n"\n\n'
+        'msgid "%d file"\nmsgid_plural "%d files"\nmsgstr[0] ""\nmsgstr[1] ""\n',
+        encoding="utf-8",
+    )
+    _po_pull(root, "xx", {FILE_KEY: {"one": "a", "few": "b", "other": "c"}}, language="xx")
+    err = capsys.readouterr().err
+    assert "untouched" in err
+    assert "nplurals=3" not in err
+    assert "one form, or two (n != 1)" in err
 
 
 def test_po_a_source_plural_without_msgid_plural_is_not_inserted_into_a_target(tmp_path, capsys):
