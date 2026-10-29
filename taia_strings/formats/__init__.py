@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from ..errors import ConfigError
-from . import android_files, code_json, ios_strings, json_files, po_files
+from . import android_files, code_json, ios_strings, json_files, po_files, xcstrings
 from .code_json import SourceEntry, SourceScan
 
 
@@ -105,6 +105,21 @@ def ios_strings_format(path: str, source_locale: str) -> Format:
     )
 
 
+def xcstrings_format(path: str, source_locale: str) -> Format:
+    """The Xcode String Catalog format for one `path` (see `xcstrings`)."""
+    files = xcstrings.XcStrings(path, source_locale)
+    return Format(
+        name="xcstrings",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+        source_present=files.source_present,
+        supports_plurals=True,
+    )
+
+
 FORMATS: dict[str, Format] = {
     "docusaurus-code-json": Format(
         name="docusaurus-code-json",
@@ -115,7 +130,7 @@ FORMATS: dict[str, Format] = {
 }
 
 
-KNOWN_FORMATS = ("docusaurus-code-json", "json", "po", "android", "ios-strings")
+KNOWN_FORMATS = ("docusaurus-code-json", "json", "po", "android", "ios-strings", "xcstrings")
 
 
 def get_format(
@@ -140,9 +155,14 @@ def get_format(
         return ios_strings_format(
             ios_strings.DEFAULT_PATH if path is None else path, source_locale
         )
+    if name == "xcstrings":
+        return xcstrings_format(
+            xcstrings.DEFAULT_PATH if path is None else path, source_locale
+        )
     if path is not None:
         raise ConfigError(
-            f"path is only used by formats 'json' and 'po' (and 'android' and 'ios-strings'); "
+            f"path is only used by formats 'json' and 'po' (and 'android', 'ios-strings' and "
+            f"'xcstrings'); "
             f"format '{name}' always reads i18n/<locale>/"
         )
     try:
