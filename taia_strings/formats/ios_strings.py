@@ -38,7 +38,9 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
+import tempfile
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
@@ -363,6 +365,30 @@ def encode_value(text: str) -> str:
     return "".join(out)
 
 
+def write_atomic(path: Path, data: bytes) -> None:
+    """Replace `path` with `data` through a temp file in the same folder, keeping its mode.
+
+    The temp file is removed if anything fails. A new file gets the mode a plain `open` would
+    (0o666 minus the umask), not the 0o600 `mkstemp` starts with.
+    """
+    path = Path(os.path.realpath(path))  # a symlink is written through, never replaced
+    if path.exists():
+        mode = stat.S_IMODE(path.stat().st_mode)
+    else:
+        umask = os.umask(0)
+        os.umask(umask)
+        mode = 0o666 & ~umask
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
 def placeholders(text: str) -> Counter[str]:
     return Counter(_PLACEHOLDER.findall(text.replace("%%", "")))
 
@@ -559,9 +585,7 @@ class IosStrings:
         if out is None:
             return
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = target.parent / f".{target.name}.tmp"
-        tmp_path.write_bytes(out)
-        os.replace(tmp_path, target)
+        write_atomic(target, out)
 
     @staticmethod
     def _create(source: Doc, new: dict[str, str]) -> bytes | None:

@@ -64,7 +64,8 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
         "--format",
         default=None,
         help=(
-            "File format: docusaurus-code-json (default), json, po, android or ios-strings "
+            "File format: docusaurus-code-json (default), json, po, android, ios-strings or "
+            "xcstrings "
             "(config: format)"
         ),
     )
@@ -76,8 +77,9 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
             "e.g. 'locales/{locale}.json', 'locales/{locale}/*.json' or "
             "'locale/{locale}/LC_MESSAGES/django.po'; android format: with {qualifier}, "
             "e.g. 'app/src/main/res/values{qualifier}/strings.xml'; ios-strings format: with "
-            "{locale}, e.g. '{locale}.lproj/Localizable.strings' "
-            "(config: path, default '{locale}.json', '{locale}.po' or that android/iOS path)"
+            "{locale}, e.g. '{locale}.lproj/Localizable.strings'; xcstrings format: the one "
+            "catalog file, e.g. 'App/Localizable.xcstrings' "
+            "(config: path, default '{locale}.json', '{locale}.po' or that android/iOS/Xcode path)"
         ),
     )
 

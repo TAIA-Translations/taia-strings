@@ -9,8 +9,9 @@ default, the ones `npm run write-translations` produces), plain JSON locale file
 kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below),
 gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
 see "Gettext PO files" below), and Android `strings.xml` (`format = "android"`, see
-"Android strings.xml" below), and Apple `.strings` files (`format = "ios-strings"`, see
-"iOS and macOS .strings" below).
+"Android strings.xml" below), Apple `.strings` files (`format = "ios-strings"`, see
+"iOS and macOS .strings" below), and Xcode String Catalogs (`format = "xcstrings"`, see
+"Xcode String Catalogs" below).
 Push reads your
 source-locale files (English by default) and sends them to Taia. Translate asks Taia to
 machine-translate what is still untranslated. Pull writes approved translations back into
@@ -196,6 +197,41 @@ never writes into `Base.lproj` or the source locale's file.
   named in a warning and nothing is written for it; the other keys are still written.
 - Not handled yet: `.stringsdict` (plurals) files.
 
+## Xcode String Catalogs
+
+Set `format = "xcstrings"`. A catalog holds every language in one JSON file, so `path` names that
+file and has no `{locale}`:
+
+```toml
+format = "xcstrings"
+path = "Localizable.xcstrings"   # the default
+```
+
+The catalog's `sourceLanguage` must be your source locale; if it isn't, push and pull stop and
+name both. Pull never writes the source language.
+
+- **Keys are the keys of `strings`.** The source text is the `en` (source) `stringUnit` value, or
+  the key itself when the catalog has no source localization, which is how Xcode stores it. A
+  `comment` goes to Taia as context. A `variations.plural` in the source is pushed as one plural
+  key with a form per category.
+- **Left alone, and counted in one note:** strings with `shouldTranslate: false`, stale strings
+  (`extractionState: "stale"`), device variations, substitutions (`%#@name@`) and a plural with
+  no `other` form. They are neither pushed nor written on pull.
+- **Pull only touches `strings.<key>.localizations.<locale>`.** Every other language, including
+  ones Taia doesn't pull, stays as it is. An approved translation gets `state: "translated"`,
+  `pull --preview` gets `"needs_review"` (and never downgrades a translated string that already
+  holds the same text). A plural becomes exactly the categories Taia sends, sorted. A key the
+  catalog lacks isn't added; a note counts them.
+- **The file is written in Xcode's own layout** (2-space indent, `"key" : value`, `/` escaped
+  only if the file already escaped it, trailing newline and BOM kept), so a pull changes the
+  lines it has to and nothing else. A pull with nothing new doesn't touch the file. If your
+  catalog isn't in that layout (a merge tool or another formatter rewrote it), the first pull
+  that changes something reformats it and says so; Xcode does the same on its next save.
+- **A translation that drops or adds a placeholder is refused** (`%@`, `%1$@`, `%d`, `%lld`,
+  `%.2f` and friends, compared as a set; `%%` doesn't count). A plural form other than `other`
+  may drop a placeholder ("one file" for "%lld files") but never add one.
+- A duplicate key or invalid JSON stops with the file and line.
+
 ## Docusaurus' own `theme.*` labels are skipped
 
 `npm run write-translations` also writes about 80 labels of Docusaurus' own into `code.json`
@@ -305,8 +341,8 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
-| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings` |
-| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings` |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings`, `xcstrings` for Xcode String Catalogs |
+| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings`; `xcstrings`: the one catalog file, default `Localizable.xcstrings` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
