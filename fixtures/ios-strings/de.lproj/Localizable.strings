@@ -1,0 +1,12 @@
+/* Localizable.strings
+   Sample app */
+
+/* Greeting on the home screen. %@ is the user's first name. */
+"welcome" = "Willkommen zurück, %@!";
+
+// Button label
+"cancel" = "Abbrechen";
+
+"cafe" = "Café ☕ – crème brûlée";
+
+"only_german" = "Nur auf Deutsch";

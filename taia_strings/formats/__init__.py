@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from ..errors import ConfigError
-from . import android_files, code_json, json_files, po_files
+from . import android_files, code_json, ios_strings, json_files, po_files
 from .code_json import SourceEntry, SourceScan
 
 
@@ -91,6 +91,20 @@ def android_format(path: str, source_locale: str) -> Format:
     )
 
 
+def ios_strings_format(path: str, source_locale: str) -> Format:
+    """The Apple `.strings` format for one `path` pattern (see `ios_strings`)."""
+    files = ios_strings.IosStrings(path, source_locale)
+    return Format(
+        name="ios-strings",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+        source_present=files.source_present,
+    )
+
+
 FORMATS: dict[str, Format] = {
     "docusaurus-code-json": Format(
         name="docusaurus-code-json",
@@ -101,7 +115,7 @@ FORMATS: dict[str, Format] = {
 }
 
 
-KNOWN_FORMATS = ("docusaurus-code-json", "json", "po", "android")
+KNOWN_FORMATS = ("docusaurus-code-json", "json", "po", "android", "ios-strings")
 
 
 def get_format(
@@ -122,9 +136,13 @@ def get_format(
         return android_format(
             android_files.DEFAULT_PATH if path is None else path, source_locale
         )
+    if name == "ios-strings":
+        return ios_strings_format(
+            ios_strings.DEFAULT_PATH if path is None else path, source_locale
+        )
     if path is not None:
         raise ConfigError(
-            f"path is only used by formats 'json' and 'po' (and 'android'); "
+            f"path is only used by formats 'json' and 'po' (and 'android' and 'ios-strings'); "
             f"format '{name}' always reads i18n/<locale>/"
         )
     try:

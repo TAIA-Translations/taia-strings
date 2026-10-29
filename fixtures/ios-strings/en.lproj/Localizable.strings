@@ -1,0 +1,22 @@
+/* Localizable.strings
+   Sample app */
+
+/* Greeting on the home screen. %@ is the user's first name. */
+"welcome" = "Welcome back, %@!";
+
+// Button label
+"cancel" = "Cancel";
+
+/* Shown when the list is empty */
+"empty_state" = "You haven't booked anything yet.";
+
+"quote" = "She said \"hi\" and left.\nSecond line\twith a tab and a back\\slash.";
+
+/* Order summary. %1$@ is the shop, %2$lld the item count, %3$.2f the total. */
+"order_summary" = "%1$@: %2$lld items, total %3$.2f (100%% secure)";
+
+"cafe" = "Café ☕ – crème brûlée";
+
+"smile" = "Happy \U263A and \UD83D\UDE00";
+
+"items_count" = "%d items";
