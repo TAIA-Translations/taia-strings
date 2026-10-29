@@ -4,12 +4,13 @@ A command-line tool for pushing UI strings to Taia and pulling translations back
 in your own repo or CI. It talks to the public Taia API with your own API key and holds none
 of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-It understands four formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
+It understands five formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
 default, the ones `npm run write-translations` produces), plain JSON locale files of the
 kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below),
 gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
 see "Gettext PO files" below), and Android `strings.xml` (`format = "android"`, see
-"Android strings.xml" below).
+"Android strings.xml" below), and Apple `.strings` files (`format = "ios-strings"`, see
+"iOS and macOS .strings" below).
 Push reads your
 source-locale files (English by default) and sends them to Taia. Translate asks Taia to
 machine-translate what is still untranslated. Pull writes approved translations back into
@@ -159,6 +160,42 @@ If the project still has the old codes Android Studio creates (`values-iw`, `val
   with the untranslated strings left out.
 - Files must be UTF-8. A `<!DOCTYPE` or `<!ENTITY` is refused: a real `strings.xml` has none.
 
+## iOS and macOS .strings
+
+Set `format = "ios-strings"`. The default `path` is Xcode's layout, with `{locale}` where the
+`.lproj` folder name goes:
+
+```toml
+format = "ios-strings"
+path = "{locale}.lproj/Localizable.strings"   # the default
+```
+
+The folder is the Taia locale as you write it (`de`, `pt-BR`, `zh-Hans`, `sr-Latn`). The source
+is the source locale's file, or `Base.lproj` if that is where your source strings live. Pull
+never writes into `Base.lproj` or the source locale's file.
+
+- **Keys are the left-hand side** of `"key" = "value";`. The comment(s) directly above an
+  entry (`/* ... */` or `//`, no blank line between) go to Taia as context. A comment
+  separated from the entry by a blank line is treated as a file header.
+- **Escapes round-trip.** `\"` `\\` `\n` `\t` `\r` `\0` `\'` and `\Uxxxx` (a surrogate pair
+  such as `\UD83D\UDE00` is one character). Unquoted keys and values (`key = value;`) are read
+  too. A syntax error stops with the file and line.
+- **A key that appears twice** sends its last value, as iOS uses it, and a note on stderr
+  names it.
+- **Encoding is kept.** UTF-8 (with or without BOM) and UTF-16 with a BOM, the way Xcode
+  exports it, are read and written back the same way, with the same line endings. A file pull
+  creates copies the source's. UTF-16 without a BOM is refused.
+- **Pull only replaces the value** of the entries Taia has a translation for. Comments, spacing
+  and every other entry stay byte-identical, and a file with nothing new isn't rewritten. Non-ASCII
+  text is written as it is; only `\`, `"`, newlines, tabs and control characters are escaped. A
+  key the file lacks is added after the nearest preceding source key, with the source's comment
+  above it. A missing file is created from the source file, with the untranslated entries (and their
+  comments) left out. Keys the target has and the source no longer does are left alone.
+- **A translation that drops or adds a placeholder is refused.** `%@`, `%1$@`, `%d`, `%lld`,
+  `%.2f` and friends are compared as a set with the source's (`%%` doesn't count). The key is
+  named in a warning and nothing is written for it; the other keys are still written.
+- Not handled yet: `.stringsdict` (plurals) files.
+
 ## Docusaurus' own `theme.*` labels are skipped
 
 `npm run write-translations` also writes about 80 labels of Docusaurus' own into `code.json`
@@ -268,8 +305,8 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
-| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml` |
-| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}` |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings` |
+| `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
