@@ -585,7 +585,16 @@ class IosStrings:
                 removals.append((e.lead, end))
                 continue
             # Walk back over whitespace, but never into the previous entry or its comment.
+            # If something else follows on this line, take only the entry and the spaces
+            # after it: taking the line break would glue that remainder onto the previous
+            # line, where a // comment swallows it.
             floor = source.entries[idx - 1].tail_end if idx else 0
+            eol = e.tail_end
+            while eol < len(text) and text[eol] in " \t":
+                eol += 1
+            if eol < len(text) and text[eol] not in "\r\n":
+                removals.append((e.lead, eol))
+                continue
             ws = e.lead
             while ws > floor and text[ws - 1].isspace():
                 ws -= 1

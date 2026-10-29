@@ -655,6 +655,39 @@ def test_creating_a_file_drops_an_untranslated_entrys_comments_but_nobody_elses(
     )
 
 
+def test_creating_a_file_never_glues_a_kept_entry_into_the_previous_lines_comment(tmp_path):
+    root = tmp_path / "p"
+    _write(root, SRC, '"a" = "A"; // note a\n"b" = "B"; "c" = "C";\n')
+    _pull(root, {"a": "Aa", "c": "Cc"})
+    assert (root / DE).read_text(encoding="utf-8") == '"a" = "Aa"; // note a\n"c" = "Cc";\n'
+    assert _values(root / DE) == {"a": "Aa", "c": "Cc"}
+
+
+def test_creating_a_file_drops_a_same_line_trailing_comment_without_gluing(tmp_path):
+    root = tmp_path / "p"
+    _write(root, SRC, '"a" = "A"; /* a\n spans */\n"b" = "B"; /* cc */ "c" = "C";\n')
+    _pull(root, {"a": "Aa", "c": "Cc"})
+    assert (root / DE).read_text(encoding="utf-8") == '"a" = "Aa"; /* a\n spans */\n"c" = "Cc";\n'
+
+
+def test_creating_a_file_stays_parseable_when_a_kept_entry_ends_its_line_in_a_comment(tmp_path):
+    # The old walk-back put "c" behind a's // comment and left the /* */ dangling.
+    root = tmp_path / "p"
+    _write(root, SRC, '"a" = "A"; // x\n"b" = "B"; "c" = "C"; /* m\n n */\n')
+    _pull(root, {"a": "Aa", "c": "Cc"})
+    assert (root / DE).read_text(encoding="utf-8") == '"a" = "Aa"; // x\n"c" = "Cc"; /* m\n n */\n'
+    assert _values(root / DE) == {"a": "Aa", "c": "Cc"}
+
+
+def test_creating_a_file_drops_two_entries_sharing_a_line(tmp_path):
+    root = tmp_path / "p"
+    _write(root, SRC, '"a" = "A"; // a\n"b" = "B"; "c" = "C";\n"d" = "D";\n')
+    _pull(root, {"a": "Aa", "d": "Dd"})
+    out = (root / DE).read_text(encoding="utf-8")
+    assert out.startswith('"a" = "Aa"; // a\n')
+    assert _values(root / DE) == {"a": "Aa", "d": "Dd"}
+
+
 # --- CR-only line endings ---------------------------------------------------------------------
 
 
