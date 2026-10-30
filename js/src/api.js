@@ -95,9 +95,23 @@ export class TaiaClient {
       }
     })();
 
+    // Built once, in a try of its own: undici's complaint about a bad header value quotes the
+    // value, and the value here is the API key. Never echo it.
+    try {
+      new Headers(this._headers());
+    } catch {
+      throw new ApiError(`${method} ${path} failed: the API key contains characters that cannot be sent in a header`);
+    }
+
+    // urllib's loop detection: a URL may be redirected to 4 times, and 10 redirects in all.
+    const MAX_REPEATS = 4;
+    const MAX_REDIRECTIONS = 10;
+    const visited = new Map();
+    // Set when a redirect is refused: what urllib puts in the HTTPError's reason.
+    let reason = null;
     let resp;
     let raw;
-    for (let hops = 0; ; hops++) {
+    for (;;) {
       const ctl = new AbortController();
       let timedOut = false;
       let timer = null;
@@ -113,7 +127,7 @@ export class TaiaClient {
         arm();
         const headers = this._headers();
         // urllib drops the entity headers when it turns a redirected POST into a GET.
-        if (hops > 0) delete headers['Content-Type'];
+        if (visited.size > 0) delete headers['Content-Type'];
         // urllib keeps the Authorization header on a redirect; sending the key to a
         // different host is not something to copy.
         if (new URL(url).origin !== origin) delete headers.Authorization;
@@ -134,37 +148,47 @@ export class TaiaClient {
         }
         // Anything that stops a request before a response arrives (refused, DNS, TLS,
         // a malformed URL) is an API failure, exit 2, as in Python.
-        const reason = networkReason(e) ?? e?.cause?.message ?? e?.message ?? String(e);
-        throw new ApiError(`${method} ${path} failed: ${reason}`);
+        let why = networkReason(e) ?? e?.cause?.message ?? e?.message ?? String(e);
+        if (this._apiKey) why = why.split(this._apiKey).join('***');
+        throw new ApiError(`${method} ${path} failed: ${why}`);
       } finally {
         clearTimeout(timer);
       }
 
-      const location = resp.headers.get('location');
-      const follow =
-        location !== null &&
-        ((verb === 'GET' && [301, 302, 303, 307, 308].includes(resp.status)) ||
-          (verb === 'POST' && [301, 302, 303].includes(resp.status)));
-      if (!follow) break;
-      if (hops >= 9) {
-        throw new ApiError(
-          `${method} ${path} failed (${resp.status}): The HTTP server returned a redirect error that would lead to an ` +
-            `infinite loop.\nThe last 30x error message was:\n${resp.statusText}`,
-          null,
-          resp.status,
-        );
+      // urllib's HTTPRedirectHandler.http_error_302, for 301, 302, 303, 307 and 308.
+      const location = [301, 302, 303, 307, 308].includes(resp.status)
+        ? (resp.headers.get('location') ?? resp.headers.get('uri'))
+        : null;
+      if (location === null) break;
+      // urllib only follows http, https and ftp (and a URL with no scheme). fetch cannot do
+      // ftp, so that one is refused here with the same message instead of attempted.
+      const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(location.replace(/^[\x00-\x20]+/, ''))?.[1];
+      if (scheme !== undefined && !['http', 'https'].includes(scheme.toLowerCase())) {
+        reason = `${resp.statusText} - Redirection to url '${location}' is not allowed`;
+        break;
       }
+      // A POST can be repeated as a GET after 301, 302 and 303, not after 307 or 308.
+      if (!(verb === 'GET' || [301, 302, 303].includes(resp.status))) break;
+      let next;
       try {
-        url = new URL(location, url).href;
+        next = new URL(location, url).href;
       } catch (e) {
         throw new ApiError(`${method} ${path} failed: ${e.message}`);
       }
+      if ((visited.get(next) ?? 0) >= MAX_REPEATS || visited.size >= MAX_REDIRECTIONS) {
+        reason =
+          'The HTTP server returned a redirect error that would lead to an infinite loop.\n' +
+          `The last 30x error message was:\n${resp.statusText}`;
+        break;
+      }
+      visited.set(next, (visited.get(next) ?? 0) + 1);
+      url = next;
       verb = 'GET';
       payload = null;
     }
 
     if (!resp.ok) {
-      const [message, payload] = errorFromResponse(resp, raw);
+      const [message, payload] = errorFromResponse(resp, raw, reason ?? resp.statusText);
       throw new ApiError(`${method} ${path} failed (${resp.status}): ${message}`, payload, resp.status);
     }
     if (raw.length === 0) return new Map();
@@ -229,8 +253,7 @@ export function urlencode(pairs) {
  *
  * @returns {[string, Map<string, any> | null]}
  */
-function errorFromResponse(resp, raw) {
-  const reason = resp.statusText;
+function errorFromResponse(resp, raw, reason) {
   try {
     const text = decodeUtf8(raw);
     const payload = loads(text);

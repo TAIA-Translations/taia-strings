@@ -1232,3 +1232,125 @@ def test_a_symlink_that_leaves_the_locale_folder_is_refused_alike(tmp_path, serv
     assert "ignored 2 key(s)" in js.err
     assert tree(rp) == tree(rj)
     assert not (tmp_path / "js-missing").exists() and not list((tmp_path / "js-elsewhere").iterdir())
+
+
+class _Limits(http.server.BaseHTTPRequestHandler):
+    """Redirect behaviour for urllib's limits: mode "chain" (n redirects, then 200), "loop"
+    (every request redirected to itself), "uri" (the URI header instead of Location), or a
+    fixed Location."""
+
+    mode = "chain"
+    n = 10
+    location = ""
+    body = b""
+    hits: list
+
+    def log_message(self, *a):
+        pass
+
+    def _go(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        type(self).hits.append((self.command, self.path))
+        cls = type(self)
+        redirect = None
+        if cls.mode == "chain":
+            m = re.fullmatch(r"/c/(\d+)", self.path)
+            k = int(m.group(1)) + 1 if m else 0
+            if k < cls.n:
+                redirect = ("Location", f"/c/{k}")
+        elif cls.mode == "loop":
+            redirect = ("Location", self.path)
+        elif cls.mode == "uri":
+            if self.path != "/final":
+                redirect = ("URI", "/final")
+        else:
+            redirect = ("Location", cls.location)
+        if redirect:
+            body = cls.body
+            self.send_response(302)
+            self.send_header(*redirect)
+        else:
+            body = b'{"translations": {}, "translation_version": 3, "keys": [], "created": 0}'
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _go
+
+
+@pytest.mark.parametrize(
+    "label,attrs",
+    [
+        ("ten redirects succeed", {"mode": "chain", "n": 10}),
+        ("the eleventh fails", {"mode": "chain", "n": 11}),
+        ("a same-URL loop makes five requests", {"mode": "loop"}),
+        ("a loop whose 3xx body is a JSON error", {"mode": "loop", "body": b'{"error": "moved", "n": 1}'}),
+        ("a loop whose 3xx body is not JSON", {"mode": "loop", "body": b"<html>moved</html>"}),
+        ("a scheme urllib refuses", {"mode": "fixed", "location": "gopher://h/x"}),
+        ("the URI header", {"mode": "uri"}),
+    ],
+)
+def test_redirect_limits_match_urllib(label, attrs, tmp_path):
+    outcomes = {}
+    for which in ("py", "js"):
+        handler = type("H", (_Limits,), {"hits": [], **attrs})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+            env = {
+                "TAIA_API_KEY": API_KEY,
+                "TAIA_PROJECT_ID": PROJECT_ID,
+                "TAIA_BASE_URL": url,
+                "TAIA_STRINGS_DIR": str(root),
+            }
+            runs = [
+                run_cli(which, ["pull", "--locale", "de", "--json"], env),
+                run_cli(which, ["push", "--json"], env),
+            ]
+            outcomes[which] = (
+                [
+                    (r.code, r.out.replace(url, "<URL>"), r.err.replace(url, "<URL>").replace(str(root), "<DIR>"))
+                    for r in runs
+                ],
+                list(handler.hits),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+    assert outcomes["py"] == outcomes["js"], label
+    if attrs["mode"] == "loop":
+        assert len([h for h in outcomes["js"][1] if h[0] == "GET"]) >= 5
+
+
+@pytest.mark.parametrize("shape", ["self-loop", "two-cycle"])
+def test_a_symlink_loop_fails_the_locale_before_anything_is_written_in_both(shape, tmp_path, servers):
+    fake = servers()
+    for lang in ("de", "sl"):
+        fake.add_job(PROJECT_ID, lang)
+        fake.set_translation(PROJECT_ID, "homepage.title", lang, f"Hallo {lang}")
+    fake.set_translation(PROJECT_ID, "loop/x.json#k", "de", "boom")
+    results = []
+    for which in ("py", "js"):
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        de = root / "i18n" / "de"
+        de.mkdir(parents=True, exist_ok=True)
+        if shape == "self-loop":
+            (de / "loop").symlink_to("loop")
+        else:
+            (de / "loop").symlink_to("other")
+            (de / "other").symlink_to("loop")
+        before = tree(root)
+        res = run_cli(which, ["pull", "--locale", "de", "--locale", "sl", "--json"], env_for(fake, root))
+        results.append((res, root, before))
+    (py, rp, bp), (js, rj, bj) = results
+    assert py.code == js.code == 2, (py, js)
+    same_result(py, js, [rp, fake], [rj, fake])
+    assert js.json()["de"]["error"].startswith("RuntimeError: Symlink loop from ")
+    # nothing of the looping locale was written; only the other locale and the state changed
+    changed = {k for k in tree(rj) if tree(rj)[k] != bj.get(k)}
+    assert not any(k.startswith("i18n/de/") for k in changed), changed
+    assert tree(rp) == tree(rj)

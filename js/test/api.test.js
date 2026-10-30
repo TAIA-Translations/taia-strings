@@ -250,12 +250,91 @@ test('a redirect without a Location, and a 304, are errors with the reason phras
   assert.deepEqual(msgs, [`${head} (302): Found`, `${head} (304): Not Modified`]);
 });
 
-test('a redirect loop stops after ten hops', async (t) => {
+test('a redirect loop on one URL stops on its fifth request (urllib: 4 repeats)', async (t) => {
   const { url, hits } = await redirecting(t, 302, { location: '/api/v1/strings/p/keys?state=active' });
   const err = await new TaiaClient(url, 'k').listKeys('p').catch((e) => e);
   assert.ok(err instanceof ApiError);
-  assert.ok(err.message.includes('failed (302): The HTTP server returned a redirect error that would lead to an infinite loop.'));
-  assert.equal(hits.length, 10);
+  assert.equal(
+    err.message,
+    'GET /api/v1/strings/p/keys?state=active failed (302): The HTTP server returned a redirect error that would lead to an infinite loop.\nThe last 30x error message was:\nFound',
+  );
+  assert.equal(hits.length, 5);
+});
+
+/** /c/0 .. /c/<n-1>: each redirects to the next, the last answers; the entry point redirects to /c/0. */
+async function chain(t, redirects) {
+  const hits = [];
+  const { url } = await stub(t, (req, res) => {
+    hits.push(req.url);
+    const m = /^\/c\/(\d+)$/.exec(req.url);
+    const k = m ? Number(m[1]) + 1 : 0; // redirects made so far, counting this one
+    if (k < redirects) {
+      res.writeHead(302, { Location: `/c/${k}` });
+      res.end();
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end('{"final": true}');
+    }
+  });
+  return { url, hits };
+}
+
+test('a chain of exactly ten redirects succeeds, the eleventh fails (urllib: max 10)', async (t) => {
+  const ten = await chain(t, 10);
+  assert.equal((await new TaiaClient(ten.url, 'k').listKeys('p')).get('final'), true);
+  assert.equal(ten.hits.length, 11);
+  const eleven = await chain(t, 11);
+  const err = await new TaiaClient(eleven.url, 'k').listKeys('p').catch((e) => e);
+  assert.match(err.message, /^GET .* failed \(302\): The HTTP server returned a redirect error that would lead to an infinite loop\./);
+  assert.equal(eleven.hits.length, 11);
+});
+
+test('a refused redirect reports the 3xx body like any HTTP error, the loop text only when it has none', async (t) => {
+  const { url } = await redirecting(t, 302, { location: '/api/v1/strings/p/keys?state=active', body: '{"error": "moved away", "n": 1}' });
+  const err = await new TaiaClient(url, 'k').listKeys('p').catch((e) => e);
+  assert.equal(err.message, 'GET /api/v1/strings/p/keys?state=active failed (302): moved away');
+  assert.deepEqual([...err.payload.keys()], ['error', 'n']);
+  const { url: url2 } = await redirecting(t, 308, { body: '{"error": "no"}' });
+  const post = await new TaiaClient(url2, 'k').pushBatch('p', []).catch((e) => e);
+  assert.equal(post.message, 'POST /api/v1/strings/p/segments/batch failed (308): no');
+});
+
+test('only http and https locations are followed; the URI header stands in for Location', async (t) => {
+  for (const location of ['ftp://example.org/x', 'file:///etc/passwd', 'javascript:alert(1)', 'gopher://h/x']) {
+    const { url, hits } = await redirecting(t, 302, { location });
+    const err = await new TaiaClient(url, 'k').listKeys('p').catch((e) => e);
+    assert.equal(err.message, `GET /api/v1/strings/p/keys?state=active failed (302): Found - Redirection to url '${location}' is not allowed`);
+    assert.equal(hits.length, 1);
+  }
+  // not allowed even when the verb could not follow it anyway (urllib checks the scheme first)
+  const { url } = await redirecting(t, 307, { location: 'ftp://h/x' });
+  const post = await new TaiaClient(url, 'k').pushBatch('p', []).catch((e) => e);
+  assert.match(post.message, /failed \(307\): Temporary Redirect - Redirection to url 'ftp:\/\/h\/x' is not allowed$/);
+  const hits = [];
+  const { url: viaUri } = await stub(t, (req, res) => {
+    hits.push(req.url);
+    if (req.url === '/final') return reply(200, '{"final": true}')(req, res);
+    res.writeHead(301, { URI: '/final' });
+    res.end();
+  });
+  assert.equal((await new TaiaClient(viaUri, 'k').listKeys('p')).get('final'), true);
+  assert.equal(hits.length, 2);
+});
+
+test('an API key that cannot be a header value is never echoed', async (t) => {
+  const { fake, env } = await scene(t);
+  fake.addJob(PROJECT_ID, 'de');
+  for (const key of ['SECRET\rKEY', 'SECRET\u0000KEY', 'SECRET\nKEY', 'SECRET\u2603KEY']) {
+    const err = await new TaiaClient(fake.baseUrl, key).listKeys('p').catch((e) => e);
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.message, 'GET /api/v1/strings/p/keys?state=active failed: the API key contains characters that cannot be sent in a header');
+    for (const argv of [['pull', '--locale', 'de', '--json'], ['push'], ['pull', '--locale', 'de']]) {
+      const r = await runCli(argv, { ...env, TAIA_API_KEY: key });
+      assert.equal(r.exitCode, 2, argv.join(' '));
+      assert.ok(!(r.stdout + r.stderr).includes('SECRET'), key);
+      assert.ok(!(r.stdout + r.stderr).includes('KEY'), key);
+    }
+  }
 });
 
 test('the API key is not sent to another host on a redirect', async (t) => {

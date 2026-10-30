@@ -235,3 +235,29 @@ test('a dangling symlink in the locale folder is followed to where it points, an
   assert.ok(!fs.existsSync(path.join(root, 'missing')));
   assert.equal(readJson(path.join(repo, 'i18n', 'de', 'code.json'))['homepage.title'].message, 'Hallo');
 });
+
+test('a symlink loop fails the locale before anything is written, like Path.resolve', async (t) => {
+  for (const make of [
+    (de) => fs.symlinkSync('loop', path.join(de, 'loop')),
+    (de) => {
+      fs.symlinkSync('b', path.join(de, 'loop'));
+      fs.symlinkSync('loop', path.join(de, 'b'));
+    },
+  ]) {
+    const { repo, fake, run } = await scene(t);
+    const de = path.join(repo, 'i18n', 'de');
+    fs.mkdirSync(de, { recursive: true });
+    make(de);
+    fake.addJob(PROJECT_ID, 'de');
+    fake.addJob(PROJECT_ID, 'sl');
+    fake.setTranslation(PROJECT_ID, 'loop/x.json#k', 'de', 'boom');
+    fake.setTranslation(PROJECT_ID, 'homepage.title', 'de', 'Hallo');
+    fake.setTranslation(PROJECT_ID, 'homepage.title', 'sl', 'Zdravo');
+    const before = fs.readFileSync(path.join(de, 'code.json'));
+    const result = await run(['pull', '--locale', 'de', '--locale', 'sl', '--json']);
+    assert.equal(result.exitCode, 2);
+    assert.match(result.json().de.error, /^RuntimeError: Symlink loop from '.*\/i18n\/de\/(loop|b)\/x\.json'$/);
+    assert.ok(fs.readFileSync(path.join(de, 'code.json')).equals(before), 'nothing of the locale was written');
+    assert.equal(result.json().sl.written, 1); // the other locale is unaffected
+  }
+});

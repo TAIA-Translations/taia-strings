@@ -31,6 +31,9 @@ import {
   truthy,
 } from '../pyutil.js';
 
+/** Python's RuntimeError, named so `pull` reports it as `RuntimeError: ...`. */
+export class RuntimeError extends Error {}
+
 export const CODE_JSON = 'code.json';
 export const THEME_PREFIX = 'theme.';
 // `<relative/path.json>#<key>`. The `.json` anchor keeps a bare code.json key that
@@ -161,6 +164,7 @@ function resolveNonStrict(p) {
   let pending = absolute.split('/').filter((x) => x !== '' && x !== '.');
   let resolved = '/';
   let links = 0;
+  const seen = new Set();
   while (pending.length) {
     const part = pending.shift();
     if (part === '..') {
@@ -179,10 +183,14 @@ function resolveNonStrict(p) {
       resolved = next;
       continue;
     }
-    if (++links > 40) {
-      resolved = next; // a symlink loop: give up following, as realpath does
-      continue;
+    // A link met twice while resolving one path, or a very long chain, is a loop. Python's
+    // Path.resolve() raises RuntimeError here, which fails the locale before any file of it
+    // is written (and ends a push); so does this.
+    if (seen.has(next) || ++links > 40) {
+      // Python names the path it could not stat: the link plus what was still to resolve.
+      throw new RuntimeError(`Symlink loop from ${pyRepr([next, ...pending].join('/'))}`);
     }
+    seen.add(next);
     const target = fs.readlinkSync(next);
     if (target.startsWith('/')) resolved = '/';
     pending = [...target.split('/').filter((x) => x !== '' && x !== '.'), ...pending];
