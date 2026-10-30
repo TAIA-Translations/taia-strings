@@ -6,7 +6,7 @@ import test from 'node:test';
 
 import { DEFAULT_TIMEOUT, TaiaClient, TRANSLATE_TIMEOUT, VERSION, urlencode } from '../src/api.js';
 import { ApiError } from '../src/errors.js';
-import { assert } from './helpers.js';
+import { PROJECT_ID, assert, runCli, scene } from './helpers.js';
 
 /** A server that answers every request with `handler(req, res, body)`. */
 async function stub(t, handler) {
@@ -162,4 +162,130 @@ test('a body that is not UTF-8 is not an ApiError (Python: exit 4)', async (t) =
   const err = await new TaiaClient(url, 'k').listKeys('p').catch((e) => e);
   assert.ok(!(err instanceof ApiError));
   assert.equal(err.name, 'UnicodeDecodeError');
+});
+
+// --- failures before a response, redirects, and the shape of the timeout -----------
+
+test('any failure before a response is an ApiError (exit 2), TLS included', async (t) => {
+  const { url } = await stub(t, reply(200, '{}'));
+  const tls = await new TaiaClient(url.replace('http:', 'https:'), 'k').listKeys('p').catch((e) => e);
+  assert.ok(tls instanceof ApiError, String(tls?.stack));
+  assert.match(tls.message, /^GET \/api\/v1\/strings\/p\/keys\?state=active failed: .+/);
+  const bad = await new TaiaClient('not a url', 'k').listKeys('p').catch((e) => e);
+  assert.ok(bad instanceof ApiError);
+  assert.equal(bad.exitCode, 2);
+});
+
+test('pull reports a failure before the response per locale and carries on', async (t) => {
+  const { fake, env } = await scene(t);
+  fake.addJob(PROJECT_ID, 'de');
+  const tlsEnv = { ...env, TAIA_BASE_URL: fake.baseUrl.replace('http:', 'https:') };
+  const result = await runCli(['pull', '--locale', 'sl', '--locale', 'de', '--json'], tlsEnv);
+  assert.equal(result.exitCode, 2);
+  assert.deepEqual(Object.keys(result.json()), ['sl', 'de']);
+  assert.match(result.json().sl.error, /^GET \/api\/v1\/strings\/proj-1\/export\?language=sl&status=approved failed: /);
+  assert.match(result.json().de.error, /failed: /);
+  assert.ok(result.stderr.includes('error: 2 locale(s) failed'));
+});
+
+/** A server whose reply depends on the path: /start redirects, /final records and answers. */
+async function redirecting(t, status, extra = {}) {
+  const hits = [];
+  const { url, seen } = await stub(t, (req, res, body) => {
+    hits.push(req.url);
+    if (req.url.endsWith('/start') || req.url.includes('/keys') || req.url.includes('/segments')) {
+      res.writeHead(status, { Location: extra.location ?? '/final', ...(extra.noLocation ? { Location: undefined } : {}) });
+      res.end(extra.body ?? '');
+    } else {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(`{"final": true, "body": ${JSON.stringify(body)}}`);
+    }
+  });
+  return { url, seen, hits };
+}
+
+for (const status of [301, 302, 303, 307, 308]) {
+  test(`a GET follows a ${status}`, async (t) => {
+    const { url, hits } = await redirecting(t, status);
+    const body = await new TaiaClient(url, 'k').listKeys('p');
+    assert.equal(body.get('final'), true);
+    assert.deepEqual(hits.map((h) => h.split('?')[0]), ['/api/v1/strings/p/keys', '/final']);
+  });
+}
+
+for (const status of [301, 302, 303]) {
+  test(`a POST that gets a ${status} is repeated as a GET without a body or content type`, async (t) => {
+    const { url, seen } = await redirecting(t, status);
+    const body = await new TaiaClient(url, 'k').pushBatch('p', [{ key: 'a', source_text: 'b' }]);
+    assert.equal(body.get('final'), true);
+    assert.equal(seen[0].method, 'POST');
+    assert.equal(seen[1].method, 'GET');
+    assert.equal(seen[1].body, '');
+    assert.equal(seen[1].headers['content-type'], undefined);
+    assert.equal(seen[1].headers.authorization, 'Api-Key k');
+  });
+}
+
+for (const [status, phrase] of [[307, 'Temporary Redirect'], [308, 'Permanent Redirect']]) {
+  test(`a POST that gets a ${status} is an ApiError, as in urllib`, async (t) => {
+    const { url, hits } = await redirecting(t, status);
+    const err = await new TaiaClient(url, 'k').pushBatch('p', [{ key: 'a', source_text: 'b' }]).catch((e) => e);
+    assert.ok(err instanceof ApiError);
+    assert.equal(err.message, `POST /api/v1/strings/p/segments/batch failed (${status}): ${phrase}`);
+    assert.equal(err.status, status);
+    assert.equal(hits.length, 1);
+  });
+}
+
+test('a redirect without a Location, and a 304, are errors with the reason phrase', async (t) => {
+  const statuses = [302, 304];
+  const { url } = await stub(t, (req, res) => {
+    res.writeHead(statuses.shift());
+    res.end();
+  });
+  const c = new TaiaClient(url, 'k');
+  const msgs = [];
+  for (let i = 0; i < 2; i++) msgs.push((await c.exportTranslations('p', 'sl').catch((e) => e)).message);
+  const head = 'GET /api/v1/strings/p/export?language=sl failed';
+  assert.deepEqual(msgs, [`${head} (302): Found`, `${head} (304): Not Modified`]);
+});
+
+test('a redirect loop stops after ten hops', async (t) => {
+  const { url, hits } = await redirecting(t, 302, { location: '/api/v1/strings/p/keys?state=active' });
+  const err = await new TaiaClient(url, 'k').listKeys('p').catch((e) => e);
+  assert.ok(err instanceof ApiError);
+  assert.ok(err.message.includes('failed (302): The HTTP server returned a redirect error that would lead to an infinite loop.'));
+  assert.equal(hits.length, 10);
+});
+
+test('the API key is not sent to another host on a redirect', async (t) => {
+  const other = await stub(t, reply(200, '{"final": true}'));
+  const first = await stub(t, (req, res) => {
+    res.writeHead(302, { Location: `${other.url}/x` });
+    res.end();
+  });
+  const body = await new TaiaClient(first.url, 'secret').listKeys('p');
+  assert.equal(body.get('final'), true);
+  assert.equal(first.seen[0].headers.authorization, 'Api-Key secret');
+  assert.equal(other.seen[0].headers.authorization, undefined);
+});
+
+test('the timeout covers connect and headers, then silence between chunks, not the whole body', async (t) => {
+  const slow = (gap, chunks) => async (req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.write('{"a": [');
+    for (let i = 0; i < chunks; i++) {
+      await new Promise((r) => setTimeout(r, gap));
+      res.write(i ? ', 1' : '1');
+    }
+    res.end(']}');
+  };
+  // 6 chunks 100 ms apart: 600 ms in all, over the 400 ms limit, but never silent for 400 ms
+  const ok = await stub(t, slow(100, 6));
+  const body = await new TaiaClient(ok.url, 'k', 0.4).listKeys('p');
+  assert.equal(body.get('a').length, 6);
+  // one pause longer than the limit is a timeout, even though the headers came at once
+  const stalled = await stub(t, slow(700, 1));
+  const err = await new TaiaClient(stalled.url, 'k', 0.4).listKeys('p').catch((e) => e);
+  assert.equal(err.message, 'GET /api/v1/strings/p/keys?state=active timed out after 0.4s');
 });

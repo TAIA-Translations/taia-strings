@@ -17,5 +17,8 @@ Supported today: `push`, `pull` and `status` for the `docusaurus-code-json` and 
 formats. The other formats (`po`, `android`, `ios-strings`, `xcstrings`) and `translate` are
 the Python CLI for now; this one tells you so and exits `1`.
 
+Behind an HTTP proxy, use the Python CLI for now: Node's `fetch` does not read `HTTPS_PROXY`,
+`HTTP_PROXY` or `NO_PROXY`.
+
 Configuration, formats, exit codes and everything else are documented in the
 main README of the repository; that text applies to both CLIs.

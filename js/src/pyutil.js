@@ -31,6 +31,9 @@ export function isBlank(s) {
 
 const NOT_PRINTABLE = /[\p{C}\p{Z}]/u;
 
+// Known difference: "printable" follows the Unicode database of the runtime (ICU in Node,
+// unicodedata in Python), so a character assigned in one version and not yet in the other
+// is judged differently. Python 3.11 and 3.12 already disagree with each other this way.
 /** Python str.isprintable(): no control, format, surrogate, private, unassigned or separator (except space). */
 export function isPrintable(s) {
   for (const ch of s) {

@@ -353,6 +353,8 @@ What it does today:
 - Two formats: `docusaurus-code-json` (the default) and `json`. The other formats, `po`,
   `android`, `ios-strings` and `xcstrings`, and the `translate` command, are the Python CLI
   for now; the JavaScript one says so and exits `1` if you ask for them.
+- Node's `fetch` does not read `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY`, which Python's does.
+  Behind a proxy, use the Python CLI for now.
 - `taia-strings.toml` is read by a small built-in reader that covers what a config file uses:
   strings, numbers, booleans, arrays, tables, inline tables and comments. TOML that goes
   beyond it (multi-line strings, dates, hex numbers, `[[arrays of tables]]`) is refused with an

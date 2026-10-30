@@ -26,6 +26,54 @@ const INT = /^[+-]?(?:0|[1-9](?:_?[0-9])*)$/;
 const FLOAT = /^[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?$/;
 const ESC = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
 
+const FROZEN = 0;
+const EXPLICIT_NEST = 1;
+
+/** tomllib's Flags: what has been declared how, per key path. */
+class Flags {
+  constructor() {
+    this.dict = new Map();
+    this.pending = [];
+  }
+
+  addPending(key, flag) {
+    this.pending.push([key, flag]);
+  }
+
+  finalizePending() {
+    for (const [key, flag] of this.pending) this.set(key, flag, false);
+    this.pending = [];
+  }
+
+  static _entry() {
+    return { flags: new Set(), recursive: new Set(), nested: new Map() };
+  }
+
+  set(key, flag, recursive) {
+    let cont = this.dict;
+    for (const k of key.slice(0, -1)) {
+      if (!cont.has(k)) cont.set(k, Flags._entry());
+      cont = cont.get(k).nested;
+    }
+    const stem = key[key.length - 1];
+    if (!cont.has(stem)) cont.set(stem, Flags._entry());
+    cont.get(stem)[recursive ? 'recursive' : 'flags'].add(flag);
+  }
+
+  isFlag(key, flag) {
+    if (!key.length) return false; // the document root has no flags
+    let cont = this.dict;
+    for (const k of key.slice(0, -1)) {
+      if (!cont.has(k)) return false;
+      const inner = cont.get(k);
+      if (inner.recursive.has(flag)) return true;
+      cont = inner.nested;
+    }
+    const entry = cont.get(key[key.length - 1]);
+    return entry !== undefined && (entry.flags.has(flag) || entry.recursive.has(flag));
+  }
+}
+
 /**
  * Parse TOML text into a Map.
  * @param {string} source
@@ -41,12 +89,7 @@ export function parseToml(source, file) {
   };
 
   const root = new Map();
-  /** tables created by a [header] */
-  const explicit = new WeakSet();
-  /** tables created implicitly by a dotted header or dotted key */
-  const implicitHeader = new WeakSet();
-  const implicitDotted = new WeakSet();
-  const inline = new WeakSet();
+  const flags = new Flags();
 
   const peek = () => text[pos];
   const eof = () => pos >= text.length;
@@ -219,7 +262,7 @@ export function parseToml(source, file) {
   function parseInlineTable() {
     pos++;
     const table = new Map();
-    inline.add(table);
+    const inner = new Flags();
     skipSpaces();
     if (peek() === '}') {
       pos++;
@@ -232,66 +275,65 @@ export function parseToml(source, file) {
       if (peek() !== '=') fail('expected "=" after a key');
       pos++;
       const value = parseValue();
-      assign(table, key, value, true);
+      if (inner.isFlag(key, FROZEN)) fail(`cannot mutate immutable namespace ${key.join('.')}`);
+      const nest = nestFor(table, key.slice(0, -1), false);
+      const stem = key[key.length - 1];
+      if (nest.has(stem)) fail(`duplicate inline table key '${stem}'`);
+      nest.set(stem, value);
       skipSpaces();
-      if (peek() === ',') {
-        pos++;
-        skipSpaces();
-        if (peek() === '}') fail('a trailing comma is not allowed in an inline table');
-        continue;
-      }
       if (peek() === '}') {
         pos++;
         return table;
       }
-      fail('expected "," or "}" in an inline table');
+      if (peek() !== ',') fail('expected "," or "}" in an inline table');
+      if (value instanceof Map || Array.isArray(value)) inner.set(key, FROZEN, true);
+      pos++;
+      skipSpaces();
     }
   }
 
-  /** Set `key` (a list of parts) in `table`, creating dotted-key tables on the way. */
-  function assign(table, key, value, insideInline = false) {
-    let t = table;
-    for (const part of key.slice(0, -1)) {
-      let next = t.get(part);
-      if (next === undefined) {
-        next = new Map();
-        implicitDotted.add(next);
-        if (insideInline) inline.add(next);
-        t.set(part, next);
-      } else if (!(next instanceof Map) || !implicitDotted.has(next) || (inline.has(next) && !insideInline)) {
-        fail(`cannot add to '${part}': it is already defined`);
-      }
-      t = next;
+  /** NestedDict.get_or_create_nest: the table behind `key`, creating it on the way. */
+  function nestFor(table, key, accessLists) {
+    let cont = table;
+    for (const k of key) {
+      if (!cont.has(k)) cont.set(k, new Map());
+      cont = cont.get(k);
+      if (accessLists && Array.isArray(cont) && cont.length) cont = cont[cont.length - 1];
+      if (!(cont instanceof Map)) fail('cannot overwrite a value');
     }
-    const last = key[key.length - 1];
-    if (t.has(last)) fail(`duplicate key '${last}'`);
-    t.set(last, value);
+    return cont;
   }
 
-  /** The table a [header] names, creating the ones on the way. */
+  /** `key = value` under the current [header], following tomllib's rules for dotted keys. */
+  function assign(header, key, value) {
+    const parent = key.slice(0, -1);
+    const absParent = [...header, ...parent];
+    for (let i = 1; i < key.length; i++) {
+      const contKey = [...header, ...key.slice(0, i)];
+      // dotted keys may not redefine a table that was explicitly created
+      if (flags.isFlag(contKey, EXPLICIT_NEST)) fail(`cannot redefine namespace ${contKey.join('.')}`);
+      // and what they create cannot be opened with a [table] header in a later section
+      flags.addPending(contKey, EXPLICIT_NEST);
+    }
+    if (flags.isFlag(absParent, FROZEN)) fail(`cannot mutate immutable namespace ${absParent.join('.')}`);
+    const nest = nestFor(root, absParent, true);
+    const stem = key[key.length - 1];
+    if (nest.has(stem)) fail('cannot overwrite a value');
+    // inline tables and arrays are immutable from here on
+    if (value instanceof Map || Array.isArray(value)) flags.set([...header, ...key], FROZEN, true);
+    nest.set(stem, value);
+  }
+
+  /** `[header]`: declare a table (tomllib's create_dict_rule). */
   function openTable(key) {
-    let t = root;
-    key.forEach((part, i) => {
-      const final = i === key.length - 1;
-      let next = t.get(part);
-      if (next === undefined) {
-        next = new Map();
-        if (final) explicit.add(next);
-        else implicitHeader.add(next);
-        t.set(part, next);
-      } else if (!(next instanceof Map) || inline.has(next) || implicitDotted.has(next)) {
-        fail(`cannot define table '${part}': it is already defined`);
-      } else if (final) {
-        if (!implicitHeader.has(next)) fail(`table '${part}' is defined twice`);
-        implicitHeader.delete(next);
-        explicit.add(next);
-      }
-      t = next;
-    });
-    return t;
+    if (flags.isFlag(key, EXPLICIT_NEST) || flags.isFlag(key, FROZEN)) {
+      fail(`cannot declare ${key.join('.')} twice`);
+    }
+    flags.set(key, EXPLICIT_NEST, false);
+    nestFor(root, key, true);
   }
 
-  let current = root;
+  let header = [];
   while (!eof()) {
     skipSpaces();
     if (eof()) break;
@@ -312,14 +354,16 @@ export function parseToml(source, file) {
       skipSpaces();
       if (peek() !== ']') fail('expected "]" to close the table header');
       pos++;
-      current = openTable(key);
+      flags.finalizePending();
+      openTable(key);
+      header = key;
     } else {
       const key = parseKey();
       skipSpaces();
       if (peek() !== '=') fail('expected "=" after a key');
       pos++;
       const value = parseValue();
-      assign(current, key, value);
+      assign(header, key, value);
     }
     skipSpaces();
     skipComment();

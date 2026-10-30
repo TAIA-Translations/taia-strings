@@ -65,6 +65,18 @@ export class TaiaClient {
   }
 
   /**
+   * One request, with urllib's redirect rules and urllib's kind of timeout.
+   *
+   * Timeout: like a socket timeout in Python, it limits waiting, not the whole transfer.
+   * `timeout` seconds to connect and get the response headers, then `timeout` seconds of
+   * silence between chunks of the body. A large export over a slow link therefore does not
+   * fail just for taking longer than 60 seconds in total.
+   *
+   * Redirects: fetch's own would differ from urllib's, so they are followed here. A GET
+   * follows 301, 302, 303, 307 and 308; a POST follows 301, 302 and 303 as a GET without a
+   * body, and a POST that gets a 307 or 308 is an error (the body cannot be replayed),
+   * reported like any other HTTP error: "failed (308): Permanent Redirect".
+   *
    * @param {string} method
    * @param {string} path
    * @param {any} [body]
@@ -72,29 +84,83 @@ export class TaiaClient {
    */
   async _request(method, path, body = null, timeout = null) {
     const seconds = timeout === null ? this.timeout : timeout;
-    const url = `${this.baseUrl}${path}`;
-    const init = {
-      method,
-      headers: this._headers(),
-      signal: AbortSignal.timeout(seconds * 1000),
-    };
-    if (body !== null) init.body = Buffer.from(dumps(body), 'utf-8');
+    let verb = method;
+    let payload = body === null ? null : Buffer.from(dumps(body), 'utf-8');
+    let url = `${this.baseUrl}${path}`;
+    const origin = (() => {
+      try {
+        return new URL(url).origin;
+      } catch {
+        return null;
+      }
+    })();
 
     let resp;
     let raw;
-    try {
-      resp = await fetch(url, init);
-      raw = Buffer.from(await resp.arrayBuffer());
-    } catch (e) {
-      if (e?.name === 'TimeoutError' || e?.name === 'AbortError') {
-        throw new ApiError(`${method} ${path} timed out after ${fmtFloat(seconds)}s`);
+    for (let hops = 0; ; hops++) {
+      const ctl = new AbortController();
+      let timedOut = false;
+      let timer = null;
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          timedOut = true;
+          ctl.abort();
+        }, seconds * 1000);
+      };
+      resp = undefined;
+      try {
+        arm();
+        const headers = this._headers();
+        // urllib drops the entity headers when it turns a redirected POST into a GET.
+        if (hops > 0) delete headers['Content-Type'];
+        // urllib keeps the Authorization header on a redirect; sending the key to a
+        // different host is not something to copy.
+        if (new URL(url).origin !== origin) delete headers.Authorization;
+        resp = await fetch(url, { method: verb, headers, body: payload, redirect: 'manual', signal: ctl.signal });
+        const chunks = [];
+        arm();
+        if (resp.body) {
+          for await (const chunk of resp.body) {
+            chunks.push(chunk);
+            arm();
+          }
+        }
+        raw = Buffer.concat(chunks);
+      } catch (e) {
+        if (timedOut) throw new ApiError(`${method} ${path} timed out after ${fmtFloat(seconds)}s`);
+        if (resp !== undefined) {
+          throw new ApiError(`${method} ${path} failed: connection dropped mid-response`);
+        }
+        // Anything that stops a request before a response arrives (refused, DNS, TLS,
+        // a malformed URL) is an API failure, exit 2, as in Python.
+        const reason = networkReason(e) ?? e?.cause?.message ?? e?.message ?? String(e);
+        throw new ApiError(`${method} ${path} failed: ${reason}`);
+      } finally {
+        clearTimeout(timer);
       }
-      const reason = networkReason(e);
-      if (reason !== null) throw new ApiError(`${method} ${path} failed: ${reason}`);
-      if (resp !== undefined) {
-        throw new ApiError(`${method} ${path} failed: connection dropped mid-response`);
+
+      const location = resp.headers.get('location');
+      const follow =
+        location !== null &&
+        ((verb === 'GET' && [301, 302, 303, 307, 308].includes(resp.status)) ||
+          (verb === 'POST' && [301, 302, 303].includes(resp.status)));
+      if (!follow) break;
+      if (hops >= 9) {
+        throw new ApiError(
+          `${method} ${path} failed (${resp.status}): The HTTP server returned a redirect error that would lead to an ` +
+            `infinite loop.\nThe last 30x error message was:\n${resp.statusText}`,
+          null,
+          resp.status,
+        );
       }
-      throw e;
+      try {
+        url = new URL(location, url).href;
+      } catch (e) {
+        throw new ApiError(`${method} ${path} failed: ${e.message}`);
+      }
+      verb = 'GET';
+      payload = null;
     }
 
     if (!resp.ok) {

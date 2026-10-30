@@ -194,3 +194,18 @@ test('toml: a table header after a dotted key and the reverse are both refused',
   assert.throws(() => toml('a.b = 1\n[a]\n'), ConfigError);
   assert.doesNotThrow(() => toml('[a.b]\nx = 1\n[a]\ny = 2\n'));
 });
+
+test('toml: the three layouts tomllib accepts that a stricter reader would refuse', () => {
+  assert.deepEqual(obj(toml('[fruit]\napple.color = "red"\n[fruit.apple.texture]\nsmooth = true\n')), {
+    fruit: { apple: { color: 'red', texture: { smooth: true } } },
+  });
+  assert.deepEqual(obj(toml('[a.b.c]\nx = 1\n[a]\nb.d = 1\n')), { a: { b: { c: { x: 1 }, d: 1 } } });
+  assert.deepEqual(obj(toml('a.b.c = 1\n[a.x]\ny = 2\n')), { a: { b: { c: 1 }, x: { y: 2 } } });
+  assert.deepEqual(obj(toml('a = {b.c = 1, b.d = 2}\n')), { a: { b: { c: 1, d: 2 } } });
+});
+
+test('toml: tables that tomllib treats as already declared stay refused', () => {
+  for (const text of ['[a.b]\nx = 1\n[a]\nb.y = 2\n', '[a]\nb.c = 1\n[a.b]\n', 'a = {b = 1}\na.c = 2\n', 'a = {b = {c = 1}}\n[a.b]\n', 'a = {b = 1, b = 2}\n']) {
+    assert.throws(() => toml(text), ConfigError, JSON.stringify(text));
+  }
+});

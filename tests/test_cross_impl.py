@@ -12,6 +12,7 @@ job sets it, so the tests can never silently skip everywhere.
 
 from __future__ import annotations
 
+import http.server
 import json
 import os
 import random
@@ -19,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -626,6 +628,10 @@ TOML_OK = {
     "unicode": 'project_id = "Žiga é 😀"\nlocales = ["日本語"]\n',
     "tables and extras": 'project_id = "p"\n[other]\nx = 1\n[other.sub]\ny = [1, "a", [2.5], {z = 1}]\n',
     "floats": "f = 1.5\ng = 1e3\nh = -2.5E-3\ni = 1_0.0_1\n",
+    "sub-table under a dotted key": '[fruit]\napple.color = "red"\n[fruit.apple.texture]\nsmooth = true\n',
+    "dotted key into an implicit table": "[a.b.c]\nx = 1\n[a]\nb.d = 1\n",
+    "header under a dotted key": "a.b.c = 1\n[a.x]\ny = 2\n",
+    "dotted keys inside an inline table": "a = {b.c = 1, b.d = 2, e = {f = 1}}\n",
     "bad include_theme": 'include_theme = "yes"\n',
     "bad archive_missing": "archive_missing = 1\n",
     "bad format": "format = 5\n",
@@ -660,6 +666,13 @@ TOML_BAD = {
     "empty key": " = 1\n",
     "lone CR": "a = 1\rb = 2\n",
     "unicode escape bad": 'a = "\\ud800"\n',
+    "dotted key redefines a header table": "[a.b]\nx = 1\n[a]\nb.y = 2\n",
+    "header on a dotted key's table": "[a]\nb.c = 1\n[a.b]\n",
+    "dotted key into an inline table": "a = {b = 1}\na.c = 2\n",
+    "header into an inline table": "a = {b = {c = 1}}\n[a.b]\n",
+    "dotted key through an array": "a = [1]\na.b = 2\n",
+    "inline duplicate": "a = {b = 1, b = 2}\n",
+    "inline dotted into frozen": "a = {b = {c = 1}, b.d = 2}\n",
     "unicode escape short": 'a = "\\u12"\n',
 }
 TOML_JS_REFUSES = {  # valid TOML that the subset reader declines: it must error, not misread
@@ -1113,3 +1126,109 @@ def test_the_two_packages_have_the_same_version():
     assert pkg["name"] == "taia-strings" and pkg["type"] == "module"
     assert "dependencies" not in pkg and "devDependencies" not in pkg
     assert pkg["bin"] == {"taia-strings": "bin/taia-strings.js"}
+
+
+# --- failures before a response, redirects, symlinks ------------------------------------
+
+
+def test_a_failure_before_any_response_is_exit_2_in_both(tmp_path, servers):
+    """https:// against the plain-HTTP fake server: a TLS failure, not an HTTP one."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    for argv in (["push"], ["pull", "--locale", "de", "--locale", "sl"], ["pull", "--locale", "de", "--json"]):
+        results = []
+        for which in ("py", "js"):
+            root, _ = make_scene("docusaurus", None, None, tmp_path, f"{which}-{len(argv)}-{argv[-1]}")
+            env = {**env_for(fake, root), "TAIA_BASE_URL": fake.base_url.replace("http:", "https:")}
+            results.append((run_cli(which, argv, env), root))
+        (py, rp), (js, rj) = results
+        assert py.code == js.code == 2, (py, js)
+        assert js.err.count("failed: ") + js.out.count("failed: ") >= 1
+        if argv[0] == "pull":
+            # every locale is reported, not just the first
+            assert js.out.count("failed: ") == py.out.count("failed: ") >= 1
+            assert "locale(s) failed" in js.err and "locale(s) failed" in py.err
+
+
+class _Redirector(http.server.BaseHTTPRequestHandler):
+    status = 302
+    hits: list
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _go(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(n)
+        type(self).hits.append((self.command, self.path, self.headers.get("Content-Type")))
+        if self.path.startswith("/final"):
+            body = b'{"translations": {}, "translation_version": 3, "keys": [], "created": 0}'
+            self.send_response(200)
+        else:
+            body = b""
+            self.send_response(self.status)
+            self.send_header("Location", "/final")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _go
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirects_are_followed_or_refused_exactly_as_urllib_does(status, tmp_path):
+    outcomes = {}
+    for which in ("py", "js"):
+        handler = type("H", (_Redirector,), {"status": status, "hits": []})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            root, _ = make_scene("docusaurus", None, None, tmp_path, f"{which}-{status}")
+            env = {
+                "TAIA_API_KEY": API_KEY, "TAIA_PROJECT_ID": PROJECT_ID,
+                "TAIA_BASE_URL": url, "TAIA_STRINGS_DIR": str(root),
+            }
+            runs = [
+                run_cli(which, ["pull", "--locale", "de", "--json"], env),
+                run_cli(which, ["push", "--json"], env),
+            ]
+            outcomes[which] = (
+                [(r.code, r.out.replace(url, "<URL>"), r.err.replace(url, "<URL>").replace(str(root), "<DIR>")) for r in runs],
+                list(handler.hits),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+    assert outcomes["py"] == outcomes["js"]
+    assert outcomes["js"][1], "no request reached the server"
+    if status in (307, 308):
+        assert f"failed ({status}): " in outcomes["js"][0][1][2]  # the POST is refused
+
+
+def test_a_symlink_that_leaves_the_locale_folder_is_refused_alike(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    for key, text in {
+        "dangling/x.json#k": "boom",
+        "outside/y.json#k": "boom",
+        "inside/z.json#k": "ok",
+        "homepage.title": "Hallo",
+    }.items():
+        fake.set_translation(PROJECT_ID, key, "de", text)
+    results = []
+    for which in ("py", "js"):
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        de = root / "i18n" / "de"
+        de.mkdir(parents=True, exist_ok=True)
+        (de / "dangling").symlink_to(tmp_path / f"{which}-missing" / "dir")
+        (tmp_path / f"{which}-elsewhere").mkdir()
+        (de / "outside").symlink_to(tmp_path / f"{which}-elsewhere")
+        (de / "real").mkdir()
+        (de / "inside").symlink_to("real")
+        results.append((run_cli(which, ["pull", "--locale", "de"], env_for(fake, root)), root))
+    (py, rp), (js, rj) = results
+    same_result(py, js, [rp, fake, tmp_path], [rj, fake, tmp_path])
+    assert "ignored 2 key(s)" in js.err
+    assert tree(rp) == tree(rj)
+    assert not (tmp_path / "js-missing").exists() and not list((tmp_path / "js-elsewhere").iterdir())

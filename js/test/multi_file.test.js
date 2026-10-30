@@ -220,3 +220,18 @@ test('files whose names push and pull would disagree on are not pushed', (t) => 
   writeJson(path.join(root, 'i18n', 'en', 'plug', 'ok.json'), { k: { message: 'y' } });
   assert.deepEqual(codeJson.translationFiles(root, 'en'), ['plug/ok.json']);
 });
+
+test('a dangling symlink in the locale folder is followed to where it points, and refused', async (t) => {
+  const { repo, fake, run, root } = await scene(t);
+  const missing = path.join(root, 'missing', 'dir'); // outside the repo, and not there
+  fs.mkdirSync(path.join(repo, 'i18n', 'de'), { recursive: true });
+  fs.symlinkSync(missing, path.join(repo, 'i18n', 'de', 'dangling'));
+  fake.addJob(PROJECT_ID, 'de');
+  fake.setTranslation(PROJECT_ID, 'dangling/x.json#k', 'de', 'boom');
+  fake.setTranslation(PROJECT_ID, 'homepage.title', 'de', 'Hallo');
+  const result = await run(['pull', '--locale', 'de']);
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.ok(result.stderr.includes('ignored 1 key(s)'));
+  assert.ok(!fs.existsSync(path.join(root, 'missing')));
+  assert.equal(readJson(path.join(repo, 'i18n', 'de', 'code.json'))['homepage.title'].message, 'Hallo');
+});

@@ -151,20 +151,43 @@ export function splitThemeKeys(translations, includeTheme) {
   return [kept, dropped];
 }
 
-/** Python's Path.resolve() (non-strict): symlinks followed as far as the path exists. */
+/**
+ * Python's Path.resolve() (non-strict): every symlink on the way is followed, including
+ * one that points at something that does not exist (a dangling link resolves to where it
+ * points), and `..` is applied after the link before it, not lexically.
+ */
 function resolveNonStrict(p) {
-  let abs = path.resolve(p);
-  const tail = [];
-  for (;;) {
-    try {
-      return path.join(fs.realpathSync(abs), ...tail.reverse());
-    } catch {
-      const parent = path.dirname(abs);
-      if (parent === abs) return path.join(abs, ...tail.reverse());
-      tail.push(path.basename(abs));
-      abs = parent;
+  const absolute = p.startsWith('/') ? p : `${process.cwd()}/${p}`;
+  let pending = absolute.split('/').filter((x) => x !== '' && x !== '.');
+  let resolved = '/';
+  let links = 0;
+  while (pending.length) {
+    const part = pending.shift();
+    if (part === '..') {
+      resolved = path.dirname(resolved);
+      continue;
     }
+    const next = resolved === '/' ? `/${part}` : `${resolved}/${part}`;
+    let stat;
+    try {
+      stat = fs.lstatSync(next);
+    } catch {
+      resolved = next; // does not exist: the rest is taken as it is
+      continue;
+    }
+    if (!stat.isSymbolicLink()) {
+      resolved = next;
+      continue;
+    }
+    if (++links > 40) {
+      resolved = next; // a symlink loop: give up following, as realpath does
+      continue;
+    }
+    const target = fs.readlinkSync(next);
+    if (target.startsWith('/')) resolved = '/';
+    pending = [...target.split('/').filter((x) => x !== '' && x !== '.'), ...pending];
   }
+  return resolved;
 }
 
 /**
