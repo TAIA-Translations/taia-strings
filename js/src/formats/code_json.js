@@ -1,0 +1,339 @@
+// Docusaurus `i18n/<locale>/` JSON translation files: reader and writer
+// (port of taia_strings/formats/code_json.py).
+//
+// Which files count (#407): `code.json`, plus every `*.json` sitting directly inside
+// a plugin or theme folder. Keys from `code.json` stay bare; keys from any other
+// file are sent as `<path relative to i18n/<locale>/>#<key>`.
+//
+// Keys starting `theme.` are Docusaurus' own labels and are skipped on push and on
+// pull unless `include_theme` is set (#406).
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+import { ConfigError } from '../errors.js';
+import { eprint } from '../io.js';
+import { JSONDecodeError, Raw, dumps, loads } from '../pyjson.js';
+import {
+  encodeUtf8,
+  exists,
+  isDir,
+  isFile,
+  isBlank,
+  isOsError,
+  isPrintable,
+  joinPath,
+  pyRepr,
+  pyTypeName,
+  readTextUniversal,
+  excText,
+  sortedCp,
+  truthy,
+} from '../pyutil.js';
+
+export const CODE_JSON = 'code.json';
+export const THEME_PREFIX = 'theme.';
+// `<relative/path.json>#<key>`. The `.json` anchor keeps a bare code.json key that
+// happens to contain a `#` from being read as a path.
+const PATHED_KEY = /^([^#]+\.json)#([\s\S]*)$/;
+
+/**
+ * @typedef {object} SourceEntry
+ * @property {string} key
+ * @property {string} sourceText
+ * @property {any} context anything the file held under `description`
+ * @property {number | bigint | null} [maxLength]
+ * @property {Record<string, string> | null} [forms]
+ */
+
+/** @param {string} root @param {string} locale */
+export function codeJsonPath(root, locale) {
+  return joinPath(root, 'i18n', locale, 'code.json');
+}
+
+/** Python `int(str)` for the cases that matter: optional sign, digits, underscores, spaces. */
+function pyIntFromString(s) {
+  const t = s.replace(/^[\s\x1c-\x1f\x85]+|[\s\x1c-\x1f\x85]+$/g, '');
+  if (!/^[+-]?[0-9]+(?:_[0-9]+)*$/.test(t)) return null;
+  return BigInt(t.replace(/_/g, ''));
+}
+
+/**
+ * A hand-written annotation, so it can be anything. Only take a usable int.
+ * @returns {number | bigint | null}
+ */
+function coerceMaxLength(value) {
+  let n;
+  if (typeof value === 'number') n = value;
+  else if (typeof value === 'bigint') n = value;
+  else if (value instanceof Raw && value.kind === 'int') n = BigInt(value.text);
+  else if (typeof value === 'string') {
+    n = pyIntFromString(value);
+    if (n === null) return null;
+  } else return null; // bool, float, list, dict, null
+  return n > 0 ? n : null;
+}
+
+/**
+ * Read and parse a `code.json` file, or an empty Map if it doesn't exist yet.
+ * Every failure here is the customer's own file, so each one names the path.
+ * @returns {Map<string, any>}
+ */
+function loadRaw(file) {
+  if (!isFile(file)) return new Map();
+  let data;
+  try {
+    data = loads(readTextUniversal(file));
+  } catch (e) {
+    if (e instanceof JSONDecodeError) throw new ConfigError(`${file}: not valid JSON (${e.message})`);
+    if (isOsError(e)) throw new ConfigError(`${file}: could not be read (${excText(e)})`);
+    throw e;
+  }
+  if (!(data instanceof Map)) {
+    throw new ConfigError(`${file}: expected a JSON object at the top level, got ${pyTypeName(data)}`);
+  }
+  return data;
+}
+
+/** Relative paths (posix, under `i18n/<locale>/`) of every translation file there. */
+export function translationFiles(root, locale) {
+  const base = joinPath(root, 'i18n', locale);
+  const found = [];
+  if (isFile(path.join(base, CODE_JSON))) found.push(CODE_JSON);
+  if (isDir(base)) {
+    for (const sub of sortedCp(fs.readdirSync(base))) {
+      if (!isDir(path.join(base, sub)) || sub.startsWith('.')) continue;
+      const names = sortedCp(fs.readdirSync(path.join(base, sub)).filter((n) => n.endsWith('.json')));
+      for (const name of names) {
+        if (!isFile(path.join(base, sub, name)) || name.startsWith('.')) continue;
+        const rel = `${sub}/${name}`;
+        // Push and pull must agree on which files exist.
+        if (rel.includes('#') || safeTarget(root, locale, rel) === null) {
+          eprint(`warning: i18n/${locale}/${rel}: file name not supported, skipped`);
+          continue;
+        }
+        found.push(rel);
+      }
+    }
+  }
+  return found;
+}
+
+/** The key the server knows: bare for code.json, `<path>#<key>` otherwise. */
+export function makeKey(relPath, key) {
+  return relPath === CODE_JSON ? key : `${relPath}#${key}`;
+}
+
+/** Inverse of `makeKey`: [relative path, key in that file]. */
+export function splitKey(serverKey) {
+  const m = PATHED_KEY.exec(serverKey);
+  if (m) return [m[1], m[2]];
+  return [CODE_JSON, serverKey];
+}
+
+function isThemeKey(key) {
+  return key.startsWith(THEME_PREFIX);
+}
+
+/**
+ * Drop `theme.*` keys unless asked to keep them.
+ * @param {Map<string, any>} translations
+ * @returns {[Map<string, any>, string[]]} kept, dropped keys
+ */
+export function splitThemeKeys(translations, includeTheme) {
+  if (includeTheme) return [new Map(translations), []];
+  const kept = new Map();
+  const dropped = [];
+  for (const [serverKey, text] of translations) {
+    if (isThemeKey(splitKey(serverKey)[1])) dropped.push(serverKey);
+    else kept.set(serverKey, text);
+  }
+  return [kept, dropped];
+}
+
+/** Python's Path.resolve() (non-strict): symlinks followed as far as the path exists. */
+function resolveNonStrict(p) {
+  let abs = path.resolve(p);
+  const tail = [];
+  for (;;) {
+    try {
+      return path.join(fs.realpathSync(abs), ...tail.reverse());
+    } catch {
+      const parent = path.dirname(abs);
+      if (parent === abs) return path.join(abs, ...tail.reverse());
+      tail.push(path.basename(abs));
+      abs = parent;
+    }
+  }
+}
+
+/**
+ * The file `relPath` names under `i18n/<locale>/`, or null if it names anything else.
+ * The key comes from the server: a pull must never be turned into a write outside the
+ * locale folder (`../../x.json#k`), nor to a file `translationFiles` would not read back.
+ * @returns {string | null}
+ */
+export function safeTarget(root, locale, relPath) {
+  const parts = relPath.split('/');
+  if (relPath === CODE_JSON) {
+    // fine
+  } else if (
+    parts.length === 2 &&
+    parts.every(
+      (p) => p && p !== '.' && p !== '..' && !p.startsWith('.') && !/[\\:]/.test(p) && isPrintable(p),
+    ) &&
+    parts[1].endsWith('.json')
+  ) {
+    // fine
+  } else {
+    return null;
+  }
+  const base = joinPath(root, 'i18n', locale);
+  const target = joinPath(base, ...parts);
+  // Belt and braces: whatever the part checks let through, the file must resolve to
+  // somewhere inside the locale folder.
+  const realBase = resolveNonStrict(base);
+  const realTarget = resolveNonStrict(target);
+  if (realTarget !== realBase && !realTarget.startsWith(realBase.endsWith('/') ? realBase : `${realBase}/`)) {
+    return null;
+  }
+  // A key like `code.json/x.json#k` would need a file to act as a folder.
+  const parent = path.dirname(target);
+  if (exists(parent) && !isDir(parent)) return null;
+  return target;
+}
+
+/**
+ * Read every translation file of the source locale for `push`.
+ * @returns {{entries: SourceEntry[], skippedTheme: string[]}}
+ */
+export function scanSource(root, locale, includeTheme = false) {
+  const entries = [];
+  const skippedTheme = [];
+  for (const relPath of translationFiles(root, locale)) {
+    for (const entry of readFileEntries(joinPath(root, 'i18n', locale, relPath))) {
+      const serverKey = makeKey(relPath, entry.key);
+      if (relPath === CODE_JSON && PATHED_KEY.test(entry.key)) {
+        // Bare keys and path keys share one namespace; this one would be read back
+        // as a path on pull and never land in code.json.
+        eprint(
+          `warning: ${CODE_JSON}: key ${pyRepr(entry.key)} looks like ` +
+            `'<file>.json#<key>' and cannot be told apart from a key in ` +
+            `another file; left out. Rename the key.`,
+        );
+        continue;
+      }
+      if (!includeTheme && isThemeKey(entry.key)) {
+        skippedTheme.push(serverKey);
+        continue;
+      }
+      entries.push({ ...entry, key: serverKey });
+    }
+  }
+  return { entries, skippedTheme };
+}
+
+/**
+ * Parse one translation file into entries with their file-local keys. Tolerates
+ * `{"k": {"message": ...}}` and `{"k": "..."}`; skips `@@` metadata keys, empty
+ * messages and entries that are neither shape.
+ * @returns {SourceEntry[]}
+ */
+function readFileEntries(file) {
+  const raw = loadRaw(file);
+  const entries = [];
+  for (const [key, value] of raw) {
+    if (key.startsWith('@@')) continue;
+    let message;
+    let context;
+    let maxLength;
+    if (value instanceof Map) {
+      message = value.has('message') ? value.get('message') : null;
+      if (message !== null && typeof message !== 'string') continue;
+      message = truthy(message) ? message : '';
+      context = value.has('description') ? value.get('description') : null;
+      maxLength = coerceMaxLength(value.has('max_length') ? value.get('max_length') : null);
+    } else if (typeof value === 'string') {
+      message = value;
+      context = null;
+      maxLength = null;
+    } else {
+      continue; // neither an object nor a string: not a translatable entry
+    }
+    // Match the real server's `(entry.get('source_text') or '').strip()`.
+    if (isBlank(message)) continue;
+    entries.push({ key, sourceText: message, context, maxLength, forms: null });
+  }
+  return entries;
+}
+
+/**
+ * Merge `translations` into the locale's JSON files and write each atomically.
+ *
+ * Server keys are routed to their file by `splitKey`; a missing file (and its folder)
+ * is created. Existing sibling fields (`description` and anything else) on a key are
+ * preserved. Keys not mentioned are left exactly alone: this tool never deletes a key.
+ *
+ * @param {string} root
+ * @param {string} locale
+ * @param {Map<string, any>} translations
+ * @param {{includeTheme?: boolean, approved?: boolean}} [opts]
+ */
+export function writeTranslations(root, locale, translations, opts = {}) {
+  const includeTheme = opts.includeTheme ?? false;
+  [translations] = splitThemeKeys(translations, includeTheme);
+
+  /** @type {Map<string, Map<string, any>>} */
+  const byFile = new Map();
+  let unsafe = 0;
+  for (const [serverKey, text] of translations) {
+    const [relPath, key] = splitKey(serverKey);
+    const target = safeTarget(root, locale, relPath);
+    if (target === null) {
+      unsafe++;
+      continue;
+    }
+    if (!byFile.has(target)) byFile.set(target, new Map());
+    byFile.get(target).set(key, text);
+  }
+  if (unsafe) {
+    eprint(
+      `warning: ${locale}: ignored ${unsafe} key(s) that name a file outside ` +
+        `i18n/${locale}/ or not a Docusaurus translation file`,
+    );
+  }
+
+  let skipped = 0;
+  // Read and merge every file before writing any, so a corrupt file fails the locale
+  // before it has half-written the others.
+  const merged = new Map();
+  for (const [file, fileTranslations] of byFile) {
+    const raw = loadRaw(file);
+    for (const [key, text] of fileTranslations) {
+      if (typeof text !== 'string' || !text) {
+        skipped++;
+        continue;
+      }
+      const existing = raw.get(key);
+      if (existing instanceof Map) {
+        const copy = new Map(existing);
+        copy.set('message', text);
+        raw.set(key, copy);
+      } else {
+        raw.set(key, new Map([['message', text]]));
+      }
+    }
+    merged.set(file, raw);
+  }
+  if (skipped) {
+    eprint(`warning: ${locale}: skipped ${skipped} translation(s) with an empty or non-string value`);
+  }
+
+  for (const [file, raw] of merged) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = path.join(path.dirname(file), `.${path.basename(file)}.tmp`);
+    const body = `${dumps(raw, { indent: 2, ensureAscii: false, sortKeys: true })}\n`;
+    fs.writeFileSync(tmp, encodeUtf8(body));
+    fs.renameSync(tmp, file);
+  }
+}

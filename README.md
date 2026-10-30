@@ -330,6 +330,34 @@ You can also run it without installing the console script:
 python -m taia_strings --help
 ```
 
+## Install with npm
+
+The same CLI is also available as a JavaScript package, for projects that already have Node
+and would rather not add Python to the build:
+
+```
+npm install -g taia-strings
+npx taia-strings push
+```
+
+Needs Node 20 or newer. No dependencies. It isn't on npm yet, any more than it is on PyPI:
+until it is published, install it from a checkout of this repo with `npm install -g ./js`.
+
+What it does today:
+
+- `push`, `pull` and `status`, with the same flags, the same output (including `--json`), the
+  same exit codes, and the same files and `.taia-strings/state.json` as the Python CLI. The
+  two can be used on the same project, even alternately: a key pushed by one is the same key to
+  the other, and a cursor stored by one is read by the other. Tests run both CLIs against the
+  same fake server and compare the requests they send and the bytes they write.
+- Two formats: `docusaurus-code-json` (the default) and `json`. The other formats, `po`,
+  `android`, `ios-strings` and `xcstrings`, and the `translate` command, are the Python CLI
+  for now; the JavaScript one says so and exits `1` if you ask for them.
+- `taia-strings.toml` is read by a small built-in reader that covers what a config file uses:
+  strings, numbers, booleans, arrays, tables, inline tables and comments. TOML that goes
+  beyond it (multi-line strings, dates, hex numbers, `[[arrays of tables]]`) is refused with an
+  error naming the file and line, never read differently.
+
 ## Configure
 
 Four things, in this order of precedence: a command-line flag, then an environment variable,
