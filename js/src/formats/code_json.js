@@ -155,47 +155,87 @@ export function splitThemeKeys(translations, includeTheme) {
 }
 
 /**
- * Python's Path.resolve() (non-strict): every symlink on the way is followed, including
- * one that points at something that does not exist (a dangling link resolves to where it
- * points), and `..` is applied after the link before it, not lexically.
+ * Python's Path.resolve() (non-strict, 3.11 and 3.12): every symlink on the way is followed,
+ * including one that points at something that does not exist (a dangling link resolves to
+ * where it points), and `..` is applied after the link before it, not lexically.
+ *
+ * A port of posixpath._joinrealpath. A link met again once it has been resolved reuses the
+ * result (a repo under a symlinked directory, with a link back through it, is not a loop);
+ * only a link met while it is still being resolved stops the walk, unresolved. Path.resolve()
+ * then stats the result and raises RuntimeError on ELOOP, which fails the locale before any
+ * file of it is written (and ends a push); so does this.
  */
 function resolveNonStrict(p) {
   const absolute = p.startsWith('/') ? p : `${process.cwd()}/${p}`;
-  let pending = absolute.split('/').filter((x) => x !== '' && x !== '.');
-  let resolved = '/';
-  let links = 0;
-  const seen = new Set();
-  while (pending.length) {
-    const part = pending.shift();
-    if (part === '..') {
-      resolved = path.dirname(resolved);
+  // realpath() ends with abspath(), so a walk stopped at a loop comes back normalised.
+  let [resolved] = joinRealpath('', absolute, new Map());
+  // normpath keeps exactly two leading slashes (POSIX leaves `//` implementation-defined).
+  const twoSlashes = /^\/\/(?!\/)/.test(resolved);
+  resolved = path.posix.normalize(resolved);
+  if (resolved.length > 1 && resolved.endsWith('/')) resolved = resolved.slice(0, -1);
+  if (twoSlashes) resolved = `/${resolved}`;
+  try {
+    fs.statSync(resolved);
+  } catch (e) {
+    if (!isFsError(e)) throw e;
+    if (e.code === 'ELOOP') throw new RuntimeError(`Symlink loop from ${pyRepr(resolved)}`);
+  }
+  return resolved;
+}
+
+/**
+ * Any error from a filesystem call (Python catches every OSError there, ENAMETOOLONG
+ * included), but not a RangeError from running out of stack, which must not be taken for
+ * a missing file.
+ */
+function isFsError(e) {
+  return e instanceof Error && typeof e.syscall === 'string';
+}
+
+/** @returns {[string, boolean]} */
+function joinRealpath(start, rest, seen) {
+  let resolved = start;
+  if (rest.startsWith('/')) {
+    rest = rest.slice(1);
+    resolved = '/';
+  }
+  // posixpath.join for two parts.
+  const join = (a, b) => (b.startsWith('/') ? b : a === '' || a.endsWith('/') ? a + b : `${a}/${b}`);
+  const parts = rest.split('/');
+  while (parts.length) {
+    const name = parts.shift();
+    if (name === '' || name === '.') continue;
+    if (name === '..') {
+      resolved = path.dirname(resolved); // always absolute here: resolveNonStrict sees to it
       continue;
     }
-    const next = resolved === '/' ? `/${part}` : `${resolved}/${part}`;
-    let stat;
+    const next = join(resolved, name);
+    let isLink = false;
     try {
-      stat = fs.lstatSync(next);
-    } catch {
-      resolved = next; // does not exist: the rest is taken as it is
-      continue;
+      isLink = fs.lstatSync(next).isSymbolicLink();
+    } catch (e) {
+      if (!isFsError(e)) throw e;
+      // does not exist: taken as it is, and the walk goes on
     }
-    if (!stat.isSymbolicLink()) {
+    if (!isLink) {
       resolved = next;
       continue;
     }
-    // A link met twice while resolving one path, or a very long chain, is a loop. Python's
-    // Path.resolve() raises RuntimeError here, which fails the locale before any file of it
-    // is written (and ends a push); so does this.
-    if (seen.has(next) || ++links > 40) {
-      // Python names the path it could not stat: the link plus what was still to resolve.
-      throw new RuntimeError(`Symlink loop from ${pyRepr([next, ...pending].join('/'))}`);
+    if (seen.has(next)) {
+      const known = seen.get(next);
+      if (known !== null) {
+        resolved = known;
+        continue;
+      }
+      return [join(next, parts.join('/')), false]; // still being resolved: a loop
     }
-    seen.add(next);
-    const target = fs.readlinkSync(next);
-    if (target.startsWith('/')) resolved = '/';
-    pending = [...target.split('/').filter((x) => x !== '' && x !== '.'), ...pending];
+    seen.set(next, null);
+    const [target, ok] = joinRealpath(resolved, fs.readlinkSync(next), seen);
+    if (!ok) return [join(target, parts.join('/')), false];
+    resolved = target;
+    seen.set(next, resolved);
   }
-  return resolved;
+  return [resolved, true];
 }
 
 /**
@@ -223,8 +263,10 @@ export function safeTarget(root, locale, relPath) {
   const target = joinPath(base, ...parts);
   // Belt and braces: whatever the part checks let through, the file must resolve to
   // somewhere inside the locale folder.
-  const realBase = resolveNonStrict(base);
+  // Target first, as Python's target.resolve().relative_to(base.resolve()): when both loop,
+  // the error names the target.
   const realTarget = resolveNonStrict(target);
+  const realBase = resolveNonStrict(base);
   if (realTarget !== realBase && !realTarget.startsWith(realBase.endsWith('/') ? realBase : `${realBase}/`)) {
     return null;
   }

@@ -1234,6 +1234,54 @@ def test_a_symlink_that_leaves_the_locale_folder_is_refused_alike(tmp_path, serv
     assert not (tmp_path / "js-missing").exists() and not list((tmp_path / "js-elsewhere").iterdir())
 
 
+def test_a_repo_under_a_symlinked_directory_with_a_link_back_through_it_works_in_both(tmp_path, servers):
+    """`work -> real`, the repo reached through `work`, and `i18n/fr` an absolute link back
+    through `work` (macOS /tmp is such a link). Meeting `work` twice is not a loop."""
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "fr")
+        fake.set_translation(PROJECT_ID, "homepage.title", "fr", "Bonjour")
+        fake.set_translation(PROJECT_ID, "docusaurus-theme-classic/navbar.json#title", "fr", "Volta Air FR")
+        d = tmp_path / f"{which}-D"
+        real = d / "real"
+        real.mkdir(parents=True)
+        make_scene("docusaurus", None, None, real, "repo")
+        (d / "work").symlink_to(real)
+        root = d / "work" / "repo"
+        (root / "shared" / "fr").mkdir(parents=True)
+        (root / "i18n" / "fr").symlink_to(root / "shared" / "fr")
+        env = env_for(fake, root)
+        pulled = run_cli(which, ["pull", "--locale", "fr"], env)
+        pushed = run_cli(which, ["push"], env)
+        results.append((pulled, pushed, root, fake))
+    (pp, ps, rp, fp), (jp, js, rj, fj) = results
+    assert pp.code == 0 and ps.code == 0, (pp, ps)
+    same_result(pp, jp, [rp, fp, tmp_path], [rj, fj, tmp_path], "pull")
+    same_result(ps, js, [rp, fp, tmp_path], [rj, fj, tmp_path], "push")
+    assert (rp / "shared" / "fr" / "code.json").is_file()
+    assert tree(rp) == tree(rj)
+
+
+def test_a_loop_that_resolves_to_two_leading_slashes_is_outside_the_locale_in_both(tmp_path, servers):
+    """normpath keeps exactly two leading slashes, so a walk stopped at a loop can come back
+    as `//...`, which is not inside `/.../i18n/de`: the key is ignored, not written."""
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        fake.set_translation(PROJECT_ID, "sub/x.json#k", "de", "boom")
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        de = root / "i18n" / "de"
+        (de / "sub").symlink_to(str(de / "sub") + "//" + str(de / "y"))
+        results.append((run_cli(which, ["pull", "--locale", "de"], env_for(fake, root)), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    assert py.code == 0, py
+    same_result(py, js, [rp, fp, tmp_path], [rj, fj, tmp_path])
+    assert "ignored 1 key(s)" in js.err
+    assert tree(rp) == tree(rj)
+
+
 class _Limits(http.server.BaseHTTPRequestHandler):
     """Redirect behaviour for urllib's limits: mode "chain" (n redirects, then 200), "loop"
     (every request redirected to itself), "uri" (the URI header instead of Location), or a
@@ -1289,6 +1337,8 @@ class _Limits(http.server.BaseHTTPRequestHandler):
         ("a loop whose 3xx body is a JSON error", {"mode": "loop", "body": b'{"error": "moved", "n": 1}'}),
         ("a loop whose 3xx body is not JSON", {"mode": "loop", "body": b"<html>moved</html>"}),
         ("a scheme urllib refuses", {"mode": "fixed", "location": "gopher://h/x"}),
+        ("a tab inside the scheme", {"mode": "fixed", "location": 'da\tta:application/json,{"keys":[]}'}),
+        ("a refused scheme with a port no URL parser accepts", {"mode": "fixed", "location": "gopher://h:99999/x"}),
         ("the URI header", {"mode": "uri"}),
     ],
 )
@@ -1326,7 +1376,7 @@ def test_redirect_limits_match_urllib(label, attrs, tmp_path):
         assert len([h for h in outcomes["js"][1] if h[0] == "GET"]) >= 5
 
 
-@pytest.mark.parametrize("shape", ["self-loop", "two-cycle"])
+@pytest.mark.parametrize("shape", ["self-loop", "two-cycle", "locale-folder"])
 def test_a_symlink_loop_fails_the_locale_before_anything_is_written_in_both(shape, tmp_path, servers):
     fake = servers()
     for lang in ("de", "sl"):
@@ -1337,10 +1387,14 @@ def test_a_symlink_loop_fails_the_locale_before_anything_is_written_in_both(shap
     for which in ("py", "js"):
         root, _ = make_scene("docusaurus", None, None, tmp_path, which)
         de = root / "i18n" / "de"
-        de.mkdir(parents=True, exist_ok=True)
-        if shape == "self-loop":
+        if shape == "locale-folder":  # the target loops and so does the base: Python names the target
+            shutil.rmtree(de, ignore_errors=True)
+            de.symlink_to("de")
+        elif shape == "self-loop":
+            de.mkdir(parents=True, exist_ok=True)
             (de / "loop").symlink_to("loop")
         else:
+            de.mkdir(parents=True, exist_ok=True)
             (de / "loop").symlink_to("other")
             (de / "other").symlink_to("loop")
         before = tree(root)

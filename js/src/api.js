@@ -160,21 +160,32 @@ export class TaiaClient {
         ? (resp.headers.get('location') ?? resp.headers.get('uri'))
         : null;
       if (location === null) break;
-      // urllib only follows http, https and ftp (and a URL with no scheme). fetch cannot do
-      // ftp, so that one is refused here with the same message instead of attempted.
-      const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(location.replace(/^[\x00-\x20]+/, ''))?.[1];
-      if (scheme !== undefined && !['http', 'https'].includes(scheme.toLowerCase())) {
-        reason = `${resp.statusText} - Redirection to url '${location}' is not allowed`;
+      // urllib only follows http, https and ftp (and a URL with no scheme), reading the
+      // scheme as urlsplit does: leading C0 and spaces stripped, tabs and newlines removed,
+      // no validation of the rest. That check comes before the POST refusal below.
+      const scheme = /^([A-Za-z][A-Za-z0-9+.-]*):/.exec(
+        location.replace(/^[\x00-\x20]+/, '').replace(/[\t\r\n]/g, ''),
+      )?.[1];
+      const notAllowed = `${resp.statusText} - Redirection to url '${location}' is not allowed`;
+      if (scheme !== undefined && !['http', 'https', 'ftp'].includes(scheme.toLowerCase())) {
+        reason = notAllowed;
         break;
       }
       // A POST can be repeated as a GET after 301, 302 and 303, not after 307 or 308.
       if (!(verb === 'GET' || [301, 302, 303].includes(resp.status))) break;
       let next;
       try {
-        next = new URL(location, url).href;
+        next = new URL(location, url);
       } catch (e) {
         throw new ApiError(`${method} ${path} failed: ${e.message}`);
       }
+      // fetch cannot do ftp, so that one is refused here with the same message instead of
+      // attempted; and only the parsed URL is fetched, so nothing but http(s) ever is.
+      if (!['http:', 'https:'].includes(next.protocol)) {
+        reason = notAllowed;
+        break;
+      }
+      next = next.href;
       if ((visited.get(next) ?? 0) >= MAX_REPEATS || visited.size >= MAX_REDIRECTIONS) {
         reason =
           'The HTTP server returned a redirect error that would lead to an infinite loop.\n' +

@@ -300,16 +300,29 @@ test('a refused redirect reports the 3xx body like any HTTP error, the loop text
 });
 
 test('only http and https locations are followed; the URI header stands in for Location', async (t) => {
-  for (const location of ['ftp://example.org/x', 'file:///etc/passwd', 'javascript:alert(1)', 'gopher://h/x']) {
+  const locations = ['ftp://example.org/x', 'file:///etc/passwd', 'javascript:alert(1)', 'gopher://h/x'];
+  // fetch strips tabs and newlines from a URL, so a tab inside the scheme must not hide data:
+  locations.push('da\tta:application/json,{"keys":[]}', 'DATA:application/json,{}');
+  for (const location of locations) {
     const { url, hits } = await redirecting(t, 302, { location });
     const err = await new TaiaClient(url, 'k').listKeys('p').catch((e) => e);
     assert.equal(err.message, `GET /api/v1/strings/p/keys?state=active failed (302): Found - Redirection to url '${location}' is not allowed`);
     assert.equal(hits.length, 1);
   }
-  // not allowed even when the verb could not follow it anyway (urllib checks the scheme first)
-  const { url } = await redirecting(t, 307, { location: 'ftp://h/x' });
+  // not allowed even when the verb could not follow it anyway (urllib checks the scheme first),
+  // and before the URL is parsed (urlsplit does not validate the port)
+  const { url } = await redirecting(t, 307, { location: 'gopher://h/x' });
   const post = await new TaiaClient(url, 'k').pushBatch('p', []).catch((e) => e);
-  assert.match(post.message, /failed \(307\): Temporary Redirect - Redirection to url 'ftp:\/\/h\/x' is not allowed$/);
+  assert.match(post.message, /failed \(307\): Temporary Redirect - Redirection to url 'gopher:\/\/h\/x' is not allowed$/);
+  const { url: badPort } = await redirecting(t, 302, { location: 'gopher://h:99999/x' });
+  const got = await new TaiaClient(badPort, 'k').listKeys('p').catch((e) => e);
+  assert.match(got.message, /failed \(302\): Found - Redirection to url 'gopher:\/\/h:99999\/x' is not allowed$/);
+  // ftp passes urllib's scheme check, so a POST is refused for its verb, as for http
+  for (const location of ['ftp://h/x', 'http://exa mple.com/']) {
+    const { url: u } = await redirecting(t, 307, { location });
+    const refused = await new TaiaClient(u, 'k').pushBatch('p', []).catch((e) => e);
+    assert.equal(refused.message, 'POST /api/v1/strings/p/segments/batch failed (307): Temporary Redirect');
+  }
   const hits = [];
   const { url: viaUri } = await stub(t, (req, res) => {
     hits.push(req.url);
