@@ -1,0 +1,1413 @@
+# ruff: noqa: E501  (long lines here are test data: JSON, TOML and JavaScript snippets)
+"""The Python CLI and the JavaScript CLI (`js/`) must behave identically.
+
+Both are run as real subprocesses against the same Python `FakeTaia` and the shared
+fixtures, and everything observable is compared: request bodies (bytes and key order),
+files written (bytes), the state file, stdout, stderr and the exit code.
+
+Needs `node` >= 20 on PATH. Without it these tests skip with a reason, unless
+`TAIA_STRINGS_REQUIRE_NODE=1` is set, which turns the skip into a failure; CI's `test_cross`
+job sets it, so the tests can never silently skip everywhere.
+"""
+
+from __future__ import annotations
+
+import http.server
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from . import fake_taia as fake_taia_mod
+from .fake_taia import FakeTaia
+
+ROOT = Path(__file__).parent.parent
+JS_BIN = ROOT / "js" / "bin" / "taia-strings.js"
+FIXTURES = ROOT / "fixtures"
+API_KEY = "test-api-key"
+PROJECT_ID = "proj-1"
+
+
+def _node() -> tuple[str | None, str]:
+    node = shutil.which("node")
+    if node is None:
+        return None, "node is not on PATH"
+    try:
+        out = subprocess.run([node, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError) as e:  # pragma: no cover
+        return None, f"node does not run ({e})"
+    major = int(re.match(r"v(\d+)", out).group(1)) if re.match(r"v(\d+)", out) else 0
+    if major < 20:
+        return None, f"node {out.strip()} is older than v20"
+    return node, ""
+
+
+NODE, _WHY = _node()
+if NODE is None and os.environ.get("TAIA_STRINGS_REQUIRE_NODE") == "1":
+    raise RuntimeError(f"TAIA_STRINGS_REQUIRE_NODE=1 but {_WHY}")
+pytestmark = pytest.mark.skipif(
+    NODE is None,
+    reason=f"cross-implementation tests need node >= 20 ({_WHY}); the test_cross CI job runs them",
+)
+
+
+# --- running the two CLIs ---------------------------------------------------------
+
+
+class Result:
+    def __init__(self, code: int, out: str, err: str) -> None:
+        self.code, self.out, self.err = code, out, err
+
+    def json(self):
+        return json.loads(self.out)
+
+    def __repr__(self) -> str:  # for assertion messages
+        return f"<exit {self.code}\nstdout: {self.out!r}\nstderr: {self.err!r}>"
+
+
+def run_cli(which: str, argv: list[str], env: dict[str, str], cwd: Path | None = None) -> Result:
+    cmd = (
+        [sys.executable, "-m", "taia_strings", *argv]
+        if which == "py"
+        else [NODE, str(JS_BIN), *argv]
+    )
+    full_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": os.environ.get("HOME", "/"),
+        "PYTHONPATH": str(ROOT),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "COLUMNS": "80",
+        **env,
+    }
+    p = subprocess.run(
+        cmd, env=full_env, cwd=cwd, capture_output=True, text=True, encoding="utf-8", timeout=120
+    )
+    return Result(p.returncode, p.stdout, p.stderr)
+
+
+def both(argv, env_py, env_js=None, cwd_py=None, cwd_js=None):
+    return (
+        run_cli("py", argv, env_py, cwd_py),
+        run_cli("js", argv, env_js if env_js is not None else env_py, cwd_js),
+    )
+
+
+def env_for(server: FakeTaia, root: Path) -> dict[str, str]:
+    return {
+        "TAIA_API_KEY": API_KEY,
+        "TAIA_PROJECT_ID": PROJECT_ID,
+        "TAIA_BASE_URL": server.base_url,
+        "TAIA_STRINGS_DIR": str(root),
+    }
+
+
+class Recorder:
+    """Stands in for `json` inside fake_taia, to keep the raw bytes of every request body."""
+
+    def __init__(self) -> None:
+        self.raw: list[str] = []
+
+    def loads(self, s, *a, **kw):
+        self.raw.append(s)
+        return json.loads(s, *a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(json, name)
+
+
+@pytest.fixture
+def recorder(monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(fake_taia_mod, "json", rec)
+    return rec
+
+
+@pytest.fixture
+def servers():
+    made: list[FakeTaia] = []
+
+    def make() -> FakeTaia:
+        s = FakeTaia(api_key=API_KEY)
+        s.start()
+        made.append(s)
+        return s
+
+    yield make
+    for s in made:
+        s.stop()
+
+
+def norm(text: str, *roots: Path | FakeTaia) -> str:
+    """Make output comparable: directories and server addresses become placeholders."""
+    for r in roots:
+        text = (
+            text.replace(r.base_url, "<URL>")
+            if isinstance(r, FakeTaia)
+            else text.replace(str(r), "<DIR>")
+        )
+    return text
+
+
+def tree(root: Path) -> dict[str, bytes]:
+    return {
+        str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*")) if p.is_file()
+    }
+
+
+def same_result(a: Result, b: Result, ra: list, rb: list, what: str = "") -> None:
+    assert (a.code, norm(a.out, *ra), norm(a.err, *ra)) == (
+        b.code,
+        norm(b.out, *rb),
+        norm(b.err, *rb),
+    ), f"{what}\nPython: {a!r}\nJS:     {b!r}"
+
+
+# --- scenes -------------------------------------------------------------------------
+
+TRICKY = [
+    "Übersetzt",
+    'Zitat "x" \\ back / slash',
+    "Zeile1\nZeile2",
+    "Tab\tTab",
+    "😀 Emoji \u2028 sep \u007f del",
+    "ctrl \x01 char",
+    "~ tilde é ž č š",
+    "{{count}} Artikel",
+]
+
+
+def docusaurus_scene(tmp_path: Path, name: str) -> Path:
+    """A copy of the docusaurus fixtures plus multi-file and awkward keys."""
+    dest = tmp_path / name
+    shutil.copytree(FIXTURES / "docusaurus", dest)
+    en = dest / "i18n" / "en"
+    code = json.loads((en / "code.json").read_text(encoding="utf-8"))
+    code.update(
+        {
+            "10": {"message": "ten"},
+            "2": {"message": "two"},
+            "é.key": {"message": 'Žiga\'s “quote” "x" \\ end'},
+            "😀.key": {
+                "message": "emoji 😀 \u2028 \u007f",
+                "description": "ctx é",
+                "max_length": 40,
+            },
+            "num.ctx": {"message": "n", "description": 5, "max_length": "12"},
+            "obj.ctx": {"message": "o", "description": {"b": 1, "a": [1.5, None, True]}},
+            "zero.max": {"message": "z", "max_length": 0},
+            "theme.CodeBlock.copy": {"message": "Copy"},
+        }
+    )
+    (en / "code.json").write_text(json.dumps(code, ensure_ascii=False, indent=2), encoding="utf-8")
+    for rel, data in {
+        "docusaurus-theme-classic/navbar.json": {
+            "title": {"message": "Volta Air", "description": "The title in the navbar"},
+            "item.label.About us": {"message": "About us"},
+        },
+        "docusaurus-theme-classic/footer.json": {"title": {"message": "Footer title"}},
+        "docusaurus-plugin-content-docs/current.json": {"version.label": {"message": "Next"}},
+    }.items():
+        (en / rel).parent.mkdir(parents=True, exist_ok=True)
+        (en / rel).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return dest
+
+
+JSON_CASES = [
+    ("nested", "{locale}.json"),
+    ("flat", "{locale}.json"),
+    ("namespaces", "{locale}/*.json"),
+]
+
+
+def json_scene(tmp_path: Path, name: str, case: str) -> Path:
+    dest = tmp_path / name
+    shutil.copytree(FIXTURES / "json" / case, dest)
+    return dest
+
+
+def seed_translations(fake: FakeTaia, language: str = "de", salt: int = 0) -> list[str]:
+    """Approve a tricky translation for every key the server holds."""
+    keys = sorted(fake.state.projects[PROJECT_ID].segments)
+    for i, key in enumerate(keys):
+        fake.set_translation(PROJECT_ID, key, language, TRICKY[(i + salt) % len(TRICKY)])
+    return keys
+
+
+SCENES = [
+    pytest.param("docusaurus", None, None, id="docusaurus"),
+    *[pytest.param("json", case, path, id=f"json-{case}") for case, path in JSON_CASES],
+]
+
+
+def make_scene(kind, case, path, tmp_path, name):
+    if kind == "docusaurus":
+        root = docusaurus_scene(tmp_path, name)
+        flags: list[str] = []
+    else:
+        root = json_scene(tmp_path, name, case)
+        flags = ["--format", "json", "--path", path]
+    return root, flags
+
+
+# --- (a) push with Python, pull with JS: byte-identical files -----------------------
+
+
+@pytest.mark.parametrize("kind,case,path", SCENES)
+def test_pull_writes_the_same_bytes_as_python_then_again_from_the_stored_cursor(
+    kind, case, path, tmp_path, servers
+):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags = make_scene(kind, case, path, tmp_path, "py")
+    js_root, _ = make_scene(kind, case, path, tmp_path, "js")
+    pushed = run_cli("py", ["push", *flags], env_for(fake, py_root))
+    assert pushed.code == 0, pushed
+    seed_translations(fake)
+
+    for round_no, extra in enumerate([[], ["--json"]], start=1):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *extra],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], f"pull round {round_no}")
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), f"round {round_no}"
+        # a change in Taia: some keys change, one brand-new key arrives
+        for i, key in enumerate(sorted(fake.state.projects[PROJECT_ID].segments)[:5]):
+            fake.set_translation(PROJECT_ID, key, "de", TRICKY[(i + 3) % len(TRICKY)] + " 2")
+        new_key = "zz.brand\\.new" if kind == "json" else "zz.brand.new"
+        fake.set_translation(PROJECT_ID, new_key, "de", "Neu 😀")
+    assert (js_root / ".taia-strings" / "state.json").is_file()
+
+
+@pytest.mark.parametrize("kind,case,path", SCENES)
+def test_preview_full_and_dry_run_pulls_match(kind, case, path, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags = make_scene(kind, case, path, tmp_path, "py")
+    js_root, _ = make_scene(kind, case, path, tmp_path, "js")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root)).code == 0
+    keys = seed_translations(fake)
+    fake.set_translation(PROJECT_ID, keys[0], "de", "Entwurf", status="draft")
+    fake.orphan_translation_unit(PROJECT_ID, keys[1], "de")
+    for argv in (
+        ["--dry-run", "--json"],
+        ["--preview"],
+        ["--full", "--json"],
+        [],
+        ["--preview", "--dry-run"],
+        [],
+    ):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *argv],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert tree(py_root) == tree(js_root), argv
+
+
+EXISTING_TARGETS = {
+    "four-space no newline": '{\n    "nav.home": "Start"\n}',
+    "tab indent": '{\n\t"nav.home": "Start"\n}\n',
+    "crlf": '{\r\n  "nav.home": "Start"\r\n}\r\n',
+    "bom": '\ufeff{\n  "nav.home": "Start"\n}\n',
+    "numbers": '{\n  "nav.home": "Start",\n  "n": [1e400, 1e3, -0, 1.10, 12345678901234567890.5, 7],\n  "x": NaN\n}\n',
+    "number where text goes": '{\n  "nav.home": 5\n}\n',
+    "integer-like keys": '{\n  "b": "x",\n  "2": "two",\n  "1": "one"\n}\n',
+    "nested non-text": '{"nav": ["kept"], "editor": {"approve": 1}}',
+    "compact": '{"nav.home":"Start","nav.pricing":"Preise"}',
+    "unicode escapes": '{\n  "nav.home": "Gr\\u00fc\\u00dfe \\ud83d\\ude00 \\/ \\u0001"\n}\n',
+    "duplicate key": '{\n  "nav.home": "A",\n  "nav.home": "B"\n}\n',
+    "conflict markers": "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> b\n",
+    "top-level list": "[1, 2]",
+    "empty file": "",
+    "lone surrogate": '{"nav.home": "\\ud800"}',
+    "invalid utf-8": b"{\xff}",
+    "deep": '{"a":{"b":{"c":{"nav.home":"x"}}}}',
+}
+
+
+@pytest.mark.parametrize("label", list(EXISTING_TARGETS))
+def test_rewriting_an_existing_json_file_is_byte_identical(label, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    content = EXISTING_TARGETS[label]
+    data = content if isinstance(content, bytes) else content.encode("utf-8")
+    roots = []
+    for name in ("py", "js"):
+        root = json_scene(tmp_path, name, "flat")
+        (root / "de.json").write_bytes(data)
+        roots.append(root)
+    flags = ["--format", "json"]
+    assert run_cli("py", ["push", *flags], env_for(fake, roots[0])).code == 0
+    for key in ("nav\\.home", "nav\\.pricing", "cta\\.getStarted", "a..b", "x"):
+        fake.set_translation(PROJECT_ID, key, "de", "Neu é 😀 \u007f")
+    py, js = both(
+        ["pull", "--locale", "de", *flags],
+        env_for(fake, roots[0]),
+        env_for(fake, roots[1]),
+    )
+    same_result(py, js, [roots[0], fake], [roots[1], fake], label)
+    assert tree(roots[0]) == tree(roots[1]), label
+
+
+@pytest.mark.parametrize(
+    "label,content",
+    [
+        ("conflict markers", "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> b\n"),
+        ("top-level list", "[]"),
+        ("bom", '\ufeff{"a": {"message": "x"}}'),
+        ("invalid utf-8", b'{"a\xff": 1}'),
+        ("empty", ""),
+        ("duplicate key", '{"a": {"message": "x"}, "a": {"message": "y"}}'),
+        ("deep message", '{"a": {"message": {"b": 1}}}'),
+        ("crlf inside string", '{"a": "x\r\ny"}'),
+        ("not text", '{"a": 1, "b": null, "c": ["x"], "d": {"message": "ok"}}'),
+    ],
+)
+def test_reading_a_bad_docusaurus_source_file_reports_the_same_error(
+    label, content, tmp_path, servers
+):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    results = []
+    roots = []
+    for which in ("py", "js"):
+        root = docusaurus_scene(tmp_path, which)
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        (root / "i18n" / "en" / "docusaurus-theme-classic" / "navbar.json").write_bytes(data)
+        roots.append(root)
+        results.append(run_cli(which, ["push", "--dry-run"], env_for(fake, root)))
+    same_result(results[0], results[1], [roots[0]], [roots[1]], label)
+
+
+@pytest.mark.parametrize(
+    "label,content",
+    [
+        ("conflict markers", "<<<<<<< HEAD\n{}\n=======\n{}\n>>>>>>> b\n"),
+        ("top-level list", "[]"),
+        ("invalid utf-8", b'{"a\xff": 1}'),
+        ("bom", '\ufeff{"a": {"message": "x"}}'),
+        (
+            "existing description kept",
+            '{"homepage.title": {"message": "old", "description": "d", "z": [1, 2.50]}}',
+        ),
+    ],
+)
+def test_pulling_into_a_bad_docusaurus_target_reports_the_same_error(
+    label, content, tmp_path, servers
+):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.set_translation(PROJECT_ID, "homepage.title", "de", "Hallo é")
+    results, roots = [], []
+    for which in ("py", "js"):
+        root = docusaurus_scene(tmp_path, which)
+        (root / "i18n" / "de").mkdir(parents=True, exist_ok=True)
+        data = content if isinstance(content, bytes) else content.encode("utf-8")
+        (root / "i18n" / "de" / "code.json").write_bytes(data)
+        roots.append(root)
+        results.append(run_cli(which, ["pull", "--locale", "de"], env_for(fake, root)))
+    same_result(results[0], results[1], [roots[0], fake], [roots[1], fake], label)
+    assert tree(roots[0]) == tree(roots[1])
+
+
+# --- (b) the same push sends the same requests ------------------------------------------
+
+
+@pytest.mark.parametrize("kind,case,path", SCENES)
+@pytest.mark.parametrize(
+    "extra",
+    [[], ["--chunk-size", "3"], ["--include-theme"], ["--json"], ["--dry-run"]],
+    ids=lambda e: " ".join(e) or "plain",
+)
+def test_push_sends_identical_requests(kind, case, path, extra, tmp_path, servers, recorder):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+        s.add_job(PROJECT_ID, "sl")
+    py_root, flags = make_scene(kind, case, path, tmp_path, "py")
+    js_root, _ = make_scene(kind, case, path, tmp_path, "js")
+
+    recorder.raw.clear()
+    py = run_cli("py", ["push", *flags, *extra], env_for(py_server, py_root))
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", *flags, *extra], env_for(js_server, js_root))
+    js_bodies = list(recorder.raw)
+
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert [(m, p) for m, p, _ in py_server.request_log] == [
+        (m, p) for m, p, _ in js_server.request_log
+    ]
+    # the raw bytes, not only the parsed payload: separators, escapes and key order
+    assert py_bodies == js_bodies
+    assert [json.dumps(b) for _, _, b in py_server.request_log] == [
+        json.dumps(b) for _, _, b in js_server.request_log
+    ]
+    if "--dry-run" not in extra:
+        assert sorted(py_server.state.projects[PROJECT_ID].segments) == sorted(
+            js_server.state.projects[PROJECT_ID].segments
+        )
+        assert py_bodies, "nothing was pushed"
+
+
+def test_push_of_awkward_values_sends_identical_bytes(tmp_path, servers, recorder):
+    """Contexts, max_length, big numbers and escapes: the parts of a body JS could write differently."""
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+    roots = []
+    for name in ("py", "js"):
+        root = tmp_path / name
+        (root / "i18n" / "en").mkdir(parents=True)
+        (root / "i18n" / "en" / "code.json").write_text(
+            '{"a": {"message": "x", "description": 1e5, "max_length": 12345678901234567890},'
+            ' "b": {"message": "y", "description": [1.0, 2.50, -0.0, 1e400, 1E-7, 123456789012345678901234567890],'
+            ' "max_length": " 7 "},'
+            ' "c": {"message": "z", "description": {"k": "\\u00e9\\ud83d\\ude00", "n": null, "t": true}, "max_length": "1_0"},'
+            ' "d": {"message": "w", "description": 0, "max_length": 3.0},'
+            ' "e": {"message": "v", "description": "", "max_length": true},'
+            ' "f": {"message": "\\u0000\\u001f\\u007f\\u0080\\u2028 \\ud83d", "description": "\\/"}}',
+            encoding="utf-8",
+        )
+        roots.append(root)
+    recorder.raw.clear()
+    py = run_cli("py", ["push"], env_for(py_server, roots[0]))
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push"], env_for(js_server, roots[1]))
+    assert py.code == 0, py
+    same_result(py, js, [roots[0], py_server], [roots[1], js_server])
+    assert py_bodies == recorder.raw
+
+
+def test_archive_runs_send_identical_requests_and_reports(tmp_path, servers, recorder):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+        for key in ("gone.é", "gone.2", "gone.10", "theme.CodeBlock.copy", "homepage.title"):
+            s.set_translation(PROJECT_ID, key, "de", f"de:{key}")
+    py_root, _ = make_scene("docusaurus", None, None, tmp_path, "py")
+    js_root, _ = make_scene("docusaurus", None, None, tmp_path, "js")
+    for argv in (
+        ["push"],
+        ["push", "--json"],
+        ["push", "--archive-missing", "--dry-run"],
+        ["push", "--archive-missing", "--dry-run", "--json"],
+        ["push", "--archive-missing"],
+        ["push", "--archive-missing", "--json"],
+        ["push", "--archive-missing", "--force-archive", "--json"],
+    ):
+        recorder.raw.clear()
+        py = run_cli("py", argv, env_for(py_server, py_root))
+        py_bodies = list(recorder.raw)
+        recorder.raw.clear()
+        js = run_cli("js", argv, env_for(js_server, js_root))
+        same_result(py, js, [py_root, py_server], [js_root, js_server], " ".join(argv))
+        assert py_bodies == recorder.raw, argv
+    assert [(m, p, json.dumps(b)) for m, p, b in py_server.request_log] == [
+        (m, p, json.dumps(b)) for m, p, b in js_server.request_log
+    ]
+
+
+def test_archive_cap_and_skips_report_identically(tmp_path, servers):
+    for label, setup in {
+        "blocked": lambda s: [
+            s.set_translation(PROJECT_ID, f"gone.{i:02d}", "de", "x") for i in range(30)
+        ],
+        "old server": lambda s: setattr(s.state, "archive_supported", False),
+        "archive fails midway": lambda s: (
+            [s.set_translation(PROJECT_ID, f"gone.{i:04d}", "de", "x") for i in range(1500)],
+            setattr(s.state, "fail_archive_calls", {2}),
+        ),
+        "server archives extra": lambda s: (
+            s.set_translation(PROJECT_ID, "old.one", "de", "x"),
+            setattr(s.state, "archive_also", ["homepage.title"]),
+        ),
+    }.items():
+        results = []
+        for which in ("py", "js"):
+            server = servers()
+            server.add_job(PROJECT_ID, "de")
+            setup(server)
+            root, _ = make_scene(
+                "docusaurus", None, None, tmp_path, f"{which}-{label.replace(' ', '')}"
+            )
+            argv = ["push", "--archive-missing", "--json"]
+            results.append((run_cli(which, argv, env_for(server, root)), root, server))
+        (a, ra, sa), (b, rb, sb) = results
+        same_result(a, b, [ra, sa], [rb, sb], label)
+        assert [(m, p, json.dumps(x)) for m, p, x in sa.request_log] == [
+            (m, p, json.dumps(x)) for m, p, x in sb.request_log
+        ], label
+
+
+# --- (c) state written by one CLI is read by the other ---------------------------------
+
+
+@pytest.mark.parametrize("first,second", [("py", "js"), ("js", "py")])
+def test_a_state_file_written_by_one_cli_is_read_by_the_other(first, second, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.add_job(PROJECT_ID, "sl")
+    root, flags = make_scene("docusaurus", None, None, tmp_path, "repo")
+    env = env_for(fake, root)
+    assert run_cli(first, ["push"], env).code == 0
+    seed_translations(fake, "de")
+    seed_translations(fake, "sl", salt=2)
+    a = run_cli(first, ["pull", "--locale", "de", "--locale", "sl"], env)
+    assert a.code == 0, a
+    state_bytes = (root / ".taia-strings" / "state.json").read_bytes()
+    before = len(fake.request_log)
+    # the other CLI sees the cursors: it asks for a delta and finds nothing new
+    b = run_cli(second, ["pull", "--locale", "de", "--locale", "sl", "--json"], env)
+    assert b.code == 0, b
+    assert b.json()["de"]["unchanged"] is True and b.json()["sl"]["unchanged"] is True
+    sent = [p for _, p, _ in fake.request_log[before:]]
+    assert all("since_version=" in p for p in sent), sent
+    assert (root / ".taia-strings" / "state.json").read_bytes() == state_bytes
+    # and `status` agrees
+    s_py, s_js = both(["status", "--locale", "de", "--locale", "sl", "--json"], env, env)
+    same_result(s_py, s_js, [root], [root])
+    assert s_py.json()["locales"][0]["cursor"] is not None
+
+
+@pytest.mark.parametrize("first,second", [("py", "js"), ("js", "py")])
+def test_a_second_push_by_the_other_cli_changes_and_archives_nothing(
+    first, second, tmp_path, servers
+):
+    """The key-divergence guard: both CLIs must compute the same server keys."""
+    for kind, case, path in [("docusaurus", None, None), *[("json", c, p) for c, p in JSON_CASES]]:
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root, flags = make_scene(kind, case, path, tmp_path, f"{first}-{kind}-{case}")
+        env = env_for(fake, root)
+        one = run_cli(first, ["push", *flags, "--json"], env)
+        assert one.code == 0, one
+        keys = sorted(fake.state.projects[PROJECT_ID].segments)
+        fake.request_log.clear()
+        two = run_cli(second, ["push", *flags, "--archive-missing", "--json"], env)
+        assert two.code == 0, two
+        payload = two.json()
+        label = f"{first}->{second} {kind} {case}"
+        assert payload["created"] == 0, label
+        assert payload["updated"] == one.json()["created"], label
+        assert payload["missing_keys"] == [], label
+        assert payload["archived"] == 0, label
+        assert sorted(fake.state.projects[PROJECT_ID].segments) == keys, label
+        assert not any(p.endswith("/keys/archive") for _, p, _ in fake.request_log), label
+        assert not any(s.archived for s in fake.state.projects[PROJECT_ID].segments.values())
+
+
+# --- (e) the two TOML readers -----------------------------------------------------------
+
+TOML_OK = {
+    "empty": "",
+    "basic": 'project_id = "p"\napi_key = "k"\nbase_url = "https://x.example"\nlocales = ["sl", "de"]\n',
+    "comments": '# c\nproject_id = "p" # t\n\n   # indented\nlocales = [ # c\n "sl", # one\n "de",\n]\n',
+    "locale map table": 'project_id = "p"\n[locale_map]\n"pt-BR" = "pt"\npt-PT = \'pt\'\n',
+    "locale map inline": 'locale_map = { "pt-BR" = "pt", de = "de" }\n',
+    "dotted": 'locale_map.pt-BR = "pt"\nlocale_map."pt-PT" = "pt"\n',
+    "escapes": 'project_id = "a\\tb\\u00e9\\U0001F600\\"\\\\"\n',
+    "literal": "path = 'C:\\x\\{locale}.json'\nformat = 'json'\n",
+    "bools and ints": "include_theme = true\narchive_missing = false\nx = 1_000\ny = -5\nz = +7\n",
+    "crlf": 'project_id = "p"\r\nlocales = ["a"]\r\n',
+    "quoted keys": '"project_id" = "p"\n\'format\' = "json"\n',
+    "unicode": 'project_id = "Žiga é 😀"\nlocales = ["日本語"]\n',
+    "tables and extras": 'project_id = "p"\n[other]\nx = 1\n[other.sub]\ny = [1, "a", [2.5], {z = 1}]\n',
+    "floats": "f = 1.5\ng = 1e3\nh = -2.5E-3\ni = 1_0.0_1\n",
+    "sub-table under a dotted key": '[fruit]\napple.color = "red"\n[fruit.apple.texture]\nsmooth = true\n',
+    "dotted key into an implicit table": "[a.b.c]\nx = 1\n[a]\nb.d = 1\n",
+    "header under a dotted key": "a.b.c = 1\n[a.x]\ny = 2\n",
+    "dotted keys inside an inline table": "a = {b.c = 1, b.d = 2, e = {f = 1}}\n",
+    "bad include_theme": 'include_theme = "yes"\n',
+    "bad archive_missing": "archive_missing = 1\n",
+    "bad format": "format = 5\n",
+    "bad path": "path = [1]\n",
+    "bad source_path": "source_path = 1.5\n",
+    "empty strings": 'project_id = ""\napi_key = ""\n',
+    "source": 'source_locale = "sl"\nsource_path = "x.pot"\npath = "a/{locale}.po"\nformat = "po"\n',
+}
+TOML_BAD = {
+    "missing value": "a = \n",
+    "unterminated string": 'a = "x\n',
+    "duplicate key": "a = 1\na = 2\n",
+    "two on a line": "a = 1 b = 2\n",
+    "table twice": "[t]\n[t]\n",
+    "unterminated array": "a = [1,\n",
+    "bare word": "x\n",
+    "leading zero": "a = 01\n",
+    "double underscore": "a = 1__0\n",
+    "dot number": "a = .5\n",
+    "trailing dot": "a = 1.\n",
+    "two strings": 'a = "x" "y"\n',
+    "inline trailing comma": "a = {x = 1,}\n",
+    "dotted then plain": "a.b = 1\na = 2\n",
+    "table over key": "a = 1\n[a]\n",
+    "dotted then header": "a.b = 1\n[a]\n",
+    "bad escape": 'a = "\\q"\n',
+    "control char": 'a = "\x01"\n',
+    "bom": "\ufeffa = 1\n",
+    "tru": "a = tru\n",
+    "upper bool": "a = TRUE\n",
+    "unclosed header": "[a\nb = 1\n",
+    "empty key": " = 1\n",
+    "lone CR": "a = 1\rb = 2\n",
+    "unicode escape bad": 'a = "\\ud800"\n',
+    "dotted key redefines a header table": "[a.b]\nx = 1\n[a]\nb.y = 2\n",
+    "header on a dotted key's table": "[a]\nb.c = 1\n[a.b]\n",
+    "dotted key into an inline table": "a = {b = 1}\na.c = 2\n",
+    "header into an inline table": "a = {b = {c = 1}}\n[a.b]\n",
+    "dotted key through an array": "a = [1]\na.b = 2\n",
+    "inline duplicate": "a = {b = 1, b = 2}\n",
+    "inline dotted into frozen": "a = {b = {c = 1}, b.d = 2}\n",
+    "unicode escape short": 'a = "\\u12"\n',
+}
+TOML_JS_REFUSES = {  # valid TOML that the subset reader declines: it must error, not misread
+    "multi-line string": 'a = """x\ny"""\n',
+    "multi-line literal": "a = '''x'''\n",
+    "hex": "a = 0x1F\n",
+    "octal": "a = 0o17\n",
+    "binary": "a = 0b11\n",
+    "inf": "a = inf\n",
+    "nan": "a = nan\n",
+    "date": "a = 1979-05-27\n",
+    "datetime": "a = 1979-05-27T07:32:00Z\n",
+    "time": "a = 07:32:00\n",
+    "array of tables": "[[t]]\nx = 1\n",
+}
+
+TOML_PY = r"""
+import json, sys, tomllib
+cases = json.load(open(sys.argv[1], encoding="utf-8"))
+def norm(v):
+    if isinstance(v, bool): return ["b", v]
+    if isinstance(v, int): return ["i", str(v)]
+    if isinstance(v, float): return ["f", repr(v)]
+    if isinstance(v, str): return ["s", v]
+    if isinstance(v, list): return ["l", [norm(x) for x in v]]
+    if isinstance(v, dict): return ["d", [[k, norm(x)] for k, x in v.items()]]
+    return ["?", str(type(v))]
+out = []
+for text in cases:
+    try: out.append({"ok": norm(tomllib.loads(text))})
+    except Exception as e: out.append({"err": type(e).__name__})
+print(json.dumps(out))
+"""
+
+TOML_JS = """
+import fs from 'node:fs';
+const { parseToml } = await import(process.env.JS_SRC + '/toml.js');
+const { Raw } = await import(process.env.JS_SRC + '/pyjson.js');
+const { floatRepr } = await import(process.env.JS_SRC + '/pyjson.js');
+const cases = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+const norm = (v) => {
+  if (typeof v === 'boolean') return ['b', v];
+  if (typeof v === 'number' || typeof v === 'bigint') return ['i', String(v)];
+  if (v instanceof Raw) return ['f', floatRepr(Number(v.text))];
+  if (typeof v === 'string') return ['s', v];
+  if (Array.isArray(v)) return ['l', v.map(norm)];
+  if (v instanceof Map) return ['d', [...v].map(([k, x]) => [k, norm(x)])];
+  return ['?'];
+};
+const out = cases.map((text) => {
+  try { return { ok: norm(parseToml(text, 'f.toml')) }; } catch (e) { return { err: e.name, msg: e.message }; }
+});
+console.log(JSON.stringify(out));
+"""
+
+
+def _toml_both(cases: list[str], tmp_path: Path):
+    f = tmp_path / "cases.json"
+    f.write_text(json.dumps(cases), encoding="utf-8")
+    py = subprocess.run(
+        [sys.executable, "-I", "-c", TOML_PY, str(f)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert py.returncode == 0, py.stderr
+    js = subprocess.run(
+        [NODE, "--input-type=module", "-e", TOML_JS, str(f)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "JS_SRC": (ROOT / "js" / "src").as_uri()},
+    )
+    assert js.returncode == 0, js.stderr
+    return json.loads(py.stdout), json.loads(js.stdout)
+
+
+def test_toml_readers_agree_on_the_config_subset_and_error_together(tmp_path):
+    names = [*TOML_OK, *TOML_BAD, *TOML_JS_REFUSES]
+    texts = [*TOML_OK.values(), *TOML_BAD.values(), *TOML_JS_REFUSES.values()]
+    py, js = _toml_both(texts, tmp_path)
+    for name, p, j in zip(names, py, js, strict=True):
+        if name in TOML_OK:
+            assert p == j, f"{name}: python {p} js {j}"
+            assert "ok" in p
+        elif name in TOML_BAD:
+            assert "err" in p, f"{name}: Python accepted it"
+            assert "err" in j, f"{name}: JS accepted what Python rejects: {j}"
+            assert j["err"] == "ConfigError" and "f.toml: line " in j["msg"], j
+        else:
+            assert "ok" in p, f"{name}: Python rejected it"
+            assert (
+                j["err"] == "ConfigError" and "not supported by the JavaScript CLI" in j["msg"]
+            ), f"{name}: {j}"
+
+
+FRAGMENTS = [
+    'a = "x"',
+    "b = 1",
+    "c = true",
+    "d = [1, 2]",
+    "e = {x = 1}",
+    "[t]",
+    "[t.u]",
+    "[a]",
+    "a.b = 1",
+    "a = 1",
+    "# comment",
+    "",
+    " ",
+    "f = 'lit'",
+    'g = "é"',
+    "h = 1.5",
+    "i = [",
+    "]",
+    "j = ]",
+    "k = {",
+    "}",
+    ",",
+    "a = ",
+    '"q" = 1',
+    "x.y.z = 2",
+    "[[w]]",
+    "l = 0x1",
+    'm = """',
+    "n = 1979-01-01",
+    "o = -0",
+    "p = +1",
+    "q = 1_0",
+    "r = 1e3",
+    "s = nan",
+    "t = [1,\n2]",
+    'u = "\\u00e9"',
+    'v = "\\n"',
+    "[ t ]",
+    "[t]\n[t]",
+    "a = 1\na = 2",
+    "z = '",
+    'y = "',
+    "key with space = 1",
+    "= 1",
+    "a == 1",
+]
+
+
+def test_toml_readers_agree_on_random_documents(tmp_path):
+    rng = random.Random(20261030)
+    texts = [
+        rng.choice(["\n", "\r\n"]).join(rng.choice(FRAGMENTS) for _ in range(rng.randint(1, 5)))
+        for _ in range(1500)
+    ]
+    py, js = _toml_both(texts, tmp_path)
+    accepted = 0
+    for text, p, j in zip(texts, py, js, strict=True):
+        if "ok" in j:
+            accepted += 1
+            assert p == j, f"{text!r}: python {p} js {j}"  # same reading
+        if "err" in p:
+            assert "err" in j, f"JS accepted {text!r} that Python rejects: {j}"
+    assert accepted > 100, "the corpus never exercised the success path"
+
+
+@pytest.mark.parametrize("name", list(TOML_OK))
+def test_both_clis_resolve_the_same_config(name, tmp_path):
+    """The whole of resolve_config, through `status --json` run from a directory holding the TOML."""
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "taia-strings.toml").write_bytes(TOML_OK[name].encode("utf-8"))
+    env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path / "empty")}
+    py, js = both(["status", "--json", "--locale", "sl"], env, cwd_py=cwd, cwd_js=cwd)
+    same_result(py, js, [tmp_path], [tmp_path], name)
+    # and without a project or key in the environment, to reach the toml-only branches
+    py2, js2 = both(
+        ["status", "--json"], {"TAIA_STRINGS_DIR": str(tmp_path / "empty")}, cwd_py=cwd, cwd_js=cwd
+    )
+    same_result(py2, js2, [tmp_path], [tmp_path], name + " (no env)")
+
+
+@pytest.mark.parametrize("name", list(TOML_BAD) + list(TOML_JS_REFUSES))
+def test_a_malformed_or_unsupported_toml_fails_both_clis(name, tmp_path):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    text = TOML_BAD.get(name) or TOML_JS_REFUSES[name]
+    (cwd / "taia-strings.toml").write_bytes(text.encode("utf-8"))
+    env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path)}
+    js = run_cli("js", ["status", "--locale", "sl"], env, cwd)
+    if name in TOML_BAD:
+        py = run_cli("py", ["status", "--locale", "sl"], env, cwd)
+        assert py.code != 0
+        assert js.code == 1  # a ConfigError naming the file and line (Python exits 4: unexpected)
+    else:
+        assert js.code == 1
+    assert js.err.startswith("error: taia-strings.toml: line ")
+
+
+# --- argparse: help, version, usage errors ---------------------------------------------
+
+
+ARGVS = [
+    [],
+    ["--help"],
+    ["-h"],
+    ["--version"],
+    ["--ver"],
+    ["push", "--help"],
+    ["pull", "-h"],
+    ["status", "--help"],
+    ["translate", "--help"],
+    ["bogus"],
+    ["push", "--chunk-size", "x"],
+    ["push", "--chunk-size"],
+    ["push", "--chunk-size", " 7 ", "--dry-run", "--help"],
+    ["push", "--api-key", "--json"],
+    ["push", "--a"],
+    ["push", "--arch"],
+    ["push", "--no"],
+    ["push", "--dry-run=1"],
+    ["push", "--bogus"],
+    ["push", "--bogus", "value", "--json"],
+    ["pull", "stray"],
+    ["pull", "--p"],
+    ["pull", "--pre"],
+    ["pull", "--locale"],
+    ["status", "-hx"],
+    ["status", "--help=x"],
+    ["--bogus", "push"],
+    ["--bogus"],
+    ["-x"],
+    ["push", "-5"],
+    ["push", "--chunk-size", "-5"],
+    ["push", "--chunk-size=-5"],
+    ["push", "--chunk-size", "1_0", "--dry-run"],
+    ["push", "--chunk-size=+3", "--dry-run"],
+    ["push", "--", "--json"],
+    ["push", "--he", "--a"],
+    ["push", "--a", "--he"],
+    ["push", ""],
+    ["push", "--api-key="],
+    ["push", "--format", "xml"],
+    ["push", "--format", "po"],
+    ["push", "--format", "json", "--path", ""],
+    ["push", "--format", "json", "--path", "x.json"],
+    ["pull"],
+    ["status"],
+    ["push", "--source-locale", "zz"],
+    ["push", "--force-archive", "--no-archive-missing", "--dry-run"],
+]
+
+
+@pytest.mark.parametrize("argv", ARGVS, ids=lambda a: " ".join(a) or "no args")
+def test_argument_handling_matches_argparse(argv, tmp_path):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path / "none")}
+    py, js = both(argv, env, cwd_py=cwd, cwd_js=cwd)
+    if argv[:1] == ["push"] and "po" in argv:
+        # the one deliberate difference: the formats the JavaScript CLI does not do yet
+        assert js.code == 1 and "not supported by the JavaScript CLI yet" in js.err
+        return
+    same_result(py, js, [tmp_path], [tmp_path], " ".join(argv))
+
+
+def test_missing_credentials_report_identically(tmp_path):
+    for env in ({}, {"TAIA_API_KEY": "k"}, {"TAIA_PROJECT_ID": "p"}):
+        py, js = both(["status", "--locale", "sl"], env, cwd_py=tmp_path, cwd_js=tmp_path)
+        same_result(py, js, [tmp_path], [tmp_path])
+        assert py.code == 1
+
+
+def test_translate_is_refused_by_the_js_cli_only(tmp_path):
+    js = run_cli("js", ["translate"], {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p"}, tmp_path)
+    assert js.code == 1 and "use the Python CLI" in js.err and js.out == ""
+
+
+def test_the_http_error_paths_report_identically(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    results = []
+    for which in ("py", "js"):
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        env = env_for(fake, root)
+        results.append(
+            [
+                (root, run_cli(which, ["pull", "--locale", "sl", "--locale", "de"], env)),
+                (root, run_cli(which, ["pull", "--locale", "de"], {**env, "TAIA_API_KEY": "nope"})),
+                (root, run_cli(which, ["push"], {**env, "TAIA_PROJECT_ID": "other"})),
+                (
+                    root,
+                    run_cli(which, ["push"], {**env, "TAIA_BASE_URL": fake.base_url + "/nowhere"}),
+                ),
+            ]
+        )
+    for (ra, a), (rb, b) in zip(*results, strict=True):
+        same_result(a, b, [ra, fake], [rb, fake])
+
+
+# --- the JSON layer against the live interpreter -----------------------------------------
+
+JSON_ATOMS = [
+    "null",
+    "true",
+    "false",
+    "1",
+    "-0",
+    "0",
+    "01",
+    "1.5",
+    "1e5",
+    "1E+5",
+    "-1.25e-7",
+    "1.",
+    ".5",
+    "-",
+    "NaN",
+    "Infinity",
+    "-Infinity",
+    '"a"',
+    '"é"',
+    '"\\u00e9"',
+    '"\\ud83d\\ude00"',
+    '"\\ud800"',
+    '"\\udc00x"',
+    '"\\x"',
+    '"\\u12"',
+    '"\\u12g4"',
+    '"a\nb"',
+    '"a\tb"',
+    '"abc',
+    '"\\',
+    "{}",
+    "[]",
+    '{"a":1}',
+    '{"a":1,"a":2}',
+    '{"b":1,"2":2,"1":3}',
+    "[1,2,3]",
+    "[1,]",
+    '{"a":1,}',
+    '{"a" 1}',
+    '{"a":}',
+    "{a:1}",
+    "[1 2]",
+    '{"a":1 "b":2}',
+    "  ",
+    "",
+    "x",
+    "nul",
+    "tru",
+    '"\x7f"',
+    '"\u2028"',
+    '"\\/"',
+    '"\\b\\f\\n\\r\\t"',
+    "12345678901234567890",
+    "1e400",
+    "-1e400",
+    "0.1",
+    "123456789.123456789",
+    "[[[[1]]]]",
+    '{"a":{"b":{"c":[]}}}',
+    '{"":1}',
+    '["😀"]',
+    "\ufeff{}",
+    '{"a":1}x',
+    "[1]]",
+    "1e22",
+    "1e16",
+    "1e15",
+    "0.0001",
+    "0.00001",
+    "5e-324",
+    "1.7976931348623157e308",
+    "123456789012345.6",
+    "0.1e1",
+    "100.0",
+    "-0.0",
+    "4.35",
+    "2.5e-5",
+]
+
+
+def test_the_json_reader_and_writer_match_cpython(tmp_path):
+    rng = random.Random(7)
+    docs = list(JSON_ATOMS)
+    for _ in range(600):
+        parts = [rng.choice(JSON_ATOMS) for _ in range(rng.choice([2, 3]))]
+        kind = rng.random()
+        if kind < 0.3:
+            docs.append("[" + ",".join(parts) + "]")
+        elif kind < 0.6:
+            docs.append("{" + ",".join(f'"k{i}":{p}' for i, p in enumerate(parts)) + "}")
+        elif kind < 0.8:
+            docs.append(" ".join(parts))
+        else:
+            docs.append('{"x": ' + parts[0] + rng.choice(["", ",", "}", " }", "  ,"]) + parts[1])
+    expected = []
+    for d in docs:
+        r: dict = {}
+        try:
+            v = json.loads(d)
+            r["ascii"] = json.dumps(v)
+            r["indent"] = json.dumps(v, indent=2, ensure_ascii=False)
+            r["sorted"] = json.dumps(v, indent=2, sort_keys=True)
+            r["tab"] = json.dumps(v, indent="\t", ensure_ascii=False)
+            try:
+                r["indent"].encode("utf-8")
+            except UnicodeEncodeError:
+                r["lone"] = True
+        except json.JSONDecodeError as e:
+            r["err"] = str(e)
+        expected.append(r)
+    f = tmp_path / "docs.json"
+    f.write_text(json.dumps(docs, ensure_ascii=True), encoding="utf-8")
+    js_code = """
+import fs from 'node:fs';
+const { loads, dumps } = await import(process.env.JS_SRC + '/pyjson.js');
+const docs = JSON.parse(fs.readFileSync(process.argv[1], 'utf-8'));
+const out = docs.map((d) => {
+  try {
+    const v = loads(d);
+    return { ascii: dumps(v), indent: dumps(v, { indent: 2, ensureAscii: false }),
+             sorted: dumps(v, { indent: 2, sortKeys: true }), tab: dumps(v, { indent: '\\t', ensureAscii: false }) };
+  } catch (e) { return { err: e.message }; }
+});
+console.log(JSON.stringify(out));
+"""
+    js = subprocess.run(
+        [NODE, "--input-type=module", "-e", js_code, str(f)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env={**os.environ, "JS_SRC": (ROOT / "js" / "src").as_uri()},
+    )
+    assert js.returncode == 0, js.stderr
+    got = json.loads(js.stdout)
+    bad = []
+    for d, e, g in zip(docs, expected, got, strict=True):
+        e = {k: v for k, v in e.items() if k != "lone"}
+        if e != g:
+            bad.append((d, e, g))
+    assert not bad, f"{len(bad)} documents differ, first: {bad[0]}"
+
+
+# --- release hygiene --------------------------------------------------------------------
+
+
+def test_the_two_packages_have_the_same_version():
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    py_version = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+    pkg = json.loads((ROOT / "js" / "package.json").read_text(encoding="utf-8"))
+    assert pkg["version"] == py_version
+    assert run_cli("js", ["--version"], {}).out == f"taia-strings {py_version}\n"
+    assert pkg["name"] == "taia-strings" and pkg["type"] == "module"
+    assert "dependencies" not in pkg and "devDependencies" not in pkg
+    assert pkg["bin"] == {"taia-strings": "bin/taia-strings.js"}
+
+
+# --- failures before a response, redirects, symlinks ------------------------------------
+
+
+def test_a_failure_before_any_response_is_exit_2_in_both(tmp_path, servers):
+    """https:// against the plain-HTTP fake server: a TLS failure, not an HTTP one."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    for argv in (["push"], ["pull", "--locale", "de", "--locale", "sl"], ["pull", "--locale", "de", "--json"]):
+        results = []
+        for which in ("py", "js"):
+            root, _ = make_scene("docusaurus", None, None, tmp_path, f"{which}-{len(argv)}-{argv[-1]}")
+            env = {**env_for(fake, root), "TAIA_BASE_URL": fake.base_url.replace("http:", "https:")}
+            results.append((run_cli(which, argv, env), root))
+        (py, rp), (js, rj) = results
+        assert py.code == js.code == 2, (py, js)
+        assert js.err.count("failed: ") + js.out.count("failed: ") >= 1
+        if argv[0] == "pull":
+            # every locale is reported, not just the first
+            assert js.out.count("failed: ") == py.out.count("failed: ") >= 1
+            assert "locale(s) failed" in js.err and "locale(s) failed" in py.err
+
+
+class _Redirector(http.server.BaseHTTPRequestHandler):
+    status = 302
+    hits: list
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def _go(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(n)
+        type(self).hits.append((self.command, self.path, self.headers.get("Content-Type")))
+        if self.path.startswith("/final"):
+            body = b'{"translations": {}, "translation_version": 3, "keys": [], "created": 0}'
+            self.send_response(200)
+        else:
+            body = b""
+            self.send_response(self.status)
+            self.send_header("Location", "/final")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _go
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirects_are_followed_or_refused_exactly_as_urllib_does(status, tmp_path):
+    outcomes = {}
+    for which in ("py", "js"):
+        handler = type("H", (_Redirector,), {"status": status, "hits": []})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            root, _ = make_scene("docusaurus", None, None, tmp_path, f"{which}-{status}")
+            env = {
+                "TAIA_API_KEY": API_KEY, "TAIA_PROJECT_ID": PROJECT_ID,
+                "TAIA_BASE_URL": url, "TAIA_STRINGS_DIR": str(root),
+            }
+            runs = [
+                run_cli(which, ["pull", "--locale", "de", "--json"], env),
+                run_cli(which, ["push", "--json"], env),
+            ]
+            outcomes[which] = (
+                [(r.code, r.out.replace(url, "<URL>"), r.err.replace(url, "<URL>").replace(str(root), "<DIR>")) for r in runs],
+                list(handler.hits),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+    assert outcomes["py"] == outcomes["js"]
+    assert outcomes["js"][1], "no request reached the server"
+    if status in (307, 308):
+        assert f"failed ({status}): " in outcomes["js"][0][1][2]  # the POST is refused
+
+
+def test_a_symlink_that_leaves_the_locale_folder_is_refused_alike(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    for key, text in {
+        "dangling/x.json#k": "boom",
+        "outside/y.json#k": "boom",
+        "inside/z.json#k": "ok",
+        "homepage.title": "Hallo",
+    }.items():
+        fake.set_translation(PROJECT_ID, key, "de", text)
+    results = []
+    for which in ("py", "js"):
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        de = root / "i18n" / "de"
+        de.mkdir(parents=True, exist_ok=True)
+        (de / "dangling").symlink_to(tmp_path / f"{which}-missing" / "dir")
+        (tmp_path / f"{which}-elsewhere").mkdir()
+        (de / "outside").symlink_to(tmp_path / f"{which}-elsewhere")
+        (de / "real").mkdir()
+        (de / "inside").symlink_to("real")
+        results.append((run_cli(which, ["pull", "--locale", "de"], env_for(fake, root)), root))
+    (py, rp), (js, rj) = results
+    same_result(py, js, [rp, fake, tmp_path], [rj, fake, tmp_path])
+    assert "ignored 2 key(s)" in js.err
+    assert tree(rp) == tree(rj)
+    assert not (tmp_path / "js-missing").exists() and not list((tmp_path / "js-elsewhere").iterdir())
+
+
+def test_a_repo_under_a_symlinked_directory_with_a_link_back_through_it_works_in_both(tmp_path, servers):
+    """`work -> real`, the repo reached through `work`, and `i18n/fr` an absolute link back
+    through `work` (macOS /tmp is such a link). Meeting `work` twice is not a loop."""
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "fr")
+        fake.set_translation(PROJECT_ID, "homepage.title", "fr", "Bonjour")
+        fake.set_translation(PROJECT_ID, "docusaurus-theme-classic/navbar.json#title", "fr", "Volta Air FR")
+        d = tmp_path / f"{which}-D"
+        real = d / "real"
+        real.mkdir(parents=True)
+        make_scene("docusaurus", None, None, real, "repo")
+        (d / "work").symlink_to(real)
+        root = d / "work" / "repo"
+        (root / "shared" / "fr").mkdir(parents=True)
+        (root / "i18n" / "fr").symlink_to(root / "shared" / "fr")
+        env = env_for(fake, root)
+        pulled = run_cli(which, ["pull", "--locale", "fr"], env)
+        pushed = run_cli(which, ["push"], env)
+        results.append((pulled, pushed, root, fake))
+    (pp, ps, rp, fp), (jp, js, rj, fj) = results
+    assert pp.code == 0 and ps.code == 0, (pp, ps)
+    same_result(pp, jp, [rp, fp, tmp_path], [rj, fj, tmp_path], "pull")
+    same_result(ps, js, [rp, fp, tmp_path], [rj, fj, tmp_path], "push")
+    assert (rp / "shared" / "fr" / "code.json").is_file()
+    assert tree(rp) == tree(rj)
+
+
+def test_a_loop_that_resolves_to_two_leading_slashes_is_outside_the_locale_in_both(tmp_path, servers):
+    """normpath keeps exactly two leading slashes, so a walk stopped at a loop can come back
+    as `//...`, which is not inside `/.../i18n/de`: the key is ignored, not written."""
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        fake.set_translation(PROJECT_ID, "sub/x.json#k", "de", "boom")
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        de = root / "i18n" / "de"
+        # Three slashes on purpose ("//" plus the leading "/" of the absolute path): what is
+        # left after the loop stop is then "//...", and the result keeps both. With two it
+        # would resolve inside the locale and test nothing about "//".
+        (de / "sub").symlink_to(str(de / "sub") + "//" + str(de / "y"))
+        results.append((run_cli(which, ["pull", "--locale", "de"], env_for(fake, root)), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    assert py.code == 0, py
+    same_result(py, js, [rp, fp, tmp_path], [rj, fj, tmp_path])
+    assert "ignored 1 key(s)" in js.err
+    assert tree(rp) == tree(rj)
+
+
+class _Limits(http.server.BaseHTTPRequestHandler):
+    """Redirect behaviour for urllib's limits: mode "chain" (n redirects, then 200), "loop"
+    (every request redirected to itself), "uri" (the URI header instead of Location), or a
+    fixed Location."""
+
+    mode = "chain"
+    n = 10
+    location = ""
+    body = b""
+    hits: list
+
+    def log_message(self, *a):
+        pass
+
+    def _go(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(length)
+        type(self).hits.append((self.command, self.path))
+        cls = type(self)
+        redirect = None
+        if cls.mode == "chain":
+            m = re.fullmatch(r"/c/(\d+)", self.path)
+            k = int(m.group(1)) + 1 if m else 0
+            if k < cls.n:
+                redirect = ("Location", f"/c/{k}")
+        elif cls.mode == "loop":
+            redirect = ("Location", self.path)
+        elif cls.mode == "uri":
+            if self.path != "/final":
+                redirect = ("URI", "/final")
+        else:
+            redirect = ("Location", cls.location)
+        if redirect:
+            body = cls.body
+            self.send_response(302)
+            self.send_header(*redirect)
+        else:
+            body = b'{"translations": {}, "translation_version": 3, "keys": [], "created": 0}'
+            self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    do_GET = do_POST = _go
+
+
+@pytest.mark.parametrize(
+    "label,attrs",
+    [
+        ("ten redirects succeed", {"mode": "chain", "n": 10}),
+        ("the eleventh fails", {"mode": "chain", "n": 11}),
+        ("a same-URL loop makes five requests", {"mode": "loop"}),
+        ("a loop whose 3xx body is a JSON error", {"mode": "loop", "body": b'{"error": "moved", "n": 1}'}),
+        ("a loop whose 3xx body is not JSON", {"mode": "loop", "body": b"<html>moved</html>"}),
+        ("a scheme urllib refuses", {"mode": "fixed", "location": "gopher://h/x"}),
+        ("a tab inside the scheme", {"mode": "fixed", "location": 'da\tta:application/json,{"keys":[]}'}),
+        ("a refused scheme with a port no URL parser accepts", {"mode": "fixed", "location": "gopher://h:99999/x"}),
+        ("the URI header", {"mode": "uri"}),
+    ],
+)
+def test_redirect_limits_match_urllib(label, attrs, tmp_path):
+    outcomes = {}
+    for which in ("py", "js"):
+        handler = type("H", (_Limits,), {"hits": [], **attrs})
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{server.server_address[1]}"
+            root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+            env = {
+                "TAIA_API_KEY": API_KEY,
+                "TAIA_PROJECT_ID": PROJECT_ID,
+                "TAIA_BASE_URL": url,
+                "TAIA_STRINGS_DIR": str(root),
+            }
+            runs = [
+                run_cli(which, ["pull", "--locale", "de", "--json"], env),
+                run_cli(which, ["push", "--json"], env),
+            ]
+            outcomes[which] = (
+                [
+                    (r.code, r.out.replace(url, "<URL>"), r.err.replace(url, "<URL>").replace(str(root), "<DIR>"))
+                    for r in runs
+                ],
+                list(handler.hits),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+    assert outcomes["py"] == outcomes["js"], label
+    if attrs["mode"] == "loop":
+        assert len([h for h in outcomes["js"][1] if h[0] == "GET"]) >= 5
+
+
+@pytest.mark.parametrize("shape", ["self-loop", "two-cycle", "locale-folder"])
+def test_a_symlink_loop_fails_the_locale_before_anything_is_written_in_both(shape, tmp_path, servers):
+    fake = servers()
+    for lang in ("de", "sl"):
+        fake.add_job(PROJECT_ID, lang)
+        fake.set_translation(PROJECT_ID, "homepage.title", lang, f"Hallo {lang}")
+    fake.set_translation(PROJECT_ID, "loop/x.json#k", "de", "boom")
+    results = []
+    for which in ("py", "js"):
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        de = root / "i18n" / "de"
+        if shape == "locale-folder":  # the target loops and so does the base: Python names the target
+            shutil.rmtree(de, ignore_errors=True)
+            de.symlink_to("de")
+        elif shape == "self-loop":
+            de.mkdir(parents=True, exist_ok=True)
+            (de / "loop").symlink_to("loop")
+        else:
+            de.mkdir(parents=True, exist_ok=True)
+            (de / "loop").symlink_to("other")
+            (de / "other").symlink_to("loop")
+        before = tree(root)
+        res = run_cli(which, ["pull", "--locale", "de", "--locale", "sl", "--json"], env_for(fake, root))
+        results.append((res, root, before))
+    (py, rp, bp), (js, rj, bj) = results
+    assert py.code == js.code == 2, (py, js)
+    same_result(py, js, [rp, fake], [rj, fake])
+    assert js.json()["de"]["error"].startswith("RuntimeError: Symlink loop from ")
+    # nothing of the looping locale was written; only the other locale and the state changed
+    changed = {k for k in tree(rj) if tree(rj)[k] != bj.get(k)}
+    assert not any(k.startswith("i18n/de/") for k in changed), changed
+    assert tree(rp) == tree(rj)

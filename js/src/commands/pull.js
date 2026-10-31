@@ -1,0 +1,198 @@
+// `taia-strings pull`: fetch approved (or, with `--preview`, all) translations
+// (port of taia_strings/commands/pull.py).
+//
+// Each locale is resolved and fetched independently. One locale erroring (a 404
+// because its job does not exist yet, a corrupt local file, or any other failure)
+// must not stop the others and must not touch that locale's own cursor either, so a
+// retry starts from the last version that was actually written to disk.
+
+import { TaiaClient } from '../api.js';
+import { ApiError, ConfigError } from '../errors.js';
+import { eprint, print } from '../io.js';
+import { dumps } from '../pyjson.js';
+import { excName, excText, pyRepr, sortedCp, truthy } from '../pyutil.js';
+import { StateStore } from '../state.js';
+
+const STATUS_PREVIEW = 'all'; // NEVER "draft", or every approved string vanishes from preview
+const STATUS_DEFAULT = 'approved';
+// The --preview warning names this many keys and counts the rest.
+const PREVIEW_KEYS_SHOWN = 20;
+
+/**
+ * @param {object} args parsed arguments
+ * @param {import('../config.js').Config} config
+ * @param {import('../formats/index.js').Format} fmt
+ */
+export async function run(args, config, fmt) {
+  const locales = args.locale && args.locale.length ? args.locale : config.locales;
+  if (!locales.length) {
+    throw new ConfigError('No locales to pull: pass --locale or set `locales` in taia-strings.toml');
+  }
+
+  const status = args.preview ? STATUS_PREVIEW : STATUS_DEFAULT;
+  const client = new TaiaClient(config.baseUrl, config.apiKey);
+  // The cursor is keyed by LOCALE, not by Taia language: two locales can map to the
+  // same language through `locale_map`, and translation_version is per PROJECT.
+  const state = new StateStore(config.dir);
+
+  /** @type {Map<string, any>} */
+  const reports = new Map();
+  let hadError = false;
+
+  for (const locale of locales) {
+    const language = config.localeMap.has(locale) ? config.localeMap.get(locale) : locale;
+    // --preview always asks for a full export. The stored cursor belongs to plain pulls.
+    const forceFull = args.full || args.preview;
+    const sinceVersion = forceFull ? null : state.getCursor(config.projectId, locale);
+    let payload;
+    try {
+      payload = await client.exportTranslations(config.projectId, language, status, sinceVersion);
+    } catch (e) {
+      if (e instanceof ApiError) {
+        reports.set(locale, { error: e.message });
+        hadError = true;
+        continue;
+      }
+      throw e;
+    }
+
+    let report;
+    try {
+      report = applyPayload(config, fmt, state, locale, language, payload, args);
+    } catch (e) {
+      // A corrupt local file, a disk failure mid-write, or anything else unexpected
+      // must not take the other locales down with it.
+      reports.set(locale, { error: `${excName(e)}: ${excText(e)}` });
+      hadError = true;
+      continue;
+    }
+    reports.set(locale, report);
+  }
+
+  printReports(reports, args.json);
+
+  if (hadError) {
+    const failed = [...reports.values()].filter((r) => 'error' in r).length;
+    throw new ApiError(`${failed} locale(s) failed`);
+  }
+  return 0;
+}
+
+function shown(keys) {
+  const ordered = sortedCp(keys);
+  let text = ordered.slice(0, PREVIEW_KEYS_SHOWN).join(', ');
+  if (ordered.length > PREVIEW_KEYS_SHOWN) text += ` and ${ordered.length - PREVIEW_KEYS_SHOWN} more`;
+  return text;
+}
+
+function applyPayload(config, fmt, state, locale, language, payload, args) {
+  const translationVersion = payload.has('translation_version') ? payload.get('translation_version') : null;
+
+  if (truthy(payload.get('unchanged'))) {
+    return { unchanged: true, written: 0, reported_removed: 0, not_ready: 0, delta: false };
+  }
+
+  // Docusaurus' own theme.* labels are never written (#406) unless the user opted in.
+  const rawTranslations = truthy(payload.get('translations')) ? payload.get('translations') : new Map();
+  const [translations, skippedTheme] = fmt.splitThemeKeys(rawTranslations, config.includeTheme);
+  // Plural keys come in their own object; a malformed value for one key is ignored.
+  const rawPlurals = payload.get('plurals');
+  /** @type {Map<string, any>} */
+  let plurals = new Map();
+  if (rawPlurals instanceof Map) {
+    plurals = new Map([...rawPlurals].filter(([k, v]) => typeof k === 'string' && v instanceof Map));
+  }
+  const isDelta = truthy(payload.get('delta'));
+  const removed = isDelta && truthy(payload.get('removed')) ? payload.get('removed') : [];
+  const notReady = isDelta && truthy(payload.get('not_ready')) ? payload.get('not_ready') : [];
+
+  if (isDelta && removed.length) {
+    // A delta's `removed` is NOT a confirmed deletion: report it, never delete on it.
+    // Since key archiving, the usual reason is a key archived in Taia; same handling.
+    eprint(
+      `warning: ${locale}: delta reported ${removed.length} key(s) as removed ` +
+        `or archived in Taia (${shown(removed)}); keeping them locally ` +
+        `-- a delta never deletes.`,
+    );
+  }
+
+  if (args.dryRun) {
+    return {
+      unchanged: false,
+      written: translations.size + (fmt.supportsPlurals ? plurals.size : 0),
+      reported_removed: removed.length,
+      not_ready: notReady.length,
+      delta: isDelta,
+      skipped_theme: skippedTheme.length,
+    };
+  }
+
+  if (plurals.size && !fmt.supportsPlurals) {
+    eprint(
+      `note: ${locale}: ${plurals.size} plural key(s) left out: format ` +
+        `'${fmt.name}' does not write plurals yet`,
+    );
+    plurals = new Map();
+  }
+
+  if (translations.size || plurals.size) {
+    fmt.writeTranslations(config.dir, locale, translations, {
+      includeTheme: config.includeTheme,
+      approved: !args.preview,
+    });
+  }
+
+  if (args.preview) {
+    // --preview never deletes anything, now or later (Q-80, taia-ops #318), and never
+    // advances the cursor a plain pull relies on.
+    const written = sortedCp([
+      ...[...translations].filter(([, v]) => typeof v === 'string' && v).map(([k]) => k),
+      ...[...plurals].filter(([, v]) => truthy(v)).map(([k]) => k),
+    ]);
+    if (written.length) {
+      let list = written.slice(0, PREVIEW_KEYS_SHOWN).map(pyRepr).join(', ');
+      const more = written.length - PREVIEW_KEYS_SHOWN;
+      if (more > 0) list += ` and ${more} more (\`git diff\` on the file shows them all)`;
+      eprint(
+        `warning: ${locale}: --preview wrote ${written.length} key(s) at every ` +
+          `review status, approved or not: ${list}. A later pull will not ` +
+          `remove them; discard this checkout or revert the file before ` +
+          `publishing.`,
+      );
+    }
+  } else if (translationVersion !== null) {
+    state.setCursor(config.projectId, locale, translationVersion);
+    state.save();
+  }
+
+  return {
+    unchanged: false,
+    written: translations.size + plurals.size,
+    reported_removed: removed.length,
+    not_ready: notReady.length,
+    delta: isDelta,
+    skipped_theme: skippedTheme.length,
+  };
+}
+
+function printReports(reports, asJson) {
+  if (asJson) {
+    print(dumps(reports));
+    return;
+  }
+  for (const [locale, report] of reports) {
+    if ('error' in report) {
+      print(`${locale}: error: ${report.error}`);
+      continue;
+    }
+    if (report.unchanged) {
+      print(`${locale}: unchanged`);
+      continue;
+    }
+    let line =
+      `${locale}: written=${report.written} ` +
+      `reported_removed=${report.reported_removed} not_ready=${report.not_ready}`;
+    if (report.skipped_theme) line += ` skipped_theme=${report.skipped_theme}`;
+    print(line);
+  }
+}

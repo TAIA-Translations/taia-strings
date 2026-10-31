@@ -12,3 +12,32 @@ test:
     - pip install --quiet -e '.[dev]'
     - ruff check .
     - pytest -q
+
+# The JavaScript CLI (js/): unit tests on the oldest Node it supports, and the package
+# contents (`npm pack --dry-run` lists what would be published and fails on a bad manifest).
+test_js:
+  stage: test
+  image: node:20-slim
+  script:
+    - cd js
+    - node --test
+    - npm pack --dry-run
+
+# The Python and JavaScript CLIs must behave identically (tests/test_cross_impl.py runs both
+# against the same fake server). That needs Python and Node in one container, so this job
+# starts from the Node image and adds Python from the distribution (3.11, the oldest this
+# package supports). TAIA_STRINGS_REQUIRE_NODE makes the cross tests fail rather than skip if
+# node is ever missing, so they cannot go quietly unrun in both jobs. The whole suite runs
+# here, not just the cross tests, which also covers the Python code on 3.11.
+test_cross:
+  stage: test
+  image: node:20-slim
+  variables:
+    DEBIAN_FRONTEND: noninteractive
+    TAIA_STRINGS_REQUIRE_NODE: "1"
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends python3 python3-venv python3-pip
+    - python3 -m venv /tmp/venv
+    - /tmp/venv/bin/pip install --quiet -e '.[dev]'
+    - /tmp/venv/bin/pytest -q
