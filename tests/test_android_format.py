@@ -909,6 +909,19 @@ def test_utf8_declared_in_any_case_is_accepted(tmp_path):
     assert [e.key for e in _fmt().scan_source(root, "en").entries] == ["a"]
 
 
+@pytest.mark.parametrize("enc", ["utf8", "UTF_8"])
+def test_a_utf8_spelling_expat_does_not_read_as_utf8_is_refused(tmp_path, enc):
+    # expat treats these as an unknown single-byte encoding and refuses any non-ASCII byte,
+    # so the first pull that wrote one would leave a file neither CLI could read again.
+    root = tmp_path / "p"
+    _write(root, SOURCE_REL,
+           f'<?xml version="1.0" encoding="{enc}"?>\n<resources>'
+           '<string name="a">A</string></resources>\n')
+    with pytest.raises(ConfigError) as err:
+        _fmt().scan_source(root, "en")
+    assert f"encoding={enc!r}" in str(err.value)
+
+
 @pytest.mark.parametrize(
     "data",
     [

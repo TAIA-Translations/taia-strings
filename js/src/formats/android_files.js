@@ -380,7 +380,9 @@ function checkBytes(data, file) {
     const enc = Buffer.from(m[1], 'latin1');
     // `.decode("ascii", "replace")`: a non-ASCII byte becomes U+FFFD.
     const shown = [...enc].map((x) => (x < 0x80 ? String.fromCharCode(x) : '�')).join('');
-    if (!['utf-8', 'utf8'].includes(shown.toLowerCase().replaceAll('_', '-'))) {
+    // Only `utf-8` itself: expat treats `utf8` or `UTF_8` as an unknown single-byte encoding and
+    // refuses any non-ASCII byte, so a pull that wrote `ü` would leave a file nothing can read.
+    if (shown.toLowerCase() !== 'utf-8') {
       throw new ConfigError(
         `${file}: the XML declaration says encoding=${pyRepr(shown)}; taia-strings reads UTF-8 strings.xml files only`,
       );
@@ -495,13 +497,13 @@ export function load(file) {
 function entityOf(ref) {
   const body = ref.slice(1, -1);
   if (body.startsWith('#x') || body.startsWith('#X')) {
-    const digits = body.slice(2);
+    const digits = body.slice(2).replace(/^0+(?=.)/, '');
     if (!/^[0-9a-fA-F]+$/.test(digits)) return ref;
     const v = digits.length > 8 ? Infinity : parseInt(digits, 16);
     return v <= 0x10ffff ? String.fromCodePoint(v) : ref;
   }
   if (body.startsWith('#')) {
-    const digits = body.slice(1);
+    const digits = body.slice(1).replace(/^0+(?=.)/, '');
     if (!/^[0-9]+$/.test(digits)) return ref;
     const v = digits.length > 8 ? Infinity : parseInt(digits, 10);
     return v <= 0x10ffff ? String.fromCodePoint(v) : ref;

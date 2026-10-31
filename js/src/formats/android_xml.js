@@ -284,7 +284,8 @@ export function parseXml(source, h = {}, opts = {}) {
       while (k < n && (hex ? isHex(s.charCodeAt(k)) : isDigit(s.charCodeAt(k)))) k++;
       if (k >= n) fail('unclosedToken', tok);
       if (k === ds || s[k] !== ';') fail('invalidToken', k);
-      const digits = s.slice(ds, k);
+      // Leading zeros do not count towards the length cap: expat reads `&#00000000065;` as `A`.
+      const digits = s.slice(ds, k).replace(/^0+(?=.)/, '');
       const v = digits.length > 8 ? Infinity : parseInt(digits, hex ? 16 : 10);
       if (!(v <= 0x10ffff) || !isXmlChar(v)) return { end: k + 1, text: '', bad: true, undef: false };
       return { end: k + 1, text: String.fromCodePoint(v), bad: false, undef: false };

@@ -2267,6 +2267,7 @@ BAD_ANDROID = {
     "decl-utf8-nonascii": '<?xml version="1.0" encoding="utf8"?><resources><string name="a">é</string></resources>',
     "decl-utf_8": "<?xml version='1.0' encoding='UTF_8'?><resources><string name='a'>A</string></resources>",
     "utf16-bom": b"\xff\xfe<\x00r\x00/\x00>\x00",
+    "charref-leading-zeros": '<resources><string name="a">&#00000000065;&#x00000000042;</string><string name="b" x="&#000000000067;">B</string></resources>',
     "invalid-utf8": b'<resources><string name="a">\xff</string></resources>',
     "doctype": '<!DOCTYPE resources><resources/>',
     "entity-decl": '<!ENTITY a "b"><resources/>',

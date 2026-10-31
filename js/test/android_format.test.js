@@ -864,6 +864,21 @@ test('UTF-8 declared in any case is accepted', (t) => {
   assert.deepEqual(fmt().scanSource(root, 'en').entries.map((e) => e.key), ['a']);
 });
 
+for (const enc of ['utf8', 'UTF_8']) {
+  test(`encoding=${enc} is refused: expat would reject the first non-ASCII byte a pull writes`, (t) => {
+    const root = path.join(tmpDir(t), 'p');
+    write(root, SOURCE_REL, `<?xml version="1.0" encoding="${enc}"?>\n<resources><string name="a">A</string></resources>\n`);
+    assert.throws(() => fmt().scanSource(root, 'en'), {
+      message: `${at(root, SOURCE_REL)}: the XML declaration says encoding='${enc}'; taia-strings reads UTF-8 strings.xml files only`,
+    });
+  });
+}
+
+test('a character reference with leading zeros past eight digits is read, as expat does', (t) => {
+  const root = sourceRoot(t, '<string name="a">&#00000000065;&#x00000000042;</string>');
+  assert.equal(entries(root).a.sourceText, 'AB');
+});
+
 for (const [label, data] of [
   ['a stray byte', Buffer.concat([Buffer.from('<?xml version="1.0" encoding="utf-8"?><resources><string name="a">'), Buffer.from([0xe9]), Buffer.from('</string></resources>')])],
   ['a UTF-16 BOM', Buffer.from([0xff, 0xfe, 0x3c, 0x00, 0x72, 0x00, 0x2f, 0x00, 0x3e, 0x00])],
