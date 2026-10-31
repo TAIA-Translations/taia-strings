@@ -1,12 +1,13 @@
 // Format registry (port of taia_strings/formats/__init__.py).
 //
 // A format bundles the read (for `push`) and write (for `pull`) sides for one
-// on-disk shape. The JavaScript CLI has two: `docusaurus-code-json` and `json`.
+// on-disk shape. The JavaScript CLI has three: `docusaurus-code-json`, `json` and `po`.
 // The others the Python CLI knows are refused with a message that says so.
 
 import { ConfigError } from '../errors.js';
 import * as codeJson from './code_json.js';
 import * as jsonFiles from './json_files.js';
+import * as poFiles from './po_files.js';
 import { isFile } from '../pyutil.js';
 
 /**
@@ -35,6 +36,21 @@ function jsonFormat(pattern, sourceLocale) {
   };
 }
 
+/** The gettext `po` format for one `path` pattern (see po_files.js). */
+function poFormat(pattern, sourceLocale, sourcePath) {
+  const files = new poFiles.PoFiles(pattern, sourcePath, sourceLocale);
+  return {
+    name: 'po',
+    scanSource: (root, locale) => files.scanSource(root, locale),
+    writeTranslations: (root, locale, translations, opts) =>
+      files.writeTranslations(root, locale, translations, { ...opts, sourceLocale }),
+    pathForLocale: (root, locale) => files.pathForLocale(root, locale),
+    splitThemeKeys: (translations) => [new Map(translations), []],
+    hasSource: (root, locale) => files.hasSource(root, locale),
+    supportsPlurals: true,
+  };
+}
+
 const DOCUSAURUS = {
   name: 'docusaurus-code-json',
   scanSource: codeJson.scanSource,
@@ -47,7 +63,7 @@ const DOCUSAURUS = {
 
 /** Every format the Python CLI knows, in its order. */
 export const KNOWN_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android', 'ios-strings', 'xcstrings'];
-export const SUPPORTED_FORMATS = ['docusaurus-code-json', 'json'];
+export const SUPPORTED_FORMATS = ['docusaurus-code-json', 'json', 'po'];
 
 /**
  * @param {string} name
@@ -60,11 +76,14 @@ export function getFormat(name, path = null, sourceLocale = 'en', sourcePath = n
   if (sourcePath !== null && name !== 'po') {
     throw new ConfigError(`source_path is only used by format 'po', not '${name}'`);
   }
-  if (name === 'po' || name === 'android' || name === 'ios-strings' || name === 'xcstrings') {
+  if (name === 'android' || name === 'ios-strings' || name === 'xcstrings') {
     throw new ConfigError(
       `Format '${name}' is not supported by the JavaScript CLI yet; use the Python CLI. ` +
         `This CLI supports: ${SUPPORTED_FORMATS.join(', ')}`,
     );
+  }
+  if (name === 'po') {
+    return poFormat(path === null ? poFiles.DEFAULT_PATH : path, sourceLocale, sourcePath);
   }
   if (name === 'json') {
     return jsonFormat(path === null ? jsonFiles.DEFAULT_PATH : path, sourceLocale);

@@ -913,6 +913,7 @@ ARGVS = [
     ["push", "--api-key="],
     ["push", "--format", "xml"],
     ["push", "--format", "po"],
+    ["push", "--format", "android"],
     ["push", "--format", "json", "--path", ""],
     ["push", "--format", "json", "--path", "x.json"],
     ["pull"],
@@ -928,7 +929,7 @@ def test_argument_handling_matches_argparse(argv, tmp_path):
     cwd.mkdir()
     env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path / "none")}
     py, js = both(argv, env, cwd_py=cwd, cwd_js=cwd)
-    if argv[:1] == ["push"] and "po" in argv:
+    if argv[:1] == ["push"] and "android" in argv:
         # the one deliberate difference: the formats the JavaScript CLI does not do yet
         assert js.code == 1 and "not supported by the JavaScript CLI yet" in js.err
         return
@@ -1411,3 +1412,474 @@ def test_a_symlink_loop_fails_the_locale_before_anything_is_written_in_both(shap
     changed = {k for k in tree(rj) if tree(rj)[k] != bj.get(k)}
     assert not any(k.startswith("i18n/de/") for k in changed), changed
     assert tree(rp) == tree(rj)
+
+
+# --- (f) format "po": the same checks the json format gets ------------------------------
+#
+# Both CLIs run against the shared fixtures/po trees plus an "edge" tree built here (apostrophes,
+# quotes, newlines, long lines that wrap, non-ASCII, empty msgstr, fuzzy, plurals, obsolete
+# entries). Plural keys are seeded with set_plural_translation, so the CLDR categories reach
+# the pull the way the real server sends them.
+
+PO_EDGE_SOURCE = r'''# Source. Edge cases.
+msgid ""
+msgstr ""
+"Project-Id-Version: edge 1.0\n"
+"Language: en\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#. Translators: the user's name, in quotes.
+msgid "It's \"quoted\" and it's fine"
+msgstr ""
+
+msgid "Line one\nLine two\nLine three\n"
+msgstr ""
+
+msgid "A very long sentence that goes on and on and on, well past seventy-six columns, so that gettext would wrap it somewhere in the middle of the line when it writes it out again."
+msgstr ""
+
+msgid "Tab\there and back\\slash"
+msgstr ""
+
+msgid "Žiga's čaj in Škofja Loka 😀"
+msgstr ""
+
+#, fuzzy
+#| msgid "Old text"
+msgid "Fuzzy in source"
+msgstr "Whatever"
+
+msgctxt "menu"
+msgid "Open"
+msgstr ""
+
+msgctxt "state"
+msgid "Open"
+msgstr ""
+
+msgid "  padded  "
+msgstr ""
+
+msgid "\nleading newline"
+msgstr ""
+
+msgid "trailing newline\n"
+msgstr ""
+
+#. Translators: the number of files.
+#, c-format
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] ""
+msgstr[1] ""
+
+msgctxt "cart"
+msgid "%d item"
+msgid_plural "%d items"
+msgstr[0] ""
+msgstr[1] ""
+
+msgid "Sane"
+msgstr ""
+
+#~ msgid "Gone"
+#~ msgstr "Weg"
+'''
+
+PO_EDGE_TARGET = r'''# German.
+msgid ""
+msgstr ""
+"Project-Id-Version: edge 1.0\n"
+"Language: de\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+#, fuzzy
+#| msgid "It's quoted"
+msgid "It's \"quoted\" and it's fine"
+msgstr "Alt"
+
+msgid "Sane"
+msgstr "Gesund"
+
+msgid "Only German"
+msgstr "Nur Deutsch"
+
+#, fuzzy
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] "alt"
+msgstr[1] "alt"
+
+#~ msgctxt "state"
+#~ msgid "Open"
+#~ msgstr "Offen"
+'''
+
+PO_CASES = [
+    ("basic", "{locale}.po", None),
+    ("crlf", "{locale}.po", None),
+    ("plurals", "{locale}.po", None),
+    ("pot", "languages/plugin-{locale}.po", "languages/plugin.pot"),
+    ("edge", "{locale}.po", None),
+    ("edge-new-target", "{locale}.po", None),
+]
+PO_SCENES = [pytest.param(c, p, s, id=f"po-{c}") for c, p, s in PO_CASES]
+
+
+def po_scene(tmp_path: Path, name: str, case: str, path: str, source_path: str | None):
+    """(root, flags, cwd): a copy of a PO tree; `source_path` can only come from the TOML."""
+    dest = tmp_path / name
+    if case.startswith("edge"):
+        dest.mkdir()
+        (dest / "en.po").write_bytes(PO_EDGE_SOURCE.encode("utf-8"))
+        if case == "edge":
+            (dest / "de.po").write_bytes(PO_EDGE_TARGET.encode("utf-8"))
+    else:
+        shutil.copytree(FIXTURES / "po" / case, dest)
+    cwd = tmp_path / f"{name}-cwd"
+    cwd.mkdir()
+    if source_path is not None:
+        (cwd / "taia-strings.toml").write_text(f'source_path = "{source_path}"\n', encoding="utf-8")
+    return dest, ["--format", "po", "--path", path], cwd
+
+
+PLURAL_CATEGORIES = {
+    "de": ("one", "other"),
+    "sl": ("one", "two", "few", "other"),
+    "pl": ("one", "few", "many", "other"),
+    "fr": ("one", "other"),
+    "ja": ("other",),
+}
+
+
+def seed_po(fake: FakeTaia, language: str = "de", salt: int = 0, drop: tuple[str, ...] = ()) -> list[str]:
+    """Approve tricky text for every key; plural keys get a form per CLDR category."""
+    segments = fake.state.projects[PROJECT_ID].segments
+    keys = sorted(segments)
+    for i, key in enumerate(keys):
+        text = TRICKY[(i + salt) % len(TRICKY)]
+        if segments[key].forms is not None:
+            forms = {c: f"{text} [{c}]" for c in PLURAL_CATEGORIES[language] if c not in drop}
+            fake.set_plural_translation(PROJECT_ID, key, language, forms)
+        else:
+            fake.set_translation(PROJECT_ID, key, language, text)
+    return keys
+
+
+@pytest.mark.parametrize("case,path,source_path", PO_SCENES)
+def test_po_pull_writes_the_same_bytes_as_python_including_plurals_then_a_delta(
+    case, path, source_path, tmp_path, servers
+):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = po_scene(tmp_path, "py", case, path, source_path)
+    js_root, _, _ = po_scene(tmp_path, "js", case, path, source_path)
+    pushed = run_cli("py", ["push", *flags], env_for(fake, py_root), cwd)
+    assert pushed.code == 0, pushed
+    seed_po(fake)
+    for round_no, extra in enumerate([[], ["--json"]], start=1):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *extra],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], f"pull round {round_no}")
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), f"round {round_no}"
+        # a change in Taia: every key changes
+        seed_po(fake, salt=3 + round_no)
+    assert (js_root / ".taia-strings" / "state.json").is_file()
+
+
+@pytest.mark.parametrize("case,path,source_path", PO_SCENES)
+def test_po_preview_full_and_dry_run_pulls_match(case, path, source_path, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = po_scene(tmp_path, "py", case, path, source_path)
+    js_root, _, _ = po_scene(tmp_path, "js", case, path, source_path)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    keys = seed_po(fake)
+    singles = [k for k in keys if fake.state.projects[PROJECT_ID].segments[k].forms is None]
+    fake.set_translation(PROJECT_ID, singles[0], "de", "Entwurf", status="draft")
+    for argv in (
+        ["--dry-run", "--json"],
+        ["--preview"],
+        ["--full", "--json"],
+        [],
+        ["--preview", "--dry-run"],
+        [],
+    ):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *argv],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert tree(py_root) == tree(js_root), argv
+
+
+@pytest.mark.parametrize("language", ["sl", "pl", "fr", "ja"])
+def test_po_pull_into_other_plural_rules_matches(language, tmp_path, servers):
+    """Four, three, two and one form: new files get the table's header, plural entries the right order."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, language)
+    py_root, flags, cwd = po_scene(tmp_path, "py", "edge-new-target", "{locale}.po", None)
+    js_root, _, _ = po_scene(tmp_path, "js", "edge-new-target", "{locale}.po", None)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_po(fake, language)
+    py, js = both(
+        ["pull", "--locale", language, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root)
+    assert (js_root / f"{language}.po").is_file()
+
+
+def test_po_a_plural_missing_a_category_is_never_written_and_both_say_so(tmp_path, servers):
+    """SAFETY: Taia sends `one` but not `other` for a German plural. Neither CLI may write the
+    entry (a plural without `other` blanks the string in the app); the rest of the file is
+    still pulled. On a delta the key is simply absent from the export."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = po_scene(tmp_path, "py", "plurals", "{locale}.po", None)
+    js_root, _, _ = po_scene(tmp_path, "js", "plurals", "{locale}.po", None)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_po(fake, "de", drop=("other",))
+    before = tree(js_root)
+    py, js = both(
+        ["pull", "--locale", "de", *flags, "--json"], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert tree(py_root) == tree(js_root)
+    after = tree(js_root)
+    de = after["de.po"].decode("utf-8")
+    # the existing German plural keeps both of its forms; the singular was still pulled
+    assert 'msgstr[0] "%d Datei"' in de and 'msgstr[1] "%d Dateien"' in de
+    assert "[one]" not in de
+    assert after["de.po"] != before["de.po"]
+    assert "did not send every plural form" in js.err, js
+
+
+def test_po_a_plural_with_no_usable_category_is_absent_from_the_file_in_both(tmp_path, servers):
+    """A new target (sl) where the export has only `other`: the plural entries stay empty."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "sl")
+    py_root, flags, cwd = po_scene(tmp_path, "py", "edge-new-target", "{locale}.po", None)
+    js_root, _, _ = po_scene(tmp_path, "js", "edge-new-target", "{locale}.po", None)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_po(fake, "sl", drop=("one", "two", "few"))
+    py, js = both(
+        ["pull", "--locale", "sl", *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert tree(py_root) == tree(js_root)
+    # Not just parity: the `other`-only forms are written nowhere, and the refusal is said.
+    for root in (py_root, js_root):
+        assert "[other]" not in (root / "sl.po").read_text(encoding="utf-8")
+    assert "did not send every plural form" in py.err
+    assert "did not send every plural form" in js.err
+
+
+PO_HEADERS = {
+    "spacing": "nplurals=2;plural=n!=1;",
+    "spacing-parens": "nplurals=2; plural = ( n != 1 ) ;",
+    "different-expr": "nplurals=2; plural=(n > 1);",
+    "unreadable": "nplurals=2; plural=(n ~ 1);",
+    "no-expr": "nplurals=2;",
+    "no-header": None,
+    "pot-placeholder": "nplurals=INTEGER; plural=EXPRESSION;",
+    "wrong-count": "nplurals=3; plural=(n==1 ? 0 : n==2 ? 1 : 2);",
+    "huge-number": "nplurals=2; plural=(n != 1) * 99999999999999999999999 + 0 * 99999999999999999999999;",
+    "overlong": "nplurals=2; plural=" + "(" * 30 + "n != 1" + ")" * 30 + ";",
+    "too-deep": "nplurals=2; plural=" + "(" * 60 + "n != 1" + ")" * 60 + ";",
+    "division": "nplurals=2; plural=(n != 1) + 0 / 0;",
+    "ternary": "nplurals=2; plural=(n == 1 ? 0 : 1);",
+    "not": "nplurals=2; plural=!(n == 1);",
+    "small-n-only": "nplurals=2; plural=(n == 1 || n == 100001 ? 0 : 1);",
+}
+
+
+@pytest.mark.parametrize("label", list(PO_HEADERS))
+@pytest.mark.parametrize("language", ["de", "xx"])
+def test_po_plural_forms_headers_are_accepted_and_refused_alike(label, language, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, language)
+    roots = []
+    for name in ("py", "js"):
+        root, flags, cwd = po_scene(tmp_path, name, "plurals", "{locale}.po", None)
+        text = (root / "de.po").read_text(encoding="utf-8")
+        value = PO_HEADERS[label]
+        text = text.replace('"Language: de\\n"', f'"Language: {language}\\n"')
+        replacement = "" if value is None else f'"Plural-Forms: {value}\\n"\n'
+        text = re.sub(r'"Plural-Forms: [^"]*\\n"\n', lambda _m, r=replacement: r, text)
+        (root / f"{language}.po").write_text(text, encoding="utf-8")
+        roots.append(root)
+    py_root, js_root = roots
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    segments = fake.state.projects[PROJECT_ID].segments
+    PLURAL_CATEGORIES.setdefault("xx", ("one", "other"))
+    for i, key in enumerate(sorted(segments)):
+        if segments[key].forms is not None:
+            fake.set_plural_translation(PROJECT_ID, key, language, {"one": f"{i} eins", "other": f"{i} viele"})
+        else:
+            fake.set_translation(PROJECT_ID, key, language, f"T{i}")
+    py, js = both(
+        ["pull", "--locale", language, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake], label)
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root), label
+
+
+PO_LATVIAN = {
+    "cldr": "nplurals=3; plural=(n%10==0 || (n%100>=11 && n%100<=19) ? 0 : n%10==1 && n%100!=11 ? 1 : 2);",
+    "classic": "nplurals=3; plural=(n%10==1 && n%100!=11 ? 0 : n != 0 ? 1 : 2);",
+    "other-order": "nplurals=3; plural=(n%10==1 && n%100!=11 ? 1 : n != 0 ? 0 : 2);",
+}
+
+
+@pytest.mark.parametrize("label", list(PO_LATVIAN))
+def test_po_latvian_files_in_either_accepted_order_are_written_alike(label, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "lv")
+    roots = []
+    for name in ("py", "js"):
+        root, flags, cwd = po_scene(tmp_path, name, "plurals", "{locale}.po", None)
+        text = (root / "de.po").read_text(encoding="utf-8")
+        text = text.replace('"Language: de\\n"', '"Language: lv\\n"')
+        replacement = f'"Plural-Forms: {PO_LATVIAN[label]}\\n"'
+        text = re.sub(r'"Plural-Forms: [^"]*\\n"', lambda _m, r=replacement: r, text)
+        (root / "lv.po").write_text(text, encoding="utf-8")
+        roots.append(root)
+    py_root, js_root = roots
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    for key, seg in sorted(fake.state.projects[PROJECT_ID].segments.items()):
+        if seg.forms is not None:
+            fake.set_plural_translation(
+                PROJECT_ID, key, "lv", {"zero": "nulle", "one": "viens", "other": "daudz"}
+            )
+        else:
+            fake.set_translation(PROJECT_ID, key, "lv", "lv:" + key)
+    py, js = both(
+        ["pull", "--locale", "lv", *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake], label)
+    assert tree(py_root) == tree(js_root), label
+
+
+BAD_PO = {
+    "no-colon": 'msgid "a"\nmsgstr "b"\ngarbage line\n',
+    "truncated": 'msgctxt "x"\n',
+    "no-msgstr": 'msgid "a"\n\nmsgid "b"\nmsgstr "c"\n',
+    "duplicate": 'msgid "a"\nmsgstr ""\n\nmsgid "a"\nmsgstr ""\n',
+    "bad-escape": 'msgid "a\\q"\nmsgstr ""\n',
+    "lone-backslash": 'msgid "a\\"\nmsgstr ""\n',
+    "unescaped-quote": 'msgid "a"b"\nmsgstr ""\n',
+    "octal-nul": 'msgid "a\\000"\nmsgstr ""\n',
+    "hex-big": 'msgid "a\\x100"\nmsgstr ""\n',
+    "bytes-ok": 'msgid "caf\\303\\251"\nmsgstr ""\n',
+    "bytes-bad": 'msgid "caf\\303"\nmsgstr ""\n',
+    "second-msgstr": 'msgid "a"\nmsgstr "x"\nmsgstr "y"\n',
+    "plural-before-id": 'msgid_plural "a"\nmsgstr ""\n',
+    "continuation": '"orphan"\nmsgid "a"\nmsgstr ""\n',
+    "charset": 'msgid ""\nmsgstr "Content-Type: text/plain; charset=ISO-8859-1\\n"\n',
+    "invalid-utf8": b'msgid "\xff"\nmsgstr ""\n',
+    "empty": "",
+    "only-header": 'msgid ""\nmsgstr ""\n',
+    "bom-crlf": '﻿msgid "a"\r\nmsgstr ""\r\n',
+    "msgctxt-glued": 'msgid "a"\nmsgstr ""\nmsgctxt "c"\nmsgid "a"\nmsgstr ""\n',
+    "unicode-digit-index": 'msgid "a"\nmsgid_plural "b"\nmsgstr[١] ""\n',
+}
+
+
+@pytest.mark.parametrize("label", list(BAD_PO))
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_reading_or_pulling_into_an_odd_po_file_reports_the_same(label, side, tmp_path, servers):
+    value = BAD_PO[label]
+    data = value if isinstance(value, bytes) else value.encode("utf-8")
+    flags = ["--format", "po", "--path", "{locale}.po"]
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root = tmp_path / which
+        shutil.copytree(FIXTURES / "po" / "plurals", root)
+        if side == "source":
+            (root / "en.po").write_bytes(data)
+            argv = ["push", *flags, "--json"]
+        else:
+            (root / "de.po").write_bytes(data)
+            argv = ["pull", "--locale", "de", *flags, "--json"]
+            for key in ["Save", "%d file", "cart\x04%d item", "Cancel"]:
+                fake.set_translation(PROJECT_ID, key, "de", "Neu " + key.replace("\x04", "|"))
+        results.append((run_cli(which, argv, env_for(fake, root)), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    same_result(py, js, [rp, fp], [rj, fj], label)
+    assert tree(rp) == tree(rj), label
+
+
+@pytest.mark.parametrize("case,path,source_path", PO_SCENES)
+@pytest.mark.parametrize("extra", [[], ["--chunk-size", "2"], ["--json"], ["--dry-run"]], ids=lambda e: " ".join(e) or "plain")
+def test_po_push_sends_identical_requests(case, path, source_path, extra, tmp_path, servers, recorder):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = po_scene(tmp_path, "py", case, path, source_path)
+    js_root, _, _ = po_scene(tmp_path, "js", case, path, source_path)
+    recorder.raw.clear()
+    py = run_cli("py", ["push", *flags, *extra], env_for(py_server, py_root), cwd)
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", *flags, *extra], env_for(js_server, js_root), cwd)
+    js_bodies = list(recorder.raw)
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert py_bodies == js_bodies
+    assert [json.dumps(b) for _, _, b in py_server.request_log] == [
+        json.dumps(b) for _, _, b in js_server.request_log
+    ]
+    if "--dry-run" not in extra:
+        py_segments = py_server.state.projects[PROJECT_ID].segments
+        js_segments = js_server.state.projects[PROJECT_ID].segments
+        assert sorted(py_segments) == sorted(js_segments)
+        assert {k: s.forms for k, s in py_segments.items()} == {k: s.forms for k, s in js_segments.items()}
+        assert py_bodies, "nothing was pushed"
+        if case in ("plurals", "edge"):
+            assert any('"forms"' in b for b in js_bodies), "no plural was pushed"
+
+
+@pytest.mark.parametrize("first,second", [("py", "js"), ("js", "py")])
+def test_po_a_state_file_and_the_key_set_are_shared_between_the_clis(first, second, tmp_path, servers):
+    for case, path, source_path in PO_CASES[:5]:
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root, flags, cwd = po_scene(tmp_path, f"{first}-{case}", case, path, source_path)
+        env = env_for(fake, root)
+        one = run_cli(first, ["push", *flags, "--json"], env, cwd)
+        assert one.code == 0, one
+        keys = sorted(fake.state.projects[PROJECT_ID].segments)
+        seed_po(fake)
+        a = run_cli(first, ["pull", "--locale", "de", *flags], env, cwd)
+        assert a.code == 0, a
+        state_bytes = (root / ".taia-strings" / "state.json").read_bytes()
+        b = run_cli(second, ["pull", "--locale", "de", *flags, "--json"], env, cwd)
+        assert b.code == 0 and b.json()["de"]["unchanged"] is True, (case, b)
+        assert (root / ".taia-strings" / "state.json").read_bytes() == state_bytes
+        fake.request_log.clear()
+        two = run_cli(second, ["push", *flags, "--archive-missing", "--json"], env, cwd)
+        assert two.code == 0, two
+        label = f"{first}->{second} {case}"
+        assert two.json()["created"] == 0 and two.json()["archived"] == 0, label
+        assert two.json()["missing_keys"] == [], label
+        assert sorted(fake.state.projects[PROJECT_ID].segments) == keys, label
