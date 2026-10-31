@@ -139,6 +139,7 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
     fmt.writeTranslations(config.dir, locale, translations, {
       includeTheme: config.includeTheme,
       approved: !args.preview,
+      ...(fmt.supportsPlurals ? { plurals, language } : {}),
     });
   }
 

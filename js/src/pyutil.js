@@ -14,7 +14,7 @@ export function sortedCp(items) {
 }
 
 // Characters Python's str.isspace() accepts (and so str.strip() removes).
-const PY_SPACE =
+export const PY_SPACE =
   '\\t\\n\\v\\f\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000';
 const BLANK = new RegExp(`^[${PY_SPACE}]*$`);
 const STRIP_ENDS = new RegExp(`^[${PY_SPACE}]+|[${PY_SPACE}]+$`, 'g');
