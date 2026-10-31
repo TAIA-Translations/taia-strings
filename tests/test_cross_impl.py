@@ -1722,7 +1722,7 @@ def test_po_plural_forms_headers_are_accepted_and_refused_alike(label, language,
         value = PO_HEADERS[label]
         text = text.replace('"Language: de\\n"', f'"Language: {language}\\n"')
         replacement = "" if value is None else f'"Plural-Forms: {value}\\n"\n'
-        text = re.sub(r'"Plural-Forms: [^"]*\\n"\n', lambda _m: replacement, text)
+        text = re.sub(r'"Plural-Forms: [^"]*\\n"\n', lambda _m, r=replacement: r, text)
         (root / f"{language}.po").write_text(text, encoding="utf-8")
         roots.append(root)
     py_root, js_root = roots
@@ -1759,7 +1759,7 @@ def test_po_latvian_files_in_either_accepted_order_are_written_alike(label, tmp_
         text = (root / "de.po").read_text(encoding="utf-8")
         text = text.replace('"Language: de\\n"', '"Language: lv\\n"')
         replacement = f'"Plural-Forms: {PO_LATVIAN[label]}\\n"'
-        text = re.sub(r'"Plural-Forms: [^"]*\\n"', lambda _m: replacement, text)
+        text = re.sub(r'"Plural-Forms: [^"]*\\n"', lambda _m, r=replacement: r, text)
         (root / "lv.po").write_text(text, encoding="utf-8")
         roots.append(root)
     py_root, js_root = roots
