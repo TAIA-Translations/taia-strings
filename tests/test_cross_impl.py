@@ -1273,6 +1273,9 @@ def test_a_loop_that_resolves_to_two_leading_slashes_is_outside_the_locale_in_bo
         fake.set_translation(PROJECT_ID, "sub/x.json#k", "de", "boom")
         root, _ = make_scene("docusaurus", None, None, tmp_path, which)
         de = root / "i18n" / "de"
+        # Three slashes on purpose ("//" plus the leading "/" of the absolute path): what is
+        # left after the loop stop is then "//...", and the result keeps both. With two it
+        # would resolve inside the locale and test nothing about "//".
         (de / "sub").symlink_to(str(de / "sub") + "//" + str(de / "y"))
         results.append((run_cli(which, ["pull", "--locale", "de"], env_for(fake, root)), root, fake))
     (py, rp, fp), (js, rj, fj) = results
