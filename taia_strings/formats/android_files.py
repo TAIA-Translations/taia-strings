@@ -371,9 +371,9 @@ def _check_bytes(data: bytes, path: Path | str) -> None:
     except UnicodeDecodeError as e:
         raise ConfigError(f"{path}: not UTF-8 ({e})") from e
     m = _XML_DECL_ENCODING.match(data)
-    if m and m.group(1).decode("ascii", "replace").lower().replace("_", "-") not in (
-        "utf-8", "utf8"
-    ):
+    # Only `utf-8` itself: expat treats `utf8` or `UTF_8` as an unknown single-byte encoding
+    # and refuses any non-ASCII byte, so a pull that wrote `ü` would leave a file nothing reads.
+    if m and m.group(1).decode("ascii", "replace").lower() != "utf-8":
         raise ConfigError(
             f"{path}: the XML declaration says encoding={m.group(1).decode('ascii', 'replace')!r}; "
             f"taia-strings reads UTF-8 strings.xml files only"

@@ -914,6 +914,7 @@ ARGVS = [
     ["push", "--format", "xml"],
     ["push", "--format", "po"],
     ["push", "--format", "android"],
+    ["push", "--format", "ios-strings"],
     ["push", "--format", "json", "--path", ""],
     ["push", "--format", "json", "--path", "x.json"],
     ["pull"],
@@ -929,7 +930,7 @@ def test_argument_handling_matches_argparse(argv, tmp_path):
     cwd.mkdir()
     env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path / "none")}
     py, js = both(argv, env, cwd_py=cwd, cwd_js=cwd)
-    if argv[:1] == ["push"] and "android" in argv:
+    if argv[:1] == ["push"] and ("ios-strings" in argv or "xcstrings" in argv):
         # the one deliberate difference: the formats the JavaScript CLI does not do yet
         assert js.code == 1 and "not supported by the JavaScript CLI yet" in js.err
         return
@@ -1883,3 +1884,569 @@ def test_po_a_state_file_and_the_key_set_are_shared_between_the_clis(first, seco
         assert two.json()["created"] == 0 and two.json()["archived"] == 0, label
         assert two.json()["missing_keys"] == [], label
         assert sorted(fake.state.projects[PROJECT_ID].segments) == keys, label
+
+
+# --- (g) format "android": the same checks the po format gets -------------------------------
+#
+# Both CLIs run against the shared fixtures/android tree plus "edge" trees built here (escaped
+# apostrophes and quotes, `\n`, quoted whitespace, entities, CDATA, xliff:g and <b> markup,
+# translatable="false", a string-array, product variants, plurals with all six categories and one
+# without `other`, a CRLF + BOM file, a self-closing root and a missing target file). Plural keys
+# are seeded with set_plural_translation, so the CLDR categories reach the pull the way the real
+# server sends them. The Python CLI is the reference for every byte.
+
+ANDROID_EDGE_SOURCE = r'''<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- Apostrophe, quote and newline escapes. -->
+    <string name="apostrophe">It\'s \"quoted\" and it\'s fine</string>
+    <string name="newline">Line one\nLine two\n</string>
+    <string name="quoted_ws">"  keep   these  "</string>
+    <string name="entities">Fish &amp; chips &lt;3 &#169; &#x20AC; &quot;q&quot;</string>
+    <string name="cdata"><![CDATA[<b>Bold</b> & <a href="https://example.com/?a=1&b=2">link</a>]]></string>
+    <string name="markup" tools:ignore="TypographyDashes">Hi <xliff:g id="name" example="Ana">%1$s</xliff:g>, you have <xliff:g id="n">%2$d</xliff:g> new <b>messages</b></string>
+    <string name="styled">Read the <b>terms</b> and <i>privacy</i>.</string>
+    <string name="no_translate" translatable="false">Voltair</string>
+    <string name="ref">@string/no_translate</string>
+    <string name="at">\@handle and \?what</string>
+    <string name="unicode">Žiga\'s čaj é 😀</string>
+    <string name="price" formatted="false">Only 100% sure</string>
+    <string name="variant" product="tablet">Tablet</string>
+    <string name="variant" product="default">Phone</string>
+    <string name="padded">  padded  </string>
+    <string name="empty"/>
+    <string-array name="colors">
+        <item>Red</item>
+    </string-array>
+    <integer name="max">9</integer>
+
+    <!-- The number of files. -->
+    <plurals name="files">
+        <item quantity="one">%d file</item>
+        <item quantity="other">%d files</item>
+    </plurals>
+    <plurals name="broken_plural">
+        <item quantity="one">%d broken</item>
+    </plurals>
+    <plurals name="all_six" tools:ignore="UnusedQuantity">
+        <item quantity="zero">no days</item>
+        <item quantity="one">%d day</item>
+        <item quantity="two">two days</item>
+        <item quantity="few">a few days</item>
+        <item quantity="many">many days</item>
+        <item quantity="other">%d days</item>
+    </plurals>
+    <string name="last">Last</string>
+</resources>
+'''
+
+ANDROID_EDGE_TARGET = r'''<?xml version="1.0" encoding="utf-8"?>
+<!-- German. -->
+<resources
+    xmlns:tools="http://schemas.android.com/tools">
+  <string name="apostrophe" >Alt</string >
+  <string   tools:ignore="MissingTranslation"   name="padded">alt</string>
+  <string name="only_german">Nur Deutsch</string>
+  <plurals name="files">
+    <item quantity="one">%d Datei</item>
+    <item quantity="other">%d Dateien</item>
+  </plurals>
+  <string name="last"/>
+</resources>
+'''
+
+ANDROID_CASES = [
+    "fixture",
+    "edge",
+    "edge-crlf",
+    "edge-new-target",
+    "edge-empty-root",
+]
+ANDROID_SCENES = [pytest.param(c, id=f"android-{c}") for c in ANDROID_CASES]
+ANDROID_RES = Path("app/src/main/res")
+
+
+def android_scene(tmp_path: Path, name: str, case: str):
+    """(root, flags, cwd): a copy of an Android tree."""
+    dest = tmp_path / name
+    if case == "fixture":
+        shutil.copytree(FIXTURES / "android", dest)
+    else:
+        src = ANDROID_EDGE_SOURCE.encode("utf-8")
+        tgt = ANDROID_EDGE_TARGET.encode("utf-8")
+        if case == "edge-crlf":
+            src = b"\xef\xbb\xbf" + src.replace(b"\n", b"\r\n")
+            tgt = tgt.replace(b"\n", b"\r\n")
+        if case == "edge-empty-root":
+            tgt = b'<?xml version="1.0" encoding="utf-8"?>\n<resources xmlns:tools="http://schemas.android.com/tools" />\n'
+        (dest / ANDROID_RES / "values").mkdir(parents=True)
+        (dest / ANDROID_RES / "values" / "strings.xml").write_bytes(src)
+        if case != "edge-new-target":
+            (dest / ANDROID_RES / "values-de").mkdir(parents=True)
+            (dest / ANDROID_RES / "values-de" / "strings.xml").write_bytes(tgt)
+    cwd = tmp_path / f"{name}-cwd"
+    cwd.mkdir()
+    return dest, ["--format", "android"], cwd
+
+
+ANDROID_EXTRAS = [
+    "Übersetzt",
+    'Zitat "x" \\ back / slash',
+    "Zeile1\nZeile2",
+    "Tab\tTab",
+    "😀 Emoji   sep",
+    "l'ami & co <3",
+    "@home",
+    "?what",
+    "  gap  ",
+    "a  b",
+    "ctrl \x01 char",
+    "Žiga's čaj",
+]
+
+
+def seed_android(fake: FakeTaia, language: str = "de", salt: int = 0, drop: tuple[str, ...] = ()) -> list[str]:
+    """Approve text for every key: the source text with a tricky tail (so most pass the
+    placeholder check), the tail alone (so some are refused) or the source text itself;
+    plural keys get a form per CLDR category."""
+    segments = fake.state.projects[PROJECT_ID].segments
+    keys = sorted(segments)
+    for i, key in enumerate(keys):
+        seg = segments[key]
+        extra = ANDROID_EXTRAS[(i + salt) % len(ANDROID_EXTRAS)]
+        if seg.forms is not None:
+            base = seg.forms.get("other") or key
+            forms = {c: f"{base} [{c}] {extra}" for c in PLURAL_CATEGORIES[language] if c not in drop}
+            fake.set_plural_translation(PROJECT_ID, key, language, forms)
+        else:
+            mode = (i + salt) % 4
+            text = {0: f"{seg.source_text} {extra}", 1: extra, 2: seg.source_text, 3: f"{seg.source_text}{extra}"}[mode]
+            fake.set_translation(PROJECT_ID, key, language, text)
+    return keys
+
+
+@pytest.mark.parametrize("case", ANDROID_SCENES)
+def test_android_pull_writes_the_same_bytes_as_python_including_plurals_then_a_delta(case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = android_scene(tmp_path, "py", case)
+    js_root, _, _ = android_scene(tmp_path, "js", case)
+    pushed = run_cli("py", ["push", *flags], env_for(fake, py_root), cwd)
+    assert pushed.code == 0, pushed
+    seed_android(fake)
+    changed = False
+    for round_no, extra in enumerate([[], ["--json"]], start=1):
+        before = tree(py_root)
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *extra],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], f"pull round {round_no}")
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), f"round {round_no}"
+        changed = changed or tree(py_root) != before
+        # a change in Taia: every key changes
+        seed_android(fake, salt=3 + round_no)
+    assert changed, "the pull wrote nothing, so nothing was compared"
+    assert (js_root / ".taia-strings" / "state.json").is_file()
+
+
+@pytest.mark.parametrize("case", ANDROID_SCENES)
+def test_android_preview_full_and_dry_run_pulls_match(case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = android_scene(tmp_path, "py", case)
+    js_root, _, _ = android_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    keys = seed_android(fake)
+    singles = [k for k in keys if fake.state.projects[PROJECT_ID].segments[k].forms is None]
+    fake.set_translation(PROJECT_ID, singles[0], "de", "Entwurf", status="draft")
+    for argv in (
+        ["--dry-run", "--json"],
+        ["--preview"],
+        ["--full", "--json"],
+        [],
+        ["--preview", "--dry-run"],
+        [],
+    ):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *argv],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert tree(py_root) == tree(js_root), argv
+
+
+@pytest.mark.parametrize("language", ["sl", "pl", "fr", "ja"])
+@pytest.mark.parametrize("case", ["fixture", "edge-new-target"])
+def test_android_pull_into_other_plural_rules_matches(language, case, tmp_path, servers):
+    """Four, three, two and one form: new files and existing ones get the categories Taia sent."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, language)
+    py_root, flags, cwd = android_scene(tmp_path, "py", case)
+    js_root, _, _ = android_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_android(fake, language)
+    py, js = both(
+        ["pull", "--locale", language, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root)
+    path = js_root / ANDROID_RES / f"values-{language}" / "strings.xml"
+    assert path.is_file()
+    text = path.read_text(encoding="utf-8")
+    for category in PLURAL_CATEGORIES[language]:
+        assert f'<item quantity="{category}">' in text, (language, category)
+
+
+@pytest.mark.parametrize("case", ["fixture", "edge"])
+def test_android_a_plural_missing_other_is_never_written_and_both_say_so(case, tmp_path, servers):
+    """SAFETY: Taia sends `one` but not `other` for a German plural. Neither CLI may write the
+    plural (a `<plurals>` without `other` breaks the string in the app); the rest of the file is
+    still pulled, and the existing plural keeps both of its forms."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = android_scene(tmp_path, "py", case)
+    js_root, _, _ = android_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_android(fake, "de", drop=("other",))
+    before = tree(js_root)
+    py, js = both(
+        ["pull", "--locale", "de", *flags, "--json"], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root)
+    after = tree(js_root)
+    de_rel = str(ANDROID_RES / "values-de" / "strings.xml")
+    de = after[de_rel].decode("utf-8")
+    assert after[de_rel] != before[de_rel], "the strings were still pulled"
+    assert "[one]" not in de, de
+    if case == "fixture":
+        assert '<item quantity="one">%d Artikel</item>' in de and '<item quantity="other">%d Artikel</item>' in de
+        assert 'name="trip_days"' not in de
+    else:
+        assert '<item quantity="one">%d Datei</item>' in de and '<item quantity="other">%d Dateien</item>' in de
+    for result in (py, js):
+        assert re.search(r"left \d+ key\(s\) unwritten", result.err), result
+
+
+def test_android_a_plural_with_only_other_is_written_with_just_other_in_both(tmp_path, servers):
+    """A new target where Taia sends only `other`: exactly that item is written, in both."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "sl")
+    py_root, flags, cwd = android_scene(tmp_path, "py", "edge-new-target")
+    js_root, _, _ = android_scene(tmp_path, "js", "edge-new-target")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_android(fake, "sl", drop=("one", "two", "few"))
+    py, js = both(
+        ["pull", "--locale", "sl", *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert tree(py_root) == tree(js_root)
+    text = (js_root / ANDROID_RES / "values-sl" / "strings.xml").read_text(encoding="utf-8")
+    assert '<item quantity="other">' in text and '<item quantity="one">' not in text
+
+
+def test_android_a_blank_plural_form_leaves_the_plural_alone_in_both(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = android_scene(tmp_path, "py", "fixture")
+    js_root, _, _ = android_scene(tmp_path, "js", "fixture")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    fake.set_plural_translation(PROJECT_ID, "cart_items", "de", {"one": "%d A", "other": ""})
+    fake.set_plural_translation(PROJECT_ID, "trip_days", "de", {"one": "%d Tag", "other": "%d Tage"})
+    py, js = both(
+        ["pull", "--locale", "de", *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert tree(py_root) == tree(js_root)
+    text = (js_root / ANDROID_RES / "values-de" / "strings.xml").read_text(encoding="utf-8")
+    assert '<item quantity="one">%d Artikel</item>' in text and "%d A<" not in text
+    assert "%d Tage" in text
+
+
+ANDROID_LOCALES = [
+    ("pt-BR", "values-pt-rBR"),
+    ("sr-Latn", "values-b+sr+Latn"),
+    ("es-419", "values-b+es+419"),
+    ("fil", "values-b+fil"),
+    ("he", "values-iw"),
+    ("id", "values-in"),
+]
+
+
+@pytest.mark.parametrize("locale,folder", ANDROID_LOCALES)
+def test_android_pulls_into_the_right_qualifier_folder_in_both(locale, folder, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, locale)
+    py_root, flags, cwd = android_scene(tmp_path, "py", "fixture")
+    js_root, _, _ = android_scene(tmp_path, "js", "fixture")
+    for root in (py_root, js_root):
+        if folder in ("values-iw", "values-in"):
+            # only the legacy folder exists: it is the one to write into
+            legacy = root / ANDROID_RES / folder
+            legacy.mkdir()
+            (legacy / "strings.xml").write_bytes(
+                b'<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <string name="cancel">x</string>\n</resources>\n'
+            )
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    for key in ("cancel", "logout", "welcome"):
+        seg = fake.state.projects[PROJECT_ID].segments[key]
+        fake.set_translation(PROJECT_ID, key, locale, f"[{locale}] {seg.source_text}")
+    fake.set_plural_translation(PROJECT_ID, "cart_items", locale, {"one": "%d a", "other": "%d b"})
+    py, js = both(
+        ["pull", "--locale", locale, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root)
+    assert (js_root / ANDROID_RES / folder / "strings.xml").is_file()
+    assert not (js_root / ANDROID_RES / f"values-{locale}").exists() or folder == f"values-{locale}"
+
+
+def test_android_a_custom_path_and_a_bad_one_behave_alike(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    roots = []
+    for name in ("py", "js"):
+        root = tmp_path / name
+        (root / "res" / "values").mkdir(parents=True)
+        shutil.copy(FIXTURES / "android" / ANDROID_RES / "values" / "strings.xml", root / "res" / "values" / "strings.xml")
+        roots.append(root)
+    py_root, js_root = roots
+    flags = ["--format", "android", "--path", "res/values{qualifier}/strings.xml"]
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root)).code == 0
+    seed_android(fake)
+    py, js = both(["pull", "--locale", "de", *flags], env_for(fake, py_root), env_for(fake, js_root))
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0 and tree(py_root) == tree(js_root)
+    assert (js_root / "res" / "values-de" / "strings.xml").is_file()
+    for bad in ("res/values/strings.xml", "res/values-{locale}/strings.xml", "../x{qualifier}.xml", "", "a{qualifier}/*.xml"):
+        py, js = both(["push", "--format", "android", "--path", bad], env_for(fake, py_root), env_for(fake, js_root))
+        same_result(py, js, [py_root, fake], [js_root, fake], bad)
+        assert py.code != 0, bad
+
+
+BAD_ANDROID = {
+    "mismatched": '<resources>\n<string name="a">A</resources>',
+    "unclosed-root": '<resources><string name="a">A</string>',
+    "bare-amp": '<resources><string name="a">A & B</string></resources>',
+    "bare-lt": '<resources><string name="a">1 < 2</string></resources>',
+    "undefined-entity": '<resources><string name="a">&foo;</string></resources>',
+    "char-ref-nul": '<resources><string name="a">&#0;</string></resources>',
+    "char-ref-surrogate": '<resources><string name="a">&#xD800;</string></resources>',
+    "char-ref-big": '<resources><string name="a">&#x110000;</string></resources>',
+    "char-ref-upper-x": '<resources><string name="a">&#X41;</string></resources>',
+    "attr-unquoted": '<resources><string name=a>A</string></resources>',
+    "attr-duplicate": '<resources><string name="a" name="b">A</string></resources>',
+    "attr-lt": '<resources><string name="a<">A</string></resources>',
+    "attr-no-space": '<resources><string name="a"x="1">A</string></resources>',
+    "attr-undefined-entity": '<resources><string name="a&foo;">A</string></resources>',
+    "junk-after-text": '<resources/>x',
+    "junk-after-element": '<resources/><resources/>',
+    "junk-after-ref": '<resources/>&amp;',
+    "empty": "",
+    "just-text": "hello",
+    "only-decl": '<?xml version="1.0" encoding="utf-8"?>',
+    "wrong-root": '<manifest/>',
+    "decl-misplaced": ' <?xml version="1.0"?><resources/>',
+    "decl-twice": '<?xml version="1.0"?><?xml version="1.0"?><resources/>',
+    "decl-standalone": "<?xml version='1.0' standalone='maybe'?><resources/>",
+    "decl-no-version": "<?xml encoding='utf-8'?><resources/>",
+    "decl-latin1": '<?xml version="1.0" encoding="ISO-8859-1"?><resources><string name="a">A</string></resources>',
+    "decl-utf8-spelling": '<?xml version="1.0" encoding="utf8"?><resources><string name="a">A</string></resources>',
+    "decl-utf8-nonascii": '<?xml version="1.0" encoding="utf8"?><resources><string name="a">é</string></resources>',
+    "decl-utf_8": "<?xml version='1.0' encoding='UTF_8'?><resources><string name='a'>A</string></resources>",
+    "utf16-bom": b"\xff\xfe<\x00r\x00/\x00>\x00",
+    "charref-leading-zeros": '<resources><string name="a">&#00000000065;&#x00000000042;</string><string name="b" x="&#000000000067;">B</string></resources>',
+    "invalid-utf8": b'<resources><string name="a">\xff</string></resources>',
+    "doctype": '<!DOCTYPE resources><resources/>',
+    "entity-decl": '<!ENTITY a "b"><resources/>',
+    "doctype-lowercase": '<!doctype resources><resources/>',
+    "cdata-unclosed": '<resources><string name="a"><![CDATA[x</string></resources>',
+    "cdata-bracket": '<resources><string name="a"><![CDATA[x]]</string></resources>',
+    "cdata-in-prolog": '<![CDATA[x]]><resources/>',
+    "comment-dashes": '<resources><!-- a -- b --></resources>',
+    "comment-unclosed": '<resources><!-- a </resources>',
+    "comment-ends-triple": '<resources><!-- a ---></resources>',
+    "pi-unclosed": '<resources><?x </resources>',
+    "pi-xml": '<resources><?xml version="1.0"?></resources>',
+    "pi-ok": '<resources><?x y?><string name="a">A</string></resources>',
+    "control-char": '<resources><string name="a">A\x01</string></resources>',
+    "noncharacter": '<resources><string name="a">A￾</string></resources>',
+    "cdata-terminator-text": '<resources><string name="a">]]></string></resources>',
+    "name-digit": '<resources><1/></resources>',
+    "name-nonascii": '<resources><é name="a">A</é></resources>',
+    "close-space": '<resources><string name="a">A</string ></resources >',
+    "close-attr": '<resources><string name="a">A</string x="1"></resources>',
+    "lone-lt": '<resources>\n\n<\n</resources>',
+    "multiline-tag-error": '<resources>\n<string\n name="a"\n x=1>A</string></resources>',
+    "crlf-lines": '<resources>\r\n<string name="a">A</resources>\r\n',
+    "cr-lines": '<resources>\r<string name="a">A</resources>\r',
+    "bom-error": b'\xef\xbb\xbf<resources>\n<string name="a">A</resources>',
+    "nonascii-column": '<resources>\n<string name="é😀">A</resources>',
+    "string-no-name": '<resources><string>A</string></resources>',
+    "string-duplicate": '<resources><string name="a">A</string><string name="a">B</string></resources>',
+    "string-product-duplicate": '<resources><string name="a" product="x">A</string><string name="a" product="x">B</string></resources>',
+    "string-product-ok": '<resources><string name="a" product="x">A</string><string name="a">B</string></resources>',
+    "plurals-no-other": '<resources><plurals name="a"><item quantity="one">%d</item></plurals></resources>',
+    "plurals-repeated": '<resources><plurals name="a"><item quantity="other">%d</item><item quantity="other">%d</item></plurals></resources>',
+    "plurals-empty-item": '<resources><plurals name="a"><item quantity="other">%d</item><item quantity="one"></item></plurals></resources>',
+    "plurals-reference": '<resources><plurals name="a"><item quantity="other">%d</item><item quantity="one">@string/x</item></plurals></resources>',
+    "plurals-self-closing": '<resources><plurals name="a"/><string name="b">B</string></resources>',
+    "plurals-text-between": '<resources><plurals name="a">x<item quantity="other">%d</item></plurals></resources>',
+    "plurals-other-element": '<resources><plurals name="a"><b/><item quantity="other">%d</item></plurals></resources>',
+    "plurals-comment-inside": '<resources><plurals name="a"><!-- c --><item quantity="other">%d</item></plurals></resources>',
+    "plurals-item-attr": '<resources><plurals name="a"><item quantity="other" x="1">%d</item></plurals></resources>',
+    "plurals-no-name": '<resources><plurals><item quantity="other">%d</item></plurals></resources>',
+    "plurals-nested-markup": '<resources><plurals name="a"><item quantity="other"><b>%d</b> x</item></plurals></resources>',
+    "unbound-prefix-in-text": '<resources><string name="a">Hi <z:b>there</z:b></string></resources>',
+    "xmlns-in-text": '<resources><string name="a">Hi <q:b xmlns:q="urn:q">there</q:b></string></resources>',
+    "space-in-ns-uri": '<resources xmlns:x="a b"><string name="a">A <x:b>b</x:b></string></resources>',
+    "xmlns-empty-prefix": '<resources xmlns:x=""><string name="a">A</string></resources>',
+}
+
+
+@pytest.mark.parametrize("label", list(BAD_ANDROID))
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_android_reading_or_pulling_into_an_odd_file_reports_the_same(label, side, tmp_path, servers):
+    value = BAD_ANDROID[label]
+    data = value if isinstance(value, bytes) else value.encode("utf-8")
+    flags = ["--format", "android"]
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root = tmp_path / which
+        shutil.copytree(FIXTURES / "android", root)
+        if side == "source":
+            (root / ANDROID_RES / "values" / "strings.xml").write_bytes(data)
+            argv = ["push", *flags, "--json"]
+        else:
+            (root / ANDROID_RES / "values-de" / "strings.xml").write_bytes(data)
+            argv = ["pull", "--locale", "de", *flags, "--json"]
+            for key in ["welcome", "cancel", "a", "b", "logout"]:
+                fake.set_translation(PROJECT_ID, key, "de", "Neu " + key)
+            fake.set_plural_translation(PROJECT_ID, "cart_items", "de", {"one": "%d A", "other": "%d B"})
+            fake.set_plural_translation(PROJECT_ID, "a", "de", {"one": "%d A", "other": "%d B"})
+        results.append((run_cli(which, argv, env_for(fake, root)), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    same_result(py, js, [rp, fp], [rj, fj], label)
+    assert tree(rp) == tree(rj), label
+
+
+@pytest.mark.parametrize("label", ["xmlns-in-text", "unbound-prefix-in-text", "plurals-nested-markup", "string-product-ok", "pi-ok", "close-space"])
+def test_android_an_odd_source_is_pushed_and_pulled_alike(label, tmp_path, servers):
+    """Where the odd file is still valid, a source with it pushes and pulls alike too."""
+    value = BAD_ANDROID[label]
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "fr")
+        root = tmp_path / which
+        (root / ANDROID_RES / "values").mkdir(parents=True)
+        (root / ANDROID_RES / "values" / "strings.xml").write_bytes(value.encode("utf-8"))
+        pushed = run_cli(which, ["push", "--format", "android", "--json"], env_for(fake, root))
+        for key, seg in sorted(fake.state.projects[PROJECT_ID].segments.items()):
+            if seg.forms is not None:
+                fake.set_plural_translation(PROJECT_ID, key, "fr", {"one": "un", "other": "des"})
+            else:
+                fake.set_translation(PROJECT_ID, key, "fr", seg.source_text.replace("there", "là").replace("A", "Z"))
+        pulled = run_cli(which, ["pull", "--locale", "fr", "--format", "android", "--json"], env_for(fake, root))
+        results.append((pushed, pulled, root, fake))
+    (p1, p2, rp, fp), (j1, j2, rj, fj) = results
+    same_result(p1, j1, [rp, fp], [rj, fj], f"{label} push")
+    same_result(p2, j2, [rp, fp], [rj, fj], f"{label} pull")
+    assert tree(rp) == tree(rj), label
+
+
+@pytest.mark.parametrize("case", ANDROID_SCENES)
+@pytest.mark.parametrize("extra", [[], ["--chunk-size", "2"], ["--json"], ["--dry-run"]], ids=lambda e: " ".join(e) or "plain")
+def test_android_push_sends_identical_requests(case, extra, tmp_path, servers, recorder):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = android_scene(tmp_path, "py", case)
+    js_root, _, _ = android_scene(tmp_path, "js", case)
+    recorder.raw.clear()
+    py = run_cli("py", ["push", *flags, *extra], env_for(py_server, py_root), cwd)
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", *flags, *extra], env_for(js_server, js_root), cwd)
+    js_bodies = list(recorder.raw)
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert py_bodies == js_bodies
+    assert [json.dumps(b) for _, _, b in py_server.request_log] == [
+        json.dumps(b) for _, _, b in js_server.request_log
+    ]
+    if "--dry-run" not in extra:
+        py_segments = py_server.state.projects[PROJECT_ID].segments
+        js_segments = js_server.state.projects[PROJECT_ID].segments
+        assert sorted(py_segments) == sorted(js_segments)
+        assert {k: s.forms for k, s in py_segments.items()} == {k: s.forms for k, s in js_segments.items()}
+        assert {k: (s.source_text, s.context) for k, s in py_segments.items()} == {
+            k: (s.source_text, s.context) for k, s in js_segments.items()
+        }
+        assert py_bodies, "nothing was pushed"
+        assert any('"forms"' in b for b in js_bodies), "no plural was pushed"
+        # `broken_plural` has no `other`: it is left alone and never reaches the server
+        assert "broken_plural" not in js_segments
+
+
+@pytest.mark.parametrize("first,second", [("py", "js"), ("js", "py")])
+def test_android_a_state_file_and_the_key_set_are_shared_between_the_clis(first, second, tmp_path, servers):
+    for case in ANDROID_CASES[:4]:
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root, flags, cwd = android_scene(tmp_path, f"{first}-{case}", case)
+        env = env_for(fake, root)
+        one = run_cli(first, ["push", *flags, "--json"], env, cwd)
+        assert one.code == 0, one
+        keys = sorted(fake.state.projects[PROJECT_ID].segments)
+        seed_android(fake)
+        a = run_cli(first, ["pull", "--locale", "de", *flags], env, cwd)
+        assert a.code == 0, a
+        state_bytes = (root / ".taia-strings" / "state.json").read_bytes()
+        b = run_cli(second, ["pull", "--locale", "de", *flags, "--json"], env, cwd)
+        assert b.code == 0 and b.json()["de"]["unchanged"] is True, (case, b)
+        assert (root / ".taia-strings" / "state.json").read_bytes() == state_bytes
+        fake.request_log.clear()
+        two = run_cli(second, ["push", *flags, "--archive-missing", "--json"], env, cwd)
+        assert two.code == 0, two
+        label = f"{first}->{second} {case}"
+        assert two.json()["created"] == 0 and two.json()["archived"] == 0, label
+        assert two.json()["missing_keys"] == [], label
+        assert sorted(fake.state.projects[PROJECT_ID].segments) == keys, label
+
+
+def test_android_python_push_then_js_pull_over_two_rounds_is_byte_identical_to_python(tmp_path, servers):
+    """The headline check: Python pushes, then Python and JS each pull twice into their own
+    copy of the tree, and every file matches byte for byte after each round."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.add_job(PROJECT_ID, "sl")
+    py_root, flags, cwd = android_scene(tmp_path, "py", "edge")
+    js_root, _, _ = android_scene(tmp_path, "js", "edge")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    for round_no in (1, 2):
+        for language in ("de", "sl"):
+            seed_android(fake, language, salt=round_no)
+            py, js = both(
+                ["pull", "--locale", language, *flags],
+                env_for(fake, py_root),
+                env_for(fake, js_root),
+                cwd,
+                cwd,
+            )
+            same_result(py, js, [py_root, fake], [js_root, fake], f"{language} round {round_no}")
+            assert tree(py_root) == tree(js_root), (language, round_no)
