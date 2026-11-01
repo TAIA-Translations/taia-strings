@@ -166,6 +166,21 @@ export function splitThemeKeys(translations, includeTheme) {
  * file of it is written (and ends a push); so does this.
  */
 function resolveNonStrict(p) {
+  const resolved = realpath(p);
+  try {
+    fs.statSync(resolved);
+  } catch (e) {
+    if (!isFsError(e)) throw e;
+    if (e.code === 'ELOOP') throw new RuntimeError(`Symlink loop from ${pyRepr(resolved)}`);
+  }
+  return resolved;
+}
+
+/**
+ * os.path.realpath(p) (non-strict): links are followed as far as they exist, a dangling link
+ * resolves to where it points, and a loop is left unresolved rather than raised.
+ */
+export function realpath(p) {
   const absolute = p.startsWith('/') ? p : `${process.cwd()}/${p}`;
   // realpath() ends with abspath(), so a walk stopped at a loop comes back normalised.
   let [resolved] = joinRealpath('', absolute, new Map());
@@ -174,12 +189,6 @@ function resolveNonStrict(p) {
   resolved = path.posix.normalize(resolved);
   if (resolved.length > 1 && resolved.endsWith('/')) resolved = resolved.slice(0, -1);
   if (twoSlashes) resolved = `/${resolved}`;
-  try {
-    fs.statSync(resolved);
-  } catch (e) {
-    if (!isFsError(e)) throw e;
-    if (e.code === 'ELOOP') throw new RuntimeError(`Symlink loop from ${pyRepr(resolved)}`);
-  }
   return resolved;
 }
 
@@ -206,7 +215,7 @@ function joinRealpath(start, rest, seen) {
     const name = parts.shift();
     if (name === '' || name === '.') continue;
     if (name === '..') {
-      resolved = path.dirname(resolved); // always absolute here: resolveNonStrict sees to it
+      resolved = path.dirname(resolved); // always absolute here: realpath sees to it
       continue;
     }
     const next = join(resolved, name);

@@ -915,6 +915,7 @@ ARGVS = [
     ["push", "--format", "po"],
     ["push", "--format", "android"],
     ["push", "--format", "ios-strings"],
+    ["push", "--format", "xcstrings"],
     ["push", "--format", "json", "--path", ""],
     ["push", "--format", "json", "--path", "x.json"],
     ["pull"],
@@ -930,7 +931,7 @@ def test_argument_handling_matches_argparse(argv, tmp_path):
     cwd.mkdir()
     env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path / "none")}
     py, js = both(argv, env, cwd_py=cwd, cwd_js=cwd)
-    if argv[:1] == ["push"] and ("ios-strings" in argv or "xcstrings" in argv):
+    if argv[:1] == ["push"] and "xcstrings" in argv:
         # the one deliberate difference: the formats the JavaScript CLI does not do yet
         assert js.code == 1 and "not supported by the JavaScript CLI yet" in js.err
         return
@@ -2441,6 +2442,472 @@ def test_android_python_push_then_js_pull_over_two_rounds_is_byte_identical_to_p
     for round_no in (1, 2):
         for language in ("de", "sl"):
             seed_android(fake, language, salt=round_no)
+            py, js = both(
+                ["pull", "--locale", language, *flags],
+                env_for(fake, py_root),
+                env_for(fake, js_root),
+                cwd,
+                cwd,
+            )
+            same_result(py, js, [py_root, fake], [js_root, fake], f"{language} round {round_no}")
+            assert tree(py_root) == tree(js_root), (language, round_no)
+
+
+# --- (h) format "ios-strings": the same checks the android format gets -----------------------
+#
+# Both CLIs run against the shared fixtures/ios-strings tree plus "edge" trees built here (an
+# unquoted key and value, `//` and `/* */` comments including same-line ones, escapes of every
+# kind, a duplicate key in the target, tight and blank-line spacing, CRLF, CR-only, a UTF-8 BOM,
+# UTF-16 in both byte orders, a header, a Base.lproj-only project, a missing and an empty target
+# file). The format has no plurals, so the plural checks here are that a plural key from the
+# server is left out with the same note in both. The Python CLI is the reference for every byte.
+
+IOS_EDGE_SOURCE = r'''/* Localizable.strings
+   Edge cases */
+
+/* Greeting. %@ is the name. */
+"greeting" = "Hello, %@!"; // same-line note
+// first line
+/* second line */
+"escapes" = "Tab\there \"quoted\" back\\slash\nnewline \U00e9 \UD83D\UDE00 \101 \q";
+unquoted.key-1 = plain_value;
+"price" = "Only 100%% sure, %1$@ of %2$lld at %3$.2f";
+
+"unicode" = "Žiga's čaj é 😀 ☕";
+"spaced" = "50 % off";
+"multi" = "one
+two";
+"a" = "first";
+"a" = "last";
+"tight1" = "T1"; "tight2" = "T2";
+"last" = "Last"; /* trailing
+block */
+'''
+
+IOS_EDGE_TARGET = r'''/* Header */
+
+"greeting" = "Hallo, %@!"; // alt
+unquoted.key-1 = alt;
+  "only_german" = "Nur Deutsch";
+"a" = "eins";
+"a" = "zwei";
+'''
+
+IOS_CASES = [
+    "fixture",
+    "edge",
+    "edge-crlf-bom",
+    "edge-cr",
+    "edge-utf16-le",
+    "edge-utf16-be",
+    "edge-new-target",
+    "edge-empty-target",
+    "edge-base",
+]
+IOS_SCENES = [pytest.param(c, id=f"ios-{c}") for c in IOS_CASES]
+
+
+def _ios_encode(text: str, kind: str, eol: str) -> bytes:
+    body = text.replace("\n", eol)
+    if kind == "utf-8-bom":
+        return b"\xef\xbb\xbf" + body.encode("utf-8")
+    if kind == "utf-16-le":
+        return b"\xff\xfe" + body.encode("utf-16-le")
+    if kind == "utf-16-be":
+        return b"\xfe\xff" + body.encode("utf-16-be")
+    return body.encode("utf-8")
+
+
+def ios_scene(tmp_path: Path, name: str, case: str):
+    """(root, flags, cwd): a copy of an iOS .strings tree."""
+    dest = tmp_path / name
+    if case == "fixture":
+        shutil.copytree(FIXTURES / "ios-strings", dest)
+    else:
+        kinds = {
+            "edge-crlf-bom": ("utf-8-bom", "\r\n"),
+            "edge-cr": ("utf-8", "\r"),
+            "edge-utf16-le": ("utf-16-le", "\r\n"),
+            "edge-utf16-be": ("utf-16-be", "\n"),
+        }
+        kind, eol = kinds.get(case, ("utf-8", "\n"))
+        source_dir = "Base.lproj" if case == "edge-base" else "en.lproj"
+        (dest / source_dir).mkdir(parents=True)
+        (dest / source_dir / "Localizable.strings").write_bytes(
+            _ios_encode(IOS_EDGE_SOURCE, kind, eol)
+        )
+        if case not in ("edge-new-target", "edge-empty-target"):
+            (dest / "de.lproj").mkdir()
+            (dest / "de.lproj" / "Localizable.strings").write_bytes(
+                _ios_encode(IOS_EDGE_TARGET, kind, eol)
+            )
+        if case == "edge-empty-target":
+            (dest / "de.lproj").mkdir()
+            (dest / "de.lproj" / "Localizable.strings").write_bytes(b"  \n")
+    cwd = tmp_path / f"{name}-cwd"
+    cwd.mkdir()
+    return dest, ["--format", "ios-strings"], cwd
+
+
+IOS_EXTRAS = [
+    "Übersetzt",
+    'Zitat "x" \\ back / slash',
+    "Zeile1\nZeile2",
+    "Tab\tTab",
+    "😀 Emoji   sep",
+    "l'ami & co <3",
+    "  gap  ",
+    "ctrl \x01 char \u2028 sep",
+    "Žiga's čaj",
+    "100%% sicher",
+]
+
+
+def seed_ios(fake: FakeTaia, language: str = "de", salt: int = 0) -> list[str]:
+    """Approve text for every key: the source text with a tricky tail (so most pass the
+    placeholder check), the tail alone (so some are refused) or the source text itself."""
+    segments = fake.state.projects[PROJECT_ID].segments
+    keys = sorted(segments)
+    for i, key in enumerate(keys):
+        seg = segments[key]
+        extra = IOS_EXTRAS[(i + salt) % len(IOS_EXTRAS)]
+        mode = (i + salt) % 4
+        text = {0: f"{seg.source_text} {extra}", 1: extra, 2: seg.source_text, 3: f"{seg.source_text}{extra}"}[mode]
+        fake.set_translation(PROJECT_ID, key, language, text)
+    return keys
+
+
+@pytest.mark.parametrize("case", IOS_SCENES)
+def test_ios_pull_writes_the_same_bytes_as_python_then_a_delta(case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = ios_scene(tmp_path, "py", case)
+    js_root, _, _ = ios_scene(tmp_path, "js", case)
+    pushed = run_cli("py", ["push", *flags], env_for(fake, py_root), cwd)
+    assert pushed.code == 0, pushed
+    seed_ios(fake)
+    changed = False
+    for round_no, extra in enumerate([[], ["--json"]], start=1):
+        before = tree(py_root)
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *extra],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], f"pull round {round_no}")
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), f"round {round_no}"
+        changed = changed or tree(py_root) != before
+        # a change in Taia: every key changes
+        seed_ios(fake, salt=3 + round_no)
+    assert changed, "the pull wrote nothing, so nothing was compared"
+    assert (js_root / ".taia-strings" / "state.json").is_file()
+
+
+@pytest.mark.parametrize("link", ["live", "dangling", "dangling-missing-dir"])
+def test_ios_a_symlinked_target_is_written_through_alike(link, tmp_path, servers):
+    """A target that is a symlink is written through, never replaced by a file, in both CLIs;
+    a dangling link creates the file it points to (os.path.realpath is non-strict), and one
+    into a folder that does not exist fails that locale in both."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    roots = {}
+    for name in ("py", "js"):
+        root, flags, cwd = ios_scene(tmp_path, name, "edge-new-target")
+        shared = tmp_path / f"{name}-shared"
+        if link != "dangling-missing-dir":
+            shared.mkdir()
+        if link == "live":
+            (shared / "de.strings").write_bytes(IOS_EDGE_TARGET.encode("utf-8"))
+        (root / "de.lproj").mkdir()
+        (root / "de.lproj" / "Localizable.strings").symlink_to(f"../../{name}-shared/de.strings")
+        roots[name] = (root, shared)
+    pushed = run_cli("py", ["push", *flags], env_for(fake, roots["py"][0]), cwd)
+    assert pushed.code == 0, pushed
+    seed_ios(fake)
+    (py_root, py_shared), (js_root, js_shared) = roots["py"], roots["js"]
+    py, js = both(
+        ["pull", "--locale", "de", *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    # the temp file's name is random in both, so it is masked before comparing
+    tmp_name = re.compile(r"\.de\.strings\.[^/']*\.tmp")
+    py, js = (Result(r.code, tmp_name.sub("<tmp>", r.out), r.err) for r in (py, js))
+    same_result(py, js, [py_root, py_shared, fake], [js_root, js_shared, fake], "symlinked pull")
+    for root in (py_root, js_root):
+        assert (root / "de.lproj" / "Localizable.strings").is_symlink()
+    if link == "dangling-missing-dir":
+        assert py.code != 0, py
+        assert not py_shared.exists() and not js_shared.exists()
+    else:
+        assert py.code == 0, py
+        assert (py_shared / "de.strings").read_bytes() == (js_shared / "de.strings").read_bytes()
+        assert (py_shared / "de.strings").read_bytes() != IOS_EDGE_TARGET.encode("utf-8")
+        assert sorted(p.name for p in py_shared.iterdir()) == ["de.strings"]
+        assert sorted(p.name for p in js_shared.iterdir()) == ["de.strings"]
+
+
+@pytest.mark.parametrize("case", IOS_SCENES)
+def test_ios_preview_full_and_dry_run_pulls_match(case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = ios_scene(tmp_path, "py", case)
+    js_root, _, _ = ios_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    keys = seed_ios(fake)
+    fake.set_translation(PROJECT_ID, keys[0], "de", "Entwurf", status="draft")
+    for argv in (
+        ["--dry-run", "--json"],
+        ["--preview"],
+        ["--full", "--json"],
+        [],
+        ["--preview", "--dry-run"],
+        [],
+    ):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *argv],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert tree(py_root) == tree(js_root), argv
+
+
+@pytest.mark.parametrize("locale", ["fr", "pt-BR", "zh-Hans", "sr-Latn", "es_419"])
+@pytest.mark.parametrize("case", ["fixture", "edge-new-target"])
+def test_ios_pull_into_a_new_locale_folder_matches(locale, case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, locale)
+    py_root, flags, cwd = ios_scene(tmp_path, "py", case)
+    js_root, _, _ = ios_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_ios(fake, locale)
+    py, js = both(
+        ["pull", "--locale", locale, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert tree(py_root) == tree(js_root)
+    assert (js_root / f"{locale}.lproj" / "Localizable.strings").is_file()
+
+
+def test_ios_a_plural_key_is_left_out_with_the_same_note_in_both(tmp_path, servers):
+    """The format has no plurals: a plural key the server sends is named and left out, alike."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = ios_scene(tmp_path, "py", "fixture")
+    js_root, _, _ = ios_scene(tmp_path, "js", "fixture")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_ios(fake)
+    fake.set_plural_translation(PROJECT_ID, "cart_items", "de", {"one": "%d A", "other": "%d B"})
+    py, js = both(
+        ["pull", "--locale", "de", *flags, "--json"], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root)
+    for result in (py, js):
+        assert "plural key(s) left out: format 'ios-strings' does not write plurals yet" in result.err, result
+    assert "cart_items" not in (js_root / "de.lproj" / "Localizable.strings").read_text(encoding="utf-8")
+
+
+def test_ios_pulling_the_source_locale_writes_nothing_and_warns_alike(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = ios_scene(tmp_path, "py", "edge-base")
+    js_root, _, _ = ios_scene(tmp_path, "js", "edge-base")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_ios(fake)
+    for locale in ("en", "Base"):
+        py, js = both(
+            ["pull", "--locale", locale, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], locale)
+        assert tree(py_root) == tree(js_root)
+
+
+def test_ios_a_custom_path_and_a_bad_one_behave_alike(tmp_path, servers):
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root = tmp_path / which
+        (root / "Res" / "en.lproj").mkdir(parents=True)
+        (root / "Res" / "en.lproj" / "App.strings").write_text('"a" = "A %@";\n"b" = "B";\n', encoding="utf-8")
+        outs = []
+        for argv in (
+            ["push", "--format", "ios-strings", "--path", "Res/{locale}.lproj/App.strings", "--json"],
+            ["pull", "--locale", "de", "--format", "ios-strings", "--path", "Res/{locale}.lproj/App.strings"],
+            ["push", "--format", "ios-strings", "--path", "values{qualifier}/x.strings"],
+            ["push", "--format", "ios-strings", "--path", "{locale}.lproj/x.xml"],
+            ["push", "--format", "ios-strings", "--path", "{locale}/{locale}.strings"],
+            ["push", "--format", "ios-strings", "--path", "*/{locale}.strings"],
+            ["push", "--format", "ios-strings", "--path", "../{locale}.strings"],
+        ):
+            if argv[0] == "pull":
+                fake.set_translation(PROJECT_ID, "a", "de", "Ä %@")
+                fake.set_translation(PROJECT_ID, "b", "de", "Bé")
+            outs.append(run_cli(which, argv, env_for(fake, root)))
+        results.append((outs, root, fake))
+    (po, rp, fp), (jo, rj, fj) = results
+    for i, (p, j) in enumerate(zip(po, jo, strict=True)):
+        same_result(p, j, [rp, fp], [rj, fj], f"step {i}")
+    assert tree(rp) == tree(rj)
+    assert (rj / "Res" / "de.lproj" / "App.strings").is_file()
+
+
+BAD_IOS = {
+    "empty": b"",
+    "blank": b" \n\n",
+    "bom-only-utf8": b"\xef\xbb\xbf",
+    "bom-only-utf16": b"\xff\xfe",
+    "utf16-no-bom": '"a" = "b";\n'.encode("utf-16-le"),
+    "bad-utf8": b'"a" = "\xff\xfe\xfa";\n',
+    "bad-utf16-low": b"\xff\xfe\x00\xdc",
+    "bad-utf16-high-end": b"\xff\xfe\x00\xd8",
+    "bad-utf16-pair": b"\xff\xfe\x00\xd8A\x00",
+    "bad-utf16-odd": b"\xff\xfe\x41\x00\x42",
+    "no-equals": b'"a" "b";\n',
+    "no-semicolon": b'"a" = "b"\n',
+    "no-value": b'\n\n"a" = ;',
+    "unterminated-string": b'"a" = "b;\n',
+    "unterminated-comment": b'/* open\n"a" = "b";',
+    "unterminated-trailing-comment": b'"a" = "b"; /* open',
+    "short-unicode": b'"a" = "\\U12";',
+    "bad-token": b'"a" = {b};',
+    "eof-after-key": b'"a"',
+    "eof-after-equals": b'"a" =',
+    "eof-in-escape": b'"a" = "x\\',
+    "cr-error": b'"a" = "b";\r"c" "d";\r',
+    "lone-surrogate-escape": b'"a" = "\\UD83D", "b" = "\\UDE00x";\n',
+    "surrogate-escape-in-value": b'"a" = "\\UD83Dx\\UD83D\\U0041\\UDE00";\n"b" = "B";\n',
+    "octal": b'"a" = "\\101\\7\\0\\1011";\n"b" = "\\777";\n',
+    "unknown-escape": b'"a" = "\\q\\\xc3\xa9\\u00e9 \\a\\b\\f\\v";\n"b" = "B";\n',
+    "only-comments": b"/* one */\n// two\n",
+    "header-then-entries": b'/* h */\n\n/* c */\n"a" = "A";\n',
+    "same-line-comments": b'"a" = "A"; // x   \n"b" = "B"; /* y */ "c" = "C"; // z\n',
+    "unicode-spaces": '"a"\u00a0=\u2003"B";\n'.encode("utf-8"),
+    "unquoted-url": b"u = http://x.io/a?b;\n",
+    "key-with-quote": b'"a\\"b" = "B";\n',
+}
+
+
+@pytest.mark.parametrize("label", list(BAD_IOS))
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_ios_reading_or_pulling_into_an_odd_file_reports_the_same(label, side, tmp_path, servers):
+    data = BAD_IOS[label]
+    flags = ["--format", "ios-strings"]
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root = tmp_path / which
+        shutil.copytree(FIXTURES / "ios-strings", root)
+        if side == "source":
+            (root / "en.lproj" / "Localizable.strings").write_bytes(data)
+            argv = ["push", *flags, "--json"]
+        else:
+            (root / "de.lproj" / "Localizable.strings").write_bytes(data)
+            argv = ["pull", "--locale", "de", *flags, "--json"]
+            for key in ["welcome", "cancel", "a", "b", "c", "quote", "cafe", "empty_state"]:
+                fake.set_translation(PROJECT_ID, key, "de", "Neu " + key)
+        results.append((run_cli(which, argv, env_for(fake, root)), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    same_result(py, js, [rp, fp], [rj, fj], label)
+    assert tree(rp) == tree(rj), label
+
+
+@pytest.mark.parametrize("label", ["only-comments", "header-then-entries", "same-line-comments", "octal", "unknown-escape", "surrogate-escape-in-value", "unquoted-url"])
+def test_ios_an_odd_source_is_pushed_and_pulled_alike(label, tmp_path, servers):
+    """Where the odd file is still valid, a source with it pushes and pulls alike too."""
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "fr")
+        root = tmp_path / which
+        (root / "en.lproj").mkdir(parents=True)
+        (root / "en.lproj" / "Localizable.strings").write_bytes(BAD_IOS[label])
+        pushed = run_cli(which, ["push", "--format", "ios-strings", "--json"], env_for(fake, root))
+        for key, seg in sorted(fake.state.projects[PROJECT_ID].segments.items()):
+            fake.set_translation(PROJECT_ID, key, "fr", seg.source_text.replace("A", "Z") + " é")
+        pulled = run_cli(which, ["pull", "--locale", "fr", "--format", "ios-strings", "--json"], env_for(fake, root))
+        results.append((pushed, pulled, root, fake))
+    (p1, p2, rp, fp), (j1, j2, rj, fj) = results
+    same_result(p1, j1, [rp, fp], [rj, fj], f"{label} push")
+    same_result(p2, j2, [rp, fp], [rj, fj], f"{label} pull")
+    assert tree(rp) == tree(rj), label
+
+
+@pytest.mark.parametrize("case", IOS_SCENES)
+@pytest.mark.parametrize("extra", [[], ["--chunk-size", "2"], ["--json"], ["--dry-run"]], ids=lambda e: " ".join(e) or "plain")
+def test_ios_push_sends_identical_requests(case, extra, tmp_path, servers, recorder):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = ios_scene(tmp_path, "py", case)
+    js_root, _, _ = ios_scene(tmp_path, "js", case)
+    recorder.raw.clear()
+    py = run_cli("py", ["push", *flags, *extra], env_for(py_server, py_root), cwd)
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", *flags, *extra], env_for(js_server, js_root), cwd)
+    js_bodies = list(recorder.raw)
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert py_bodies == js_bodies
+    assert [json.dumps(b) for _, _, b in py_server.request_log] == [
+        json.dumps(b) for _, _, b in js_server.request_log
+    ]
+    if "--dry-run" not in extra:
+        py_segments = py_server.state.projects[PROJECT_ID].segments
+        js_segments = js_server.state.projects[PROJECT_ID].segments
+        assert sorted(py_segments) == sorted(js_segments)
+        assert {k: (s.source_text, s.context) for k, s in py_segments.items()} == {
+            k: (s.source_text, s.context) for k, s in js_segments.items()
+        }
+        assert py_bodies, "nothing was pushed"
+
+
+@pytest.mark.parametrize("first,second", [("py", "js"), ("js", "py")])
+def test_ios_a_state_file_and_the_key_set_are_shared_between_the_clis(first, second, tmp_path, servers):
+    for case in IOS_CASES:
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root, flags, cwd = ios_scene(tmp_path, f"{first}-{case}", case)
+        env = env_for(fake, root)
+        one = run_cli(first, ["push", *flags, "--json"], env, cwd)
+        assert one.code == 0, one
+        keys = sorted(fake.state.projects[PROJECT_ID].segments)
+        seed_ios(fake)
+        a = run_cli(first, ["pull", "--locale", "de", *flags], env, cwd)
+        assert a.code == 0, a
+        state_bytes = (root / ".taia-strings" / "state.json").read_bytes()
+        b = run_cli(second, ["pull", "--locale", "de", *flags, "--json"], env, cwd)
+        assert b.code == 0 and b.json()["de"]["unchanged"] is True, (case, b)
+        assert (root / ".taia-strings" / "state.json").read_bytes() == state_bytes
+        fake.request_log.clear()
+        two = run_cli(second, ["push", *flags, "--archive-missing", "--json"], env, cwd)
+        assert two.code == 0, two
+        label = f"{first}->{second} {case}"
+        assert two.json()["created"] == 0 and two.json()["archived"] == 0, label
+        assert two.json()["missing_keys"] == [], label
+        assert sorted(fake.state.projects[PROJECT_ID].segments) == keys, label
+
+
+def test_ios_python_push_then_js_pull_over_two_rounds_is_byte_identical_to_python(tmp_path, servers):
+    """The headline check: Python pushes, then Python and JS each pull twice into their own
+    copy of the tree, and every file matches byte for byte after each round."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.add_job(PROJECT_ID, "fr")
+    py_root, flags, cwd = ios_scene(tmp_path, "py", "edge")
+    js_root, _, _ = ios_scene(tmp_path, "js", "edge")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    for round_no in (1, 2):
+        for language in ("de", "fr"):
+            seed_ios(fake, language, salt=round_no)
             py, js = both(
                 ["pull", "--locale", language, *flags],
                 env_for(fake, py_root),
