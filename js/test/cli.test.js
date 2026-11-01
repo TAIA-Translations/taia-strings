@@ -125,9 +125,9 @@ test('--source-locale picks the source folder', async (t) => {
 
 test('an unsupported format is a ConfigError', async (t) => {
   const { run } = await scene(t);
-  const r = await run(['push', '--format', 'ios-strings']);
+  const r = await run(['push', '--format', 'xcstrings']);
   assert.equal(r.exitCode, 1);
-  assert.equal(r.stderr, "error: Format 'ios-strings' is not supported by the JavaScript CLI yet; use the Python CLI. This CLI supports: docusaurus-code-json, json, po, android\n");
+  assert.equal(r.stderr, "error: Format 'xcstrings' is not supported by the JavaScript CLI yet; use the Python CLI. This CLI supports: docusaurus-code-json, json, po, android, ios-strings\n");
   const unknown = await run(['push', '--format', 'yaml']);
   assert.equal(unknown.stderr, "error: Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings\n");
 });
