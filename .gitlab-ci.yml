@@ -6,6 +6,24 @@ image: python:3.12-slim
 stages:
   - test
 
+# When a pipeline runs: for merge requests, and for pushes to staging and master. A push to
+# any other branch starts nothing, because the merge request pipeline tests the same code.
+# "Run pipeline" in the GitLab UI, or the API, still runs one on demand.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "staging" || $CI_COMMIT_BRANCH == "master"
+    - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+
+# Where the jobs run: Taia's own runner, which carries the `test` tag. GitLab's shared
+# runners are switched off for this project. To fall back on them while ours is offline,
+# switch them on and run the pipeline with RUNNER_TAG=saas-linux-small-amd64.
+variables:
+  RUNNER_TAG: test
+
+default:
+  tags: ["$RUNNER_TAG"]
+
 test:
   stage: test
   script:
