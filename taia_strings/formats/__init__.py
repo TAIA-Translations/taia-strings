@@ -105,9 +105,9 @@ def ios_strings_format(path: str, source_locale: str) -> Format:
     )
 
 
-def xcstrings_format(path: str, source_locale: str) -> Format:
+def xcstrings_format(path: str, source_locale: str, include_stale: bool = False) -> Format:
     """The Xcode String Catalog format for one `path` (see `xcstrings`)."""
-    files = xcstrings.XcStrings(path, source_locale)
+    files = xcstrings.XcStrings(path, source_locale, include_stale)
     return Format(
         name="xcstrings",
         read_source_entries=files.read_source_entries,
@@ -138,6 +138,7 @@ def get_format(
     path: str | None = None,
     source_locale: str = "en",
     source_path: str | None = None,
+    include_stale: bool = False,
 ) -> Format:
     if source_path is not None and name != "po":
         raise ConfigError(f"source_path is only used by format 'po', not '{name}'")
@@ -157,7 +158,7 @@ def get_format(
         )
     if name == "xcstrings":
         return xcstrings_format(
-            xcstrings.DEFAULT_PATH if path is None else path, source_locale
+            xcstrings.DEFAULT_PATH if path is None else path, source_locale, include_stale
         )
     if path is not None:
         raise ConfigError(

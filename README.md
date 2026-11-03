@@ -217,9 +217,16 @@ name both. Pull never writes the source language.
   the key itself when the catalog has no source localization, which is how Xcode stores it. A
   `comment` goes to Taia as context. A `variations.plural` in the source is pushed as one plural
   key with a form per category.
-- **Left alone, and counted in one note:** strings with `shouldTranslate: false`, stale strings
-  (`extractionState: "stale"`), device variations, substitutions (`%#@name@`) and a plural with
-  no `other` form. They are neither pushed nor written on pull.
+- **Left alone, and counted in one note:** strings with `shouldTranslate: false`, device
+  variations, substitutions (`%#@name@`) and a plural with no `other` form. They are neither
+  pushed nor written on pull.
+- **Stale strings are skipped too, with a warning.** Xcode marks a string `extractionState:
+  "stale"` when it can't find the key in your code any more. Push leaves those out and says how
+  many, naming up to five. But a key your code builds at run time looks stale to Xcode as well,
+  and would never reach Taia, so if you still use any of them pass `--include-stale` to `push`
+  and `pull`: stale strings are then treated like any other. Without the flag, pull doesn't
+  write them either, and its cursor moves on: if you already pulled without the flag, run
+  `pull --full --include-stale` once.
 - **Pull only touches `strings.<key>.localizations.<locale>`.** Every other language, including
   ones Taia doesn't pull, stays as it is. An approved translation gets `state: "translated"`,
   `pull --preview` gets `"needs_review"` (and never downgrades a translated string that already
@@ -380,6 +387,7 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings`; `xcstrings`: the one catalog file, default `Localizable.xcstrings` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
+| `--include-stale` (push, pull) | none | off | `xcstrings` only: also handle strings Xcode marks stale |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
 | `--force-archive` (push) | none | off | Archive even past the safety cap (more than half the keys) |
 

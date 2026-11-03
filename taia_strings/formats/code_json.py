@@ -51,6 +51,9 @@ class SourceScan(NamedTuple):
     entries: list[SourceEntry]
     # Server-side keys left out because they start `theme.` (see module docstring).
     skipped_theme: list[str]
+    # Keys the format skipped on purpose (xcstrings: stale). They are still in the files, so
+    # `--archive-missing` must not treat them as gone.
+    skipped_keys: tuple[str, ...] | list[str] = ()
 
 
 def code_json_path(root: str | Path, locale: str) -> Path:

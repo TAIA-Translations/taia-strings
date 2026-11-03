@@ -64,6 +64,23 @@ test('--version and --help print and exit 0', async () => {
   }
 });
 
+test('--include-stale is accepted on push and pull, and listed in their help', async (t) => {
+  for (const cmd of ['push', 'pull']) {
+    assert.ok(HELP[cmd].includes('--include-stale'), cmd);
+  }
+  const { run } = await scene(t);
+  const pushed = await run(['push', '--include-stale', '--dry-run']);
+  assert.equal(pushed.exitCode, 0, pushed.stderr);
+  const pulled = await run(['pull', '--locale', 'sl', '--include-stale', '--dry-run']);
+  assert.ok(!pulled.stderr.includes('unrecognized arguments'), pulled.stderr); // parsed; the fake has no job for sl
+  // not valid on the others, as in the Python CLI
+  assert.equal((await runCli(['status', '--include-stale'], bare)).exitCode, 2);
+  // the one format it is about is still the Python CLI's
+  const xc = await run(['push', '--format', 'xcstrings', '--include-stale']);
+  assert.equal(xc.exitCode, 1);
+  assert.ok(xc.stderr.includes('not supported by the JavaScript CLI yet'));
+});
+
 test('usage errors exit 2 with usage and "prog: error:" on stderr', async () => {
   const cases = [
     [[], 'main', 'taia-strings: error: the following arguments are required: command'],

@@ -10,7 +10,8 @@ The server key is the key of the catalog's `strings` object. Its source text is
 localization (Xcode's normal case: the key is the text). A `comment` goes to Taia as context.
 A `variations.plural` in the source is pushed as one plural key with a form per category.
 These are left alone on push and on pull, and counted in one note on stderr: strings with
-`shouldTranslate: false`, `extractionState: "stale"` (no longer in the code, Xcode keeps them),
+`shouldTranslate: false`, `extractionState: "stale"` (no longer in the code, Xcode keeps them;
+`include_stale` handles them like any other string, and push warns about the ones it skipped),
 device variations, substitutions (`%#@name@`, or a `substitutions` object), and a plural
 with no `other` form.
 
@@ -64,7 +65,7 @@ _REAL_SLASH = re.compile(r"(?<!\\)(?:\\\\)*\\/")
 # Why a string is left alone, in the order the note lists them.
 _REASONS = {
     "no_translate": "marked shouldTranslate false",
-    "stale": "stale (no longer in the code)",
+    "stale": "stale (Xcode found no use in the code)",
     "device": "with device variations",
     "substitution": "with substitutions",
     "plural_no_other": 'plural without an "other" form',
@@ -244,12 +245,12 @@ def _unit_value(node: Any) -> str | None:
     return value if isinstance(value, str) else None
 
 
-def _classify(key: str, node: Any, source: str) -> _Info:
+def _classify(key: str, node: Any, source: str, include_stale: bool = False) -> _Info:
     if not isinstance(node, dict):
         return _Info("unsupported")
     if node.get("shouldTranslate") is False:
         return _Info("no_translate")
-    if node.get("extractionState") == "stale":
+    if node.get("extractionState") == "stale" and not include_stale:
         return _Info("stale")
     comment = node.get("comment")
     context = comment if isinstance(comment, str) and comment else None
@@ -357,9 +358,10 @@ def _set_unit(loc: dict[str, Any], state: str, value: str) -> bool:
 class XcStrings:
     """The one catalog file a `path` names."""
 
-    def __init__(self, pattern: str, source_locale: str = "en"):
+    def __init__(self, pattern: str, source_locale: str = "en", include_stale: bool = False):
         self.pattern = validate_pattern(pattern)
         self.source_locale = source_locale
+        self.include_stale = include_stale
 
     @staticmethod
     def _norm(locale: str) -> str:
@@ -395,9 +397,18 @@ class XcStrings:
         self._check_source(doc, locale)
         entries: list[SourceEntry] = []
         left: Counter[str] = Counter()
+        stale: list[str] = []
         for key, node in doc.strings.items():
-            info = _classify(key, node, doc.source)
+            info = _classify(key, node, doc.source, self.include_stale)
             if info.reason == "empty":
+                continue
+            if info.reason == "stale":
+                # Name it only if --include-stale would really push it.
+                again = _classify(key, node, doc.source, True)
+                if again.reason is None:
+                    stale.append(key)
+                elif again.reason != "empty":
+                    left[again.reason] += 1
                 continue
             if info.reason:
                 left[info.reason] += 1
@@ -408,7 +419,16 @@ class XcStrings:
                 f"note: {path}: left {sum(left.values())} string(s) out: {_counts(left)}",
                 file=sys.stderr,
             )
-        return SourceScan(entries, [])
+        if stale:
+            # Stale is Xcode's guess that the code no longer uses the key. A key built at
+            # run time looks the same, and would never be translated.
+            print(
+                f"warning: {path}: skipped {len(stale)} string(s) Xcode marks stale: "
+                f"{_shown(stale)}. A key built in code can look stale to Xcode; if any of "
+                f"these are still in use, pass --include-stale to push them.",
+                file=sys.stderr,
+            )
+        return SourceScan(entries, [], stale)
 
     def read_source_entries(
         self, root: str | Path, locale: str, include_theme: bool = False
@@ -491,7 +511,7 @@ class XcStrings:
                 if key not in missing:
                     missing.append(key)
                 return None
-            info = _classify(key, node, doc.source)
+            info = _classify(key, node, doc.source, self.include_stale)
             if info.reason and info.reason != "empty":
                 leave(key, info.reason)
                 return None
@@ -615,6 +635,13 @@ class XcStrings:
             )
         if left:
             print(f"note: {locale}: left alone: {_counts(left)}", file=sys.stderr)
+        if left["stale"]:
+            print(
+                f"note: {locale}: {left['stale']} stale string(s) were skipped; pass "
+                f"--include-stale to write them. Taia won't send these again in a normal "
+                f"pull, so run `pull --full --include-stale` once.",
+                file=sys.stderr,
+            )
         for key, extra in held[:5]:
             print(held_warning(locale, language or locale, key, extra), file=sys.stderr)
         if len(held) > 5:
