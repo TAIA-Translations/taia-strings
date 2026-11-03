@@ -1,6 +1,7 @@
-// Android `strings.xml` (taia-ops #582): reader and writer (port of
+// Android `strings.xml`: reader and writer (port of
 // taia_strings/formats/android_files.py; the module docstring there is the full description
-// of the behaviour, plurals included, and applies unchanged).
+// of the behaviour, plurals included, and applies unchanged: a `<plurals>` that has a form the
+// language uses and the export lacks is left untouched with a warning, never trimmed).
 //
 // One file per locale, found by a `path` pattern with `{qualifier}`
 // (`app/src/main/res/values{qualifier}/strings.xml`). The source locale is the unqualified
@@ -36,6 +37,7 @@ import {
   sortedCp,
 } from '../pyutil.js';
 import { XmlError, parseXml } from './android_xml.js';
+import { heldWarning, usedPluralCategories } from './po_files.js';
 
 export const DEFAULT_PATH = 'app/src/main/res/values{qualifier}/strings.xml';
 export const QUALIFIER_PLACEHOLDER = '{qualifier}';
@@ -1087,7 +1089,7 @@ export class AndroidFiles {
     const plurals = opts.plurals ?? new Map();
     if (this._isSource(locale) || (sourceLocale !== null && locale === sourceLocale)) {
       eprint(`warning: ${locale} is the source locale; nothing written to ${this.pathForLocale(root, this.sourceLocale)}`);
-      return;
+      return [];
     }
     const target = this.pathForLocale(root, locale);
     let source = null;
@@ -1102,7 +1104,7 @@ export class AndroidFiles {
       eprint(
         `warning: ${locale}: ${target} does not exist and there is no source file to create it from; nothing written`,
       );
-      return;
+      return [];
     }
     // The document the strings are read against and the one whose root is used.
     const base = tgt !== null ? tgt : source;
@@ -1118,12 +1120,15 @@ export class AndroidFiles {
     const tgtPlurals = tgt !== null ? tgt.plurals() : new Map();
     const srcPlurals = source !== null ? source.plurals() : new Map();
     // Names the target has as something other than a plural.
+    const used = usedPluralCategories(locale, opts.language ?? null);
     const tgtNotPlural = new Set();
     if (tgt !== null) for (const c of tgt.children) if (c.name && c.tag !== 'plurals') tgtNotPlural.add(c.name);
 
     const skipped = [];
     const commented = [];
     const refused = [];
+    const dropped = new Map(); // plural -> dead forms its rewrite removes
+    const held = []; // [plural key, its on-disk forms the export lacks]
     const unwritable = [];
     const edits = [];
     const fresh = new Map();
@@ -1296,6 +1301,14 @@ export class AndroidFiles {
           }
         }
         if (same) continue;
+        const extra = CLDR_ORDER.filter((q) => curItems.has(q) && !forms.has(q));
+        // A form the language never uses is dead weight and is replaced as before; one it
+        // does use would be lost, so the key is held.
+        if (extra.length && (used === null || extra.some((q) => used.has(q)))) {
+          held.push([key, extra]);
+          continue;
+        }
+        if (extra.length) dropped.set(key, extra);
         if (tgt.data.subarray(tp.cstart, tp.cend).includes(NL_AT)) {
           commented.push(key);
           continue;
@@ -1333,8 +1346,13 @@ export class AndroidFiles {
         written.push([cat, content]);
       }
       if (failed) continue;
-      if (tp !== null) edits.push(pluralEdit(tgt, tp, written, sp, source));
-      else newPlurals.set(key, written);
+      if (tp !== null) {
+        edits.push(pluralEdit(tgt, tp, written, sp, source));
+        if (dropped.has(key)) {
+          const list = dropped.get(key).map((q) => `\`${q}\``).join(', ');
+          eprint(`note: ${locale}: ${pyRepr(key)}: dropped ${list}, which ${opts.language ?? locale} never uses`);
+        }
+      } else newPlurals.set(key, written);
     }
 
     if (skipped.length || commented.length) {
@@ -1355,6 +1373,10 @@ export class AndroidFiles {
           `${reasons.join('; ')}. Fix the file, then run pull --full to fetch them again.`,
       );
     }
+    for (const [key, extra] of held.slice(0, 5)) {
+      eprint(heldWarning(locale, opts.language ?? locale, key, extra));
+    }
+    if (held.length > 5) eprint(`warning: ${locale}: and ${held.length - 5} more plural(s) left untouched`);
     for (const [items, lead] of [
       [refused, 'that drop or add a placeholder or tag'],
       [unwritable, 'that cannot be written as valid Android XML'],
@@ -1370,16 +1392,17 @@ export class AndroidFiles {
     let out;
     if (tgt === null) {
       out = this._create(source, fresh, newPlurals);
-      if (out === null) return;
+      if (out === null) return held.map(([k]) => k);
       leftAloneNote(target, source, 'left out');
     } else {
       out = this._edit(tgt, source, edits, fresh, [...nsAdd.values()], newPlurals);
-      if (out === null) return;
+      if (out === null) return held.map(([k]) => k);
     }
     fs.mkdirSync(path.dirname(target), { recursive: true });
     const tmp = path.join(path.dirname(target), `.${path.basename(target)}.tmp`);
     fs.writeFileSync(tmp, out);
     fs.renameSync(tmp, target);
+    return held.map(([k]) => k);
   }
 
   static _newElement(srcChild, name, content) {

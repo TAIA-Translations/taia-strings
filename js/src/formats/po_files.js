@@ -137,6 +137,41 @@ export function pluralRules(language) {
   return [rule, ...(ALTERNATIVE_PLURALS.get(tag) ?? ALTERNATIVE_PLURALS.get(base) ?? [])];
 }
 
+// CLDR cardinal plural categories per language, from Babel 2.16.0 (CLDR 45, the version
+// taia-cat pins): `Locale.parse(tag).plural_form` keys plus `other`. This is what Android's ICU
+// uses at runtime, unlike the gettext rows above (which fold `many` into `other`). The same table
+// is in taia_strings/formats/po_files.py; keep them identical. A language not listed has none.
+const CLDR_CATEGORIES = new Map([
+  ...['id', 'ja', 'km', 'ko', 'lo', 'ms', 'my', 'th', 'vi', 'zh'].map((t) => [t, ['other']]),
+  ...['af', 'am', 'az', 'bg', 'bn', 'da', 'de', 'el', 'en', 'et', 'eu', 'fa', 'fi', 'fil', 'gl', 'gu', 'hi', 'hu', 'hy', 'is', 'ka', 'kk', 'kn', 'lb', 'mk', 'ml', 'mn', 'mr', 'nb', 'ne', 'nl', 'nn', 'no', 'si', 'sq', 'sv', 'sw', 'ta', 'te', 'tr', 'ur', 'uz', 'zu'].map((t) => [t, ['one', 'other']]),
+  ...['ca', 'es', 'fr', 'it', 'pt', 'pt-br', 'pt-pt'].map((t) => [t, ['one', 'many', 'other']]),
+  ...['sl'].map((t) => [t, ['one', 'two', 'few', 'other']]),
+  ...['be', 'cs', 'lt', 'pl', 'ru', 'sk', 'uk'].map((t) => [t, ['one', 'few', 'many', 'other']]),
+  ...['bs', 'hr', 'ro', 'sr'].map((t) => [t, ['one', 'few', 'other']]),
+  ...['lv'].map((t) => [t, ['zero', 'one', 'other']]),
+  ...['ar', 'cy'].map((t) => [t, ['zero', 'one', 'two', 'few', 'many', 'other']]),
+  ...['ga', 'mt'].map((t) => [t, ['one', 'two', 'few', 'many', 'other']]),
+  ...['he'].map((t) => [t, ['one', 'two', 'other']]),
+]);
+
+/** The warning for a plural left untouched because the file has forms Taia did not send. */
+export function heldWarning(locale, language, key, extra) {
+  const forms = extra.map((q) => `\`${q}\``).join(', ');
+  const one = extra.length === 1;
+  return (
+    `warning: ${locale}: left ${pyRepr(key)} untouched: the file has ${forms}, which Taia ` +
+    `doesn't send for ${language}. Remove ${one ? 'that item' : 'those items'} if you don't ` +
+    `need ${one ? 'it' : 'them'}, then run pull --full.`
+  );
+}
+
+/** The CLDR cardinal categories the language uses at runtime, or null if the table lacks it. */
+export function usedPluralCategories(locale, language) {
+  const tag = normTag(ruleTag(locale, language));
+  const cats = CLDR_CATEGORIES.get(tag) ?? CLDR_CATEGORIES.get(baseOf(tag));
+  return cats ? new Set(cats) : null;
+}
+
 /** The tag whose rule applies (see ruleTag in po_files.py for the reasoning). */
 export function ruleTag(locale, language) {
   const normLocale = normTag(locale);
@@ -1027,7 +1062,7 @@ export class PoFiles {
     if (this.sourcePath !== null && locale === this.sourceLocale) {
       // That path is the template (`source_path`), never a translation.
       eprint(`warning: ${locale} is the source locale; nothing written to ${this.sourcePath}`);
-      return;
+      return [];
     }
     const target = this.pathForLocale(root, locale);
     let source = null;
@@ -1050,7 +1085,7 @@ export class PoFiles {
       eprint(
         `warning: ${locale}: ${target} does not exist and there is no source file to create it from; nothing written`,
       );
-      return;
+      return [];
     }
 
     const byKey = new Map(po.entries().filter((e) => !e.is_header).map((e) => [e.key, e]));
@@ -1161,12 +1196,14 @@ export class PoFiles {
           `as they were; a plain pull overwrites them with the approved translation`,
       );
     }
-    if (!changed) return;
+    const held = Object.values(refused).flat();
+    if (!changed) return held;
     fs.mkdirSync(parentOf(target), { recursive: true });
     const tmp = path.join(path.dirname(target), `.${path.basename(target)}.tmp`);
     // Bytes, so the line endings are exactly the file's own.
     fs.writeFileSync(tmp, encodeUtf8(po.dump()));
     fs.renameSync(tmp, target);
+    return held;
   }
 }
 

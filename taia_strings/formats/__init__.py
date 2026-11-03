@@ -21,7 +21,7 @@ from .code_json import SourceEntry, SourceScan
 class Format:
     name: str
     read_source_entries: Callable[..., list[SourceEntry]]
-    write_translations: Callable[..., None]
+    write_translations: Callable[..., "list[str] | None"]
     path_for_locale: Callable[[str | Path, str], Path]
     # Like read_source_entries, but also says which keys it left out as theme
     # labels, so push can tell the user instead of silently sending fewer keys.

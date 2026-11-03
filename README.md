@@ -141,7 +141,10 @@ If the project still has the old codes Android Studio creates (`values-iw`, `val
   to Taia as context for the translator.
 - **`<plurals>`** are pushed as one key with a form per `<item quantity="...">` (an `other`
   item is required). On pull the items are replaced with one per form Taia sends, in CLDR order,
-  and the `<plurals>` start tag is left as it is. A translation may leave a placeholder out of
+  and the `<plurals>` start tag is left as it is. If the file has a form Taia doesn't send and
+  the language uses it (Russian `many` against `one`/`other`), the key is left untouched and a
+  warning names it and the extra forms; remove the item if you don't need it, then run
+  `pull --full`. A form the language never uses (`zero` in Russian) is replaced. A translation may leave a placeholder out of
   every form but `other` ("one file" for "%d file"), and may not add one.
 - **Left alone, and named in a note on push and pull:** `translatable="false"`, a `<plurals>`
   with no `other` item, an unknown quantity, an empty item or a resource reference,
@@ -220,8 +223,9 @@ name both. Pull never writes the source language.
 - **Pull only touches `strings.<key>.localizations.<locale>`.** Every other language, including
   ones Taia doesn't pull, stays as it is. An approved translation gets `state: "translated"`,
   `pull --preview` gets `"needs_review"` (and never downgrades a translated string that already
-  holds the same text). A plural becomes exactly the categories Taia sends, sorted. A key the
-  catalog lacks isn't added; a note counts them.
+  holds the same text). A plural becomes exactly the categories Taia sends, sorted, unless the entry already has a form Taia doesn't send: then it is left untouched
+  and a warning names the key and the form. A key the catalog lacks isn't added; a note
+  counts them.
 - **The file is written in Xcode's own layout** (2-space indent, `"key" : value`, `/` escaped
   only if the file already escaped it, trailing newline and BOM kept), so a pull changes the
   lines it has to and nothing else. A pull with nothing new doesn't touch the file. If your

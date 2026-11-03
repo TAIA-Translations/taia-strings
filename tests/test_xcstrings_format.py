@@ -562,10 +562,31 @@ def test_a_plural_is_written_with_the_servers_categories_sorted(tmp_path):
     assert _xc().load(root / CATALOG).canonical
 
 
+def test_a_plural_with_more_forms_than_the_export_is_refused_not_trimmed(tmp_path, capsys):
+    root = _root(tmp_path)
+    _pull(root, plurals={"%lld items": RU}, locale="ru")
+    before = (root / CATALOG).read_bytes()
+    held = _fmt().write_translations(
+        root, "ru", {}, plurals={"%lld items": {"one": "%lld a", "other": "%lld b"}},
+        language="ru",
+    )
+    assert held == ["%lld items"]
+    assert (root / CATALOG).read_bytes() == before
+    assert list(_loc(root, "%lld items", "ru")["variations"]["plural"]) == [
+        "few", "many", "one", "other"
+    ]
+    err = capsys.readouterr().err
+    assert (
+        "warning: ru: left '%lld items' untouched: the file has `few`, `many`, which Taia "
+        "doesn't send for ru. Remove those items if you don't need them, then run pull --full."
+    ) in err
+
+
 def test_a_plural_becomes_exactly_what_the_server_sent(tmp_path):
     root = _root(tmp_path)
-    _pull(root, plurals={"%lld items": {"other": "%lld Dinge"}})
-    assert _loc(root, "%lld items", "de") == {
+    # A locale the catalog has no entry for yet; an existing one with more forms is refused.
+    _pull(root, plurals={"%lld items": {"other": "%lld Dinge"}}, locale="ja")
+    assert _loc(root, "%lld items", "ja") == {
         "variations": {"plural": {"other": _unit("translated", "%lld Dinge")}}
     }
 

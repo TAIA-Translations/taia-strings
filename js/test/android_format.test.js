@@ -1659,6 +1659,83 @@ test('items are replaced in CLDR order with escaping and the rest is identical',
   assert.deepEqual(itemsOf(de(root), 'cart_items'), { one: '%d Artikel', other: "%d Artikel's" });
 });
 
+test('a plural with more forms than the export is refused, not trimmed', (t) => {
+  const cap = capture(t);
+  const root = fixtureRoot(t);
+  const pl = at(root, `${RES}/values-pl/strings.xml`);
+  const before = utf8(pl);
+  const held = fmt().writeTranslations(root, 'pl', asMap({ cancel: 'Przerwij' }), {
+    plurals: asPlurals({ cart_items: { one: '%d a', other: '%d b' } }),
+    language: 'pl',
+  });
+  assert.deepEqual(held, ['cart_items']);
+  assert.deepEqual(Object.keys(itemsOf(pl, 'cart_items')), ['one', 'few', 'many', 'other']);
+  assert.equal(utf8(pl), before.replace('Anuluj', 'Przerwij'));
+  assert.ok(cap.read().includes(
+    "warning: pl: left 'cart_items' untouched: the file has `few`, `many`, which Taia doesn't send " +
+      "for pl. Remove those items if you don't need them, then run pull --full."));
+});
+
+function writePlurals(root, loc, items) {
+  const file = at(root, `${RES}/values-${loc}/strings.xml`);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <plurals name="cart_items">\n' +
+    items.map((q) => `        <item quantity="${q}">%d ${q}</item>\n`).join('') + '    </plurals>\n</resources>\n');
+  return file;
+}
+
+test('a form the language never uses is replaced', (t) => {
+  const cap = capture(t);
+  const root = fixtureRoot(t);
+  const ru = writePlurals(root, 'ru', ['zero', 'one', 'few', 'many', 'other']);
+  const held = fmt().writeTranslations(root, 'ru', asMap({}), {
+    plurals: asPlurals({ cart_items: { one: '%d a', few: '%d b', many: '%d c', other: '%d d' } }), language: 'ru',
+  });
+  assert.deepEqual(held, []);
+  assert.deepEqual(Object.keys(itemsOf(ru, 'cart_items')), ['one', 'few', 'many', 'other']);
+  assert.equal(cap.read(), "note: ru: 'cart_items': dropped `zero`, which ru never uses\n");
+  const ja = writePlurals(root, 'ja', ['one', 'other']);
+  assert.deepEqual(fmt().writeTranslations(root, 'ja', asMap({}), {
+    plurals: asPlurals({ cart_items: { other: '%d x' } }), language: 'ja',
+  }), []);
+  assert.deepEqual(Object.keys(itemsOf(ja, 'cart_items')), ['other']);
+});
+
+for (const [loc, onDisk, exp] of [
+  ['fr', ['one', 'many', 'other'], { one: '%d a', other: '%d b' }],
+  ['cs', ['one', 'few', 'many', 'other'], { one: '%d a', few: '%d b', other: '%d c' }],
+]) {
+  test(`CLDR many is used in ${loc}, so the key is held`, (t) => {
+    const cap = capture(t);
+    const root = fixtureRoot(t);
+    const file = writePlurals(root, loc, onDisk);
+    const before = utf8(file);
+    const held = fmt().writeTranslations(root, loc, asMap({}), {
+      plurals: asPlurals({ cart_items: exp }), language: loc,
+    });
+    assert.deepEqual(held, ['cart_items']);
+    assert.equal(utf8(file), before);
+    assert.ok(cap.read().includes('the file has `many`'));
+  });
+}
+
+test('a used form is held even beside a dead one; an unknown language holds on any extra', (t) => {
+  const cap = capture(t);
+  const root = fixtureRoot(t);
+  const ru = writePlurals(root, 'ru', ['zero', 'one', 'many', 'other']);
+  const before = utf8(ru);
+  const held = fmt().writeTranslations(root, 'ru', asMap({}), {
+    plurals: asPlurals({ cart_items: { one: '%d a', other: '%d d' } }), language: 'ru',
+  });
+  assert.deepEqual(held, ['cart_items']);
+  assert.equal(utf8(ru), before);
+  assert.ok(cap.read().includes("left 'cart_items' untouched: the file has `zero`, `many`, which Taia doesn't send"));
+  writePlurals(root, 'xx', ['zero', 'other']);
+  assert.deepEqual(fmt().writeTranslations(root, 'xx', asMap({}), {
+    plurals: asPlurals({ cart_items: { other: '%d x' } }), language: 'xx',
+  }), ['cart_items']);
+});
+
 test('four forms and the start tag attributes are kept', (t) => {
   const root = fixtureRoot(t);
   const sl = at(root, `${RES}/values-sl/strings.xml`);

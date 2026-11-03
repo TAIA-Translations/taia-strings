@@ -1,4 +1,4 @@
-// Apple `.strings` files (taia-ops #594): reader and writer (port of
+// Apple `.strings` files: reader and writer (port of
 // taia_strings/formats/ios_strings.py; the module docstring there is the full description of the
 // behaviour and applies unchanged).
 //

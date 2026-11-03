@@ -170,6 +170,42 @@ def plural_rule(language: str) -> tuple[int, str, tuple[str, ...]] | None:
     return GETTEXT_PLURALS.get(tag) or GETTEXT_PLURALS.get(re.split(r"[-_]", tag)[0])
 
 
+def held_warning(locale: str, language: str, key: str, extra: list[str]) -> str:
+    """The warning for a plural left untouched because the file has forms Taia did not send."""
+    forms = ", ".join(f"`{q}`" for q in extra)
+    return (
+        f"warning: {locale}: left {key!r} untouched: the file has {forms}, which Taia "
+        f"doesn't send for {language}. Remove {'that item' if len(extra) == 1 else 'those items'} "
+        f"if you don't need {'it' if len(extra) == 1 else 'them'}, then run pull --full."
+    )
+
+
+# CLDR cardinal plural categories per language, from Babel 2.16.0 (CLDR 45, the version
+# taia-cat pins): `Locale.parse(tag).plural_form` keys plus `other`. This is what Android's ICU
+# uses at runtime, unlike the gettext rows above (which fold `many` into `other`). The same table
+# is in js/src/formats/po_files.js; keep them identical. A language not listed has no entry.
+CLDR_CATEGORIES: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(("id", "ja", "km", "ko", "lo", "ms", "my", "th", "vi", "zh",), ("other",)),
+    **dict.fromkeys(("af", "am", "az", "bg", "bn", "da", "de", "el", "en", "et", "eu", "fa", "fi", "fil", "gl", "gu", "hi", "hu", "hy", "is", "ka", "kk", "kn", "lb", "mk", "ml", "mn", "mr", "nb", "ne", "nl", "nn", "no", "si", "sq", "sv", "sw", "ta", "te", "tr", "ur", "uz", "zu",), ("one", "other")),
+    **dict.fromkeys(("ca", "es", "fr", "it", "pt", "pt-br", "pt-pt",), ("one", "many", "other")),
+    **dict.fromkeys(("sl",), ("one", "two", "few", "other")),
+    **dict.fromkeys(("be", "cs", "lt", "pl", "ru", "sk", "uk",), ("one", "few", "many", "other")),
+    **dict.fromkeys(("bs", "hr", "ro", "sr",), ("one", "few", "other")),
+    **dict.fromkeys(("lv",), ("zero", "one", "other")),
+    **dict.fromkeys(("ar", "cy",), ("zero", "one", "two", "few", "many", "other")),
+    **dict.fromkeys(("ga", "mt",), ("one", "two", "few", "many", "other")),
+    **dict.fromkeys(("he",), ("one", "two", "other")),
+}
+
+
+def used_plural_categories(locale: str, language: str | None) -> frozenset[str] | None:
+    """The CLDR cardinal categories the language uses at runtime, or None when the table
+    above does not list it (the caller then treats every on-disk form as used)."""
+    tag = rule_tag(locale, language).strip().lower().replace("_", "-")
+    cats = CLDR_CATEGORIES.get(tag) or CLDR_CATEGORIES.get(re.split(r"[-_]", tag)[0])
+    return frozenset(cats) if cats else None
+
+
 def rule_tag(locale: str, language: str | None) -> str:
     """The tag whose rule applies: the locale if the table knows it (`pt-BR` finds the `pt-br`
     row even when `locale_map` sends it to the Taia language `pt`), else the Taia language.
@@ -1054,8 +1090,9 @@ class PoFiles:
         approved: bool = True,
         plurals: dict[str, dict[str, str]] | None = None,
         language: str | None = None,
-    ) -> None:
+    ) -> list[str]:
         """Set msgstr for each translated key; write the file only if something changed.
+        Returns the plural keys it refused, so pull does not count them as pulled.
 
         `approved` is False for `pull --preview`, whose text may be a draft: then
         fuzzy entries are left as they are. `plurals` is the export's `{key: {cldr category:
@@ -1069,7 +1106,7 @@ class PoFiles:
                 f"warning: {locale} is the source locale; nothing written to {self.source_path}",
                 file=sys.stderr,
             )
-            return
+            return []
         target = self.path_for_locale(root, locale)
         source: PoFile | None = None
         if source_locale is not None and source_locale != locale:
@@ -1095,7 +1132,7 @@ class PoFiles:
                 f"to create it from; nothing written",
                 file=sys.stderr,
             )
-            return
+            return []
 
         by_key = {e.key: e for e in po.entries() if not e.is_header}
         changed = False
@@ -1202,13 +1239,15 @@ class PoFiles:
                 f"overwrites them with the approved translation",
                 file=sys.stderr,
             )
+        held = [k for keys in refused.values() for k in keys]
         if not changed:
-            return
+            return held
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target.parent / f".{target.name}.tmp"
         # Bytes, so the line endings are exactly the file's own.
         tmp_path.write_bytes(po.dump().encode("utf-8"))
         os.replace(tmp_path, target)
+        return held
 
     @staticmethod
     def _refusal_warning(

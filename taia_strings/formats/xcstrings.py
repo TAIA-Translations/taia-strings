@@ -54,6 +54,7 @@ from ..errors import ConfigError
 from .android_files import CLDR_ORDER
 from .code_json import SourceEntry, SourceScan
 from .ios_strings import placeholders, write_atomic
+from .po_files import held_warning
 
 DEFAULT_PATH = "Localizable.xcstrings"
 _BOM = b"\xef\xbb\xbf"
@@ -426,8 +427,11 @@ class XcStrings:
         approved: bool = True,
         plurals: dict[str, dict[str, str]] | None = None,
         language: str | None = None,
-    ) -> None:
-        """Set the `<locale>` localization of each translated string; write only on a change."""
+    ) -> list[str]:
+        """Set the `<locale>` localization of each translated string; write only on a change.
+        A plural that has a form the export lacks is left as it is, with a warning:
+        replacing the set would delete a translated form. Returns those keys, so pull does
+        not count them as written."""
         plurals = plurals or {}
         path = self.path_for_locale(root, locale)
         source_locale = source_locale or self.source_locale
@@ -436,13 +440,13 @@ class XcStrings:
                 f"warning: {locale} is the source locale; nothing written to {path}",
                 file=sys.stderr,
             )
-            return
+            return []
         if not path.is_file():
             print(
                 f"warning: {locale}: no catalog ({path}) to write into; nothing written",
                 file=sys.stderr,
             )
-            return
+            return []
         doc = load(path)
         self._check_source(doc, source_locale)
         if self._norm(locale) == self._norm(doc.source):
@@ -450,12 +454,13 @@ class XcStrings:
                 f"warning: {locale} is the catalog's sourceLanguage; nothing written to {path}",
                 file=sys.stderr,
             )
-            return
+            return []
 
         state = "translated" if approved else "needs_review"
         missing: list[str] = []
         left: Counter[str] = Counter()
         refused: list[tuple[str, str]] = []
+        held: list[tuple[str, list[str]]] = []  # plural, its on-disk forms the export lacks
         changed = 0
         # The spelling the catalog already uses for this locale, found across every string
         # once, so a key with no localization yet is written the same way.
@@ -582,6 +587,11 @@ class XcStrings:
                 leave(key, "unsupported")
                 continue
             old = old or {}
+            extra = [c for c in CLDR_ORDER if c in old and c not in forms]
+            if extra:
+                # Apple may use any category (`zero`) in any language, so any extra form holds.
+                held.append((key, extra))
+                continue
             new = {}
             for c in sorted(forms):
                 unit = old.get(c, {}).get("stringUnit") if isinstance(old.get(c), dict) else None
@@ -605,6 +615,11 @@ class XcStrings:
             )
         if left:
             print(f"note: {locale}: left alone: {_counts(left)}", file=sys.stderr)
+        for key, extra in held[:5]:
+            print(held_warning(locale, language or locale, key, extra), file=sys.stderr)
+        if len(held) > 5:
+            print(f"warning: {locale}: and {len(held) - 5} more plural(s) left untouched",
+                  file=sys.stderr)
         if refused:
             shown = ", ".join(f"{k!r} ({why})" for k, why in refused[:5])
             more = f" and {len(refused) - 5} more" if len(refused) > 5 else ""
@@ -614,7 +629,7 @@ class XcStrings:
                 file=sys.stderr,
             )
         if not changed:
-            return
+            return [k for k, _ in held]
         if not doc.canonical:
             print(
                 f"note: {path}: was not in Xcode's own layout, so the diff is larger than the "
@@ -622,3 +637,4 @@ class XcStrings:
                 file=sys.stderr,
             )
         write_atomic(path, doc.encode())
+        return [k for k, _ in held]
