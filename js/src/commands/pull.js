@@ -92,7 +92,7 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
     return { unchanged: true, written: 0, reported_removed: 0, not_ready: 0, delta: false };
   }
 
-  // Docusaurus' own theme.* labels are never written (#406) unless the user opted in.
+  // Docusaurus' own theme.* labels are never written unless the user opted in.
   const rawTranslations = truthy(payload.get('translations')) ? payload.get('translations') : new Map();
   const [translations, skippedTheme] = fmt.splitThemeKeys(rawTranslations, config.includeTheme);
   // Plural keys come in their own object; a malformed value for one key is ignored.
@@ -135,20 +135,25 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
     plurals = new Map();
   }
 
+  // Plural keys the format refused to write: the warning names them and they are not counted
+  // as written. The cursor still advances (holding it back would re-download everything and
+  // overwrite hand edits); the warning says to run `pull --full`.
+  let held = [];
   if (translations.size || plurals.size) {
-    fmt.writeTranslations(config.dir, locale, translations, {
+    const refusedKeys = fmt.writeTranslations(config.dir, locale, translations, {
       includeTheme: config.includeTheme,
       approved: !args.preview,
       ...(fmt.supportsPlurals ? { plurals, language } : {}),
     });
+    if (Array.isArray(refusedKeys)) held = refusedKeys;
   }
 
   if (args.preview) {
-    // --preview never deletes anything, now or later (Q-80, taia-ops #318), and never
+    // --preview never deletes anything, now or later, and never
     // advances the cursor a plain pull relies on.
     const written = sortedCp([
       ...[...translations].filter(([, v]) => typeof v === 'string' && v).map(([k]) => k),
-      ...[...plurals].filter(([, v]) => truthy(v)).map(([k]) => k),
+      ...[...plurals].filter(([k, v]) => truthy(v) && !held.includes(k)).map(([k]) => k),
     ]);
     if (written.length) {
       let list = written.slice(0, PREVIEW_KEYS_SHOWN).map(pyRepr).join(', ');
@@ -168,7 +173,7 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
 
   return {
     unchanged: false,
-    written: translations.size + plurals.size,
+    written: translations.size + plurals.size - held.filter((k) => plurals.has(k)).length,
     reported_removed: removed.length,
     not_ready: notReady.length,
     delta: isDelta,

@@ -247,10 +247,144 @@ def test_skipped_kinds_are_counted_in_one_note(tmp_path, capsys):
     _entries(root)
     err = capsys.readouterr().err
     assert err.count("note:") == 1
-    for part in ("1 marked shouldTranslate false", "1 stale", "1 with device variations",
+    for part in ("1 marked shouldTranslate false", "1 with device variations",
                  "1 with substitutions"):
         assert part in err
+    assert "stale" not in err.split("warning:")[0]  # stale has its own warning
     assert "Localizable.xcstrings" in err
+
+
+def _stale_catalog(count: int) -> str:
+    strings = {"Live": {}}
+    for i in range(count):
+        strings[f"old_{i}"] = {"extractionState": "stale"}
+    return _catalog(strings)
+
+
+def _stale_scan(tmp_path, count, include_stale=False):
+    root = tmp_path / "p"
+    _write(root, CATALOG, _stale_catalog(count))
+    fmt = get_format("xcstrings", None, "en", include_stale=include_stale)
+    return fmt.scan_source(root, "en"), root
+
+
+def test_push_warns_how_many_stale_keys_it_skipped_and_how_to_include_them(tmp_path, capsys):
+    scan, root = _stale_scan(tmp_path, 3)
+    assert [e.key for e in scan.entries] == ["Live"]
+    err = capsys.readouterr().err
+    assert err.count("warning:") == 1
+    assert "skipped 3 string(s) Xcode marks stale: 'old_0', 'old_1', 'old_2'." in err
+    assert "--include-stale" in err and "built in code" in err
+    assert str(root / CATALOG) in err
+
+
+def test_the_stale_warning_names_at_most_five_keys(tmp_path, capsys):
+    _stale_scan(tmp_path, 8)
+    err = capsys.readouterr().err
+    assert "skipped 8 string(s)" in err
+    for i in range(5):
+        assert f"'old_{i}'" in err
+    for i in range(5, 8):
+        assert f"'old_{i}'" not in err
+    assert "and 3 more" in err
+
+
+def test_five_stale_keys_are_all_named_without_a_more(tmp_path, capsys):
+    _stale_scan(tmp_path, 5)
+    err = capsys.readouterr().err
+    assert "'old_4'" in err and "more" not in err
+
+
+def test_include_stale_pushes_the_stale_keys_and_says_nothing(tmp_path, capsys):
+    scan, _ = _stale_scan(tmp_path, 3, include_stale=True)
+    assert [e.key for e in scan.entries] == ["Live", "old_0", "old_1", "old_2"]
+    assert capsys.readouterr().err == ""
+
+
+def test_no_stale_warning_when_there_are_no_stale_keys(tmp_path, capsys):
+    _stale_scan(tmp_path, 0)
+    assert capsys.readouterr().err == ""
+
+
+def test_pull_leaves_stale_keys_alone_unless_include_stale(tmp_path, capsys):
+    root = tmp_path / "p"
+    _write(root, CATALOG, _stale_catalog(1))
+    before = (root / CATALOG).read_bytes()
+    get_format("xcstrings", None, "en").write_translations(
+        root, "de", {"old_0": "Alt"}, approved=True, plurals={}
+    )
+    assert (root / CATALOG).read_bytes() == before
+    assert "1 stale" in capsys.readouterr().err
+    get_format("xcstrings", None, "en", include_stale=True).write_translations(
+        root, "de", {"old_0": "Alt"}, approved=True, plurals={}
+    )
+    assert _loc(root, "old_0", "de") == _unit("translated", "Alt")
+    assert _data(root)["strings"]["old_0"]["extractionState"] == "stale"
+
+
+def test_a_stale_key_that_would_be_empty_even_with_the_flag_is_not_named(tmp_path, capsys):
+    root = tmp_path / "p"
+    strings = {"Live": {}, "old_a": {"extractionState": "stale"},
+               "old_empty": {"extractionState": "stale", "localizations": {"en": _unit("new", " ")}},
+               "old_sub": {"extractionState": "stale", "localizations": {"en": _unit("new", "%#@x@")}}}
+    _write(root, CATALOG, _catalog(strings))
+    _fmt().scan_source(root, "en")
+    err = capsys.readouterr().err
+    assert "skipped 1 string(s) Xcode marks stale: 'old_a'." in err
+    assert "old_empty" not in err and "old_sub" not in err
+    assert "1 with substitutions" in err
+
+
+def test_pull_note_for_stale_keys_says_how_to_get_them(tmp_path, capsys):
+    root = tmp_path / "p"
+    _write(root, CATALOG, _stale_catalog(1))
+    _fmt().write_translations(root, "de", {"old_0": "Alt"}, approved=True, plurals={})
+    err = capsys.readouterr().err
+    assert "1 stale (Xcode found no use in the code)" in err
+    assert "no longer in the code" not in err
+    assert "pull --full --include-stale" in err
+    get_format("xcstrings", None, "en", include_stale=True).write_translations(
+        root, "de", {"old_0": "Alt"}, approved=True, plurals={}
+    )
+    assert "--include-stale" not in capsys.readouterr().err
+
+
+def test_cli_archive_missing_does_not_archive_a_skipped_stale_key(
+    tmp_path, base_env, run_cli, fake_taia
+):
+    root = _root(tmp_path)
+    env = _env(base_env, root)
+    fake_taia.add_job(PROJECT_ID, "de")
+    assert run_cli(["push", "--format", "xcstrings", "--include-stale"], env).exit_code == 0
+    segments = fake_taia.state.projects[PROJECT_ID].segments
+    assert "Old banner" in segments
+    result = run_cli(["push", "--format", "xcstrings", "--archive-missing", "--force-archive"], env)
+    assert result.exit_code == 0, result.stderr
+    assert "Old banner" in segments and not getattr(segments["Old banner"], "archived", False)
+    assert "no longer in your files" not in result.stdout
+
+
+def test_cli_a_never_pushed_stale_key_neither_warns_nor_blocks_archiving(
+    tmp_path, base_env, run_cli, fake_taia
+):
+    root = _root(tmp_path)
+    env = _env(base_env, root)
+    fake_taia.add_job(PROJECT_ID, "de")
+    plain = run_cli(["push", "--format", "xcstrings"], env)
+    assert plain.exit_code == 0, plain.stderr
+    assert "does not contain" not in plain.stderr
+    # a key that really left the catalog
+    data = _data(root)
+    data["strings"]["Gone"] = {}
+    _write(root, "Other.xcstrings", json.dumps(data))
+    assert run_cli(["push", "--format", "xcstrings", "--path", "Other.xcstrings"], env).exit_code == 0
+    segments = fake_taia.state.projects[PROJECT_ID].segments
+    assert "Gone" in segments
+    result = run_cli(["push", "--format", "xcstrings", "--archive-missing", "--force-archive"], env)
+    assert result.exit_code == 0, result.stderr
+    assert "does not contain" not in result.stderr
+    assert segments["Gone"].archived and not segments["Cancel"].archived
+    assert "Old banner" not in segments  # never pushed, so nothing to archive
 
 
 def test_a_clean_catalog_prints_no_note(tmp_path, capsys):
@@ -562,10 +696,31 @@ def test_a_plural_is_written_with_the_servers_categories_sorted(tmp_path):
     assert _xc().load(root / CATALOG).canonical
 
 
+def test_a_plural_with_more_forms_than_the_export_is_refused_not_trimmed(tmp_path, capsys):
+    root = _root(tmp_path)
+    _pull(root, plurals={"%lld items": RU}, locale="ru")
+    before = (root / CATALOG).read_bytes()
+    held = _fmt().write_translations(
+        root, "ru", {}, plurals={"%lld items": {"one": "%lld a", "other": "%lld b"}},
+        language="ru",
+    )
+    assert held == ["%lld items"]
+    assert (root / CATALOG).read_bytes() == before
+    assert list(_loc(root, "%lld items", "ru")["variations"]["plural"]) == [
+        "few", "many", "one", "other"
+    ]
+    err = capsys.readouterr().err
+    assert (
+        "warning: ru: left '%lld items' untouched: the file has `few`, `many`, which Taia "
+        "doesn't send for ru. Remove those items if you don't need them, then run pull --full."
+    ) in err
+
+
 def test_a_plural_becomes_exactly_what_the_server_sent(tmp_path):
     root = _root(tmp_path)
-    _pull(root, plurals={"%lld items": {"other": "%lld Dinge"}})
-    assert _loc(root, "%lld items", "de") == {
+    # A locale the catalog has no entry for yet; an existing one with more forms is refused.
+    _pull(root, plurals={"%lld items": {"other": "%lld Dinge"}}, locale="ja")
+    assert _loc(root, "%lld items", "ja") == {
         "variations": {"plural": {"other": _unit("translated", "%lld Dinge")}}
     }
 
@@ -638,6 +793,36 @@ def test_cli_push_sends_keys_forms_and_context(tmp_path, base_env, run_cli, fake
     assert segments["open_docs"].context == "Link label in the footer"
     assert segments["%lld items"].forms == {"one": "%lld item", "other": "%lld items"}
     assert "shouldTranslate" in result.stderr
+
+
+def test_cli_push_skips_stale_keys_with_a_warning_and_include_stale_sends_them(
+    tmp_path, base_env, run_cli, fake_taia
+):
+    root = _root(tmp_path)
+    fake_taia.add_job(PROJECT_ID, "de")
+    result = run_cli(["push", "--format", "xcstrings"], _env(base_env, root))
+    assert result.exit_code == 0, result.stderr
+    assert "Old banner" not in fake_taia.state.projects[PROJECT_ID].segments
+    assert "warning:" in result.stderr and "skipped 1 string(s) Xcode marks stale: 'Old banner'" in result.stderr
+    assert "--include-stale" in result.stderr
+    result = run_cli(["push", "--format", "xcstrings", "--include-stale"], _env(base_env, root))
+    assert result.exit_code == 0, result.stderr
+    assert "Old banner" in fake_taia.state.projects[PROJECT_ID].segments
+    assert "warning:" not in result.stderr and "--include-stale" not in result.stderr
+
+
+def test_cli_pull_writes_stale_keys_only_with_include_stale(
+    tmp_path, base_env, run_cli, fake_taia
+):
+    root = _root(tmp_path)
+    env = _env(base_env, root)
+    fake_taia.add_job(PROJECT_ID, "es")
+    fake_taia.set_translation(PROJECT_ID, "Old banner", "es", "Cartel viejo", status="approved")
+    assert run_cli(["pull", "--format", "xcstrings", "--locale", "es"], env).exit_code == 0
+    assert _loc(root, "Old banner", "es") is None
+    result = run_cli(["pull", "--format", "xcstrings", "--locale", "es", "--full", "--include-stale"], env)
+    assert result.exit_code == 0, result.stderr
+    assert _loc(root, "Old banner", "es") == _unit("translated", "Cartel viejo")
 
 
 def test_cli_push_with_a_different_source_language_is_an_error(

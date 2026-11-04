@@ -45,6 +45,11 @@ INCLUDE_THEME_HELP = (
     "(config: include_theme = true)"
 )
 
+INCLUDE_STALE_HELP = (
+    "xcstrings only: also handle strings Xcode marks stale (extractionState \"stale\"), "
+    "which are skipped by default"
+)
+
 
 def _add_global_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--api-key", default=None, help="Taia API key (env: TAIA_API_KEY)")
@@ -118,6 +123,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=INCLUDE_THEME_HELP,
     )
     push_parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        default=None,
+        help=INCLUDE_STALE_HELP,
+    )
+    push_parser.add_argument(
         "--archive-missing",
         action="store_true",
         default=None,
@@ -170,6 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=INCLUDE_THEME_HELP,
     )
+    pull_parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        default=None,
+        help=INCLUDE_STALE_HELP,
+    )
     pull_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
     translate_parser = subparsers.add_parser(
@@ -210,7 +227,13 @@ def main(argv: list[str] | None = None) -> int:
         config = resolve_config(args, os.environ)
         if args.command in ("push", "pull"):
             source_locale = getattr(args, "source_locale", None) or config.source_locale
-            fmt = get_format(config.format, config.path, source_locale, config.source_path)
+            fmt = get_format(
+                config.format,
+                config.path,
+                source_locale,
+                config.source_path,
+                include_stale=config.include_stale,
+            )
             if args.command == "push":
                 return push_cmd.run(args, config, fmt)
             return pull_cmd.run(args, config, fmt)

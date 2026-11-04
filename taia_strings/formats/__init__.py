@@ -21,7 +21,7 @@ from .code_json import SourceEntry, SourceScan
 class Format:
     name: str
     read_source_entries: Callable[..., list[SourceEntry]]
-    write_translations: Callable[..., None]
+    write_translations: Callable[..., "list[str] | None"]
     path_for_locale: Callable[[str | Path, str], Path]
     # Like read_source_entries, but also says which keys it left out as theme
     # labels, so push can tell the user instead of silently sending fewer keys.
@@ -105,9 +105,9 @@ def ios_strings_format(path: str, source_locale: str) -> Format:
     )
 
 
-def xcstrings_format(path: str, source_locale: str) -> Format:
+def xcstrings_format(path: str, source_locale: str, include_stale: bool = False) -> Format:
     """The Xcode String Catalog format for one `path` (see `xcstrings`)."""
-    files = xcstrings.XcStrings(path, source_locale)
+    files = xcstrings.XcStrings(path, source_locale, include_stale)
     return Format(
         name="xcstrings",
         read_source_entries=files.read_source_entries,
@@ -138,6 +138,7 @@ def get_format(
     path: str | None = None,
     source_locale: str = "en",
     source_path: str | None = None,
+    include_stale: bool = False,
 ) -> Format:
     if source_path is not None and name != "po":
         raise ConfigError(f"source_path is only used by format 'po', not '{name}'")
@@ -157,7 +158,7 @@ def get_format(
         )
     if name == "xcstrings":
         return xcstrings_format(
-            xcstrings.DEFAULT_PATH if path is None else path, source_locale
+            xcstrings.DEFAULT_PATH if path is None else path, source_locale, include_stale
         )
     if path is not None:
         raise ConfigError(

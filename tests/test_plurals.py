@@ -574,6 +574,27 @@ def test_android_four_forms_and_the_start_tag_attributes_are_kept(tmp_path):
         "%d produktu", "%d d").replace("%d a", "%d a")  # only item text changed
 
 
+def test_android_a_plural_with_more_forms_than_the_export_is_refused_not_trimmed(
+    tmp_path, capsys
+):
+    root = _and_root(tmp_path)
+    pl = root / RES / "values-pl" / "strings.xml"
+    before = pl.read_bytes()
+    held = _and_fmt().write_translations(
+        root, "pl", {"cancel": "Przerwij"},
+        plurals={"cart_items": {"one": "%d a", "other": "%d b"}}, language="pl",
+    )
+    assert held == ["cart_items"]
+    # All four forms stay; the key that loses nothing is still pulled.
+    assert list(_items(pl, "cart_items")) == ["one", "few", "many", "other"]
+    assert pl.read_bytes() == before.replace(b"Anuluj", b"Przerwij")
+    err = capsys.readouterr().err
+    assert (
+        "warning: pl: left 'cart_items' untouched: the file has `few`, `many`, which Taia "
+        "doesn't send for pl. Remove those items if you don't need them, then run pull --full."
+    ) in err
+
+
 def test_android_a_plural_with_other_categories_gets_exactly_those_items(tmp_path):
     root = _and_root(tmp_path)
     path = root / RES / "values-de" / "strings.xml"
@@ -1258,3 +1279,195 @@ def test_android_a_new_plurals_element_copies_the_sources_formatted_attribute(tm
     _and_pull(root, "de", {"p": {"one": "%d y", "other": "%d ys"}})
     assert '<plurals name="p" formatted="false">' in tgt.read_text(encoding="utf-8")
     assert _items(tgt, "p") == {"one": "%d y", "other": "%d ys"}
+
+
+# --- a refused plural is not marked as pulled -------------------------------------------------
+
+
+def _apply(root, fmt_name, locale, language, plurals, cursor_log):
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from taia_strings.commands import pull
+
+    class _State:
+        def set_cursor(self, project, loc, version):
+            cursor_log.append((loc, version))
+
+        def save(self):
+            pass
+
+    config = SimpleNamespace(dir=root, include_theme=False, project_id="p")
+    fmt = get_format(fmt_name, "{locale}.po" if fmt_name == "po" else None, "en")
+    args = Namespace(dry_run=False, preview=False)
+    payload = {"translation_version": 7, "translations": {}, "plurals": plurals}
+    return pull._apply_payload(config, fmt, _State(), locale, language, payload, args)
+
+
+def _ru_target(root, items):
+    path = root / RES / "values-ru" / "strings.xml"
+    body = "".join(f'        <item quantity="{q}">%d {q}</item>\n' for q in items)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+        f'    <plurals name="cart_items">\n{body}    </plurals>\n</resources>\n',
+        encoding="utf-8",
+    )
+    return path
+
+
+RU_FULL = {"one": "%d a", "few": "%d b", "many": "%d c", "other": "%d d"}
+
+
+def test_android_a_form_the_language_never_uses_is_replaced(tmp_path, capsys):
+    root = _and_root(tmp_path)
+    path = _ru_target(root, ["zero", "one", "few", "many", "other"])
+    held = _and_fmt().write_translations(
+        root, "ru", {}, plurals={"cart_items": RU_FULL}, language="ru"
+    )
+    assert held == []
+    assert list(_items(path, "cart_items")) == ["one", "few", "many", "other"]
+    assert capsys.readouterr().err == (
+        "note: ru: 'cart_items': dropped `zero`, which ru never uses\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("loc", "on_disk", "export"),
+    [
+        ("fr", ["one", "many", "other"], {"one": "%d a", "other": "%d b"}),
+        ("cs", ["one", "few", "many", "other"], {"one": "%d a", "few": "%d b", "other": "%d c"}),
+    ],
+)
+def test_android_cldr_many_is_used_so_the_key_is_held(tmp_path, capsys, loc, on_disk, export):
+    root = _and_root(tmp_path)
+    path = root / RES / f"values-{loc}" / "strings.xml"
+    path.parent.mkdir(parents=True)
+    body = "".join(f'        <item quantity="{q}">%d {q}</item>\n' for q in on_disk)
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n'
+        f'    <plurals name="cart_items">\n{body}    </plurals>\n</resources>\n',
+        encoding="utf-8",
+    )
+    before = path.read_bytes()
+    held = _and_fmt().write_translations(
+        root, loc, {}, plurals={"cart_items": export}, language=loc
+    )
+    assert held == ["cart_items"] and path.read_bytes() == before
+    assert "the file has `many`" in capsys.readouterr().err
+
+
+def test_android_a_copied_english_one_in_japanese_is_replaced(tmp_path):
+    root = _and_root(tmp_path)
+    path = root / RES / "values-ja" / "strings.xml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <plurals name="cart_items">\n'
+        '        <item quantity="one">%d</item>\n        <item quantity="other">%d</item>\n'
+        "    </plurals>\n</resources>\n",
+        encoding="utf-8",
+    )
+    held = _and_fmt().write_translations(
+        root, "ja", {}, plurals={"cart_items": {"other": "%d 件"}}, language="ja"
+    )
+    assert held == [] and _items(path, "cart_items") == {"other": "%d 件"}
+
+
+def test_android_a_used_form_is_held_a_dead_one_beside_it_is_not_the_reason(tmp_path, capsys):
+    root = _and_root(tmp_path)
+    path = _ru_target(root, ["zero", "one", "many", "other"])
+    before = path.read_bytes()
+    held = _and_fmt().write_translations(
+        root, "ru", {}, plurals={"cart_items": {"one": "%d a", "other": "%d d"}}, language="ru"
+    )
+    assert held == ["cart_items"] and path.read_bytes() == before
+    err = capsys.readouterr().err
+    assert "left 'cart_items' untouched: the file has `zero`, `many`, which Taia doesn't send" in err
+
+
+def test_android_a_language_outside_the_table_holds_on_any_extra_form(tmp_path):
+    root = _and_root(tmp_path)
+    path = root / RES / "values-xx" / "strings.xml"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <plurals name="cart_items">\n'
+        '        <item quantity="zero">%d</item>\n        <item quantity="other">%d</item>\n'
+        "    </plurals>\n</resources>\n",
+        encoding="utf-8",
+    )
+    held = _and_fmt().write_translations(
+        root, "xx", {}, plurals={"cart_items": {"other": "%d x"}}, language="xx"
+    )
+    assert held == ["cart_items"]
+
+
+def test_pull_advances_the_cursor_past_a_held_android_plural_but_does_not_count_it(
+    tmp_path, capsys
+):
+    root = _and_root(tmp_path)
+    log: list = []
+    held = {"cart_items": {"one": "%d a", "other": "%d b"}}
+    report = _apply(root, "android", "pl", "pl", held, log)
+    assert log == [("pl", 7)] and report["written"] == 0
+    assert "left 'cart_items' untouched" in capsys.readouterr().err
+
+
+def test_pull_writes_the_accepted_key_beside_a_held_one(tmp_path, capsys):
+    root = _and_root(tmp_path)
+    pl = root / RES / "values-pl" / "strings.xml"
+    log: list = []
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from taia_strings.commands import pull
+
+    class _State:
+        def set_cursor(self, project, loc, version):
+            log.append((loc, version))
+
+        def save(self):
+            pass
+
+    payload = {
+        "translation_version": 3,
+        "translations": {"cancel": "Przerwij"},
+        "plurals": {"cart_items": {"one": "%d a", "other": "%d b"}},
+    }
+    report = pull._apply_payload(
+        SimpleNamespace(dir=root, include_theme=False, project_id="p"), _and_fmt(), _State(),
+        "pl", "pl", payload, Namespace(dry_run=False, preview=False),
+    )
+    assert report["written"] == 1 and log == [("pl", 3)]
+    assert "Przerwij" in pl.read_text(encoding="utf-8")
+    assert list(_items(pl, "cart_items")) == ["one", "few", "many", "other"]
+
+
+def test_pull_preview_does_not_list_a_held_plural_as_written(tmp_path, capsys):
+    root = _and_root(tmp_path)
+    from argparse import Namespace
+    from types import SimpleNamespace
+
+    from taia_strings.commands import pull
+
+    class _State:
+        def set_cursor(self, *a):
+            raise AssertionError("preview must not move the cursor")
+
+        def save(self):
+            pass
+
+    payload = {"translations": {}, "plurals": {"cart_items": {"one": "%d a", "other": "%d b"}}}
+    pull._apply_payload(
+        SimpleNamespace(dir=root, include_theme=False, project_id="p"), _and_fmt(), _State(),
+        "pl", "pl", payload, Namespace(dry_run=False, preview=True),
+    )
+    err = capsys.readouterr().err
+    assert "left 'cart_items' untouched" in err and "--preview wrote" not in err
+
+
+def test_pull_advances_the_cursor_past_a_refused_po_plural(tmp_path, capsys):
+    root = _po_root(tmp_path)
+    log: list = []
+    report = _apply(root, "po", "sl", "sl", {FILE_KEY: {"one": "a", "other": "d"}}, log)
+    assert log == [("sl", 7)] and report["written"] == 0
+    assert "did not send every plural form" in capsys.readouterr().err

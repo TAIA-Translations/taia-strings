@@ -922,6 +922,14 @@ ARGVS = [
     ["status"],
     ["push", "--source-locale", "zz"],
     ["push", "--force-archive", "--no-archive-missing", "--dry-run"],
+    # --include-stale: same flag on both, abbreviations included (`--include-` is now ambiguous)
+    ["push", "--include-stale", "--dry-run"],
+    ["pull", "--include-stale"],
+    ["push", "--include-s", "--dry-run"],
+    ["push", "--include-"],
+    ["pull", "--include-"],
+    ["push", "--format", "xcstrings", "--include-stale"],
+    ["status", "--include-stale"],
 ]
 
 

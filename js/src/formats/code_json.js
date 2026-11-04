@@ -1,12 +1,12 @@
 // Docusaurus `i18n/<locale>/` JSON translation files: reader and writer
 // (port of taia_strings/formats/code_json.py).
 //
-// Which files count (#407): `code.json`, plus every `*.json` sitting directly inside
+// Which files count: `code.json`, plus every `*.json` sitting directly inside
 // a plugin or theme folder. Keys from `code.json` stay bare; keys from any other
 // file are sent as `<path relative to i18n/<locale>/>#<key>`.
 //
 // Keys starting `theme.` are Docusaurus' own labels and are skipped on push and on
-// pull unless `include_theme` is set (#406).
+// pull unless `include_theme` is set.
 
 import fs from 'node:fs';
 import path from 'node:path';

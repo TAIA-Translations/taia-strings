@@ -35,8 +35,12 @@ created from the source file with the untranslated strings left out.
 
 A plural key from the export replaces the items of the target's `<plurals>` with one
 `<item quantity="...">` per category Taia sent, in CLDR order, written like a string (the
-apostrophe is `\\'`). The `<plurals>` start tag, its attributes and everything outside the items
-stay as they are, and a `<plurals>` whose forms already equal Taia's is not touched. Every form
+apostrophe is `\\'`), unless that would delete a form the language uses: when the file has a
+category Taia did not send and the language uses it (Russian `many` against an export of
+`one`/`other`; any extra form for a language outside the gettext table), the key is left
+untouched and a warning names the key and the extra forms. A form the language never uses
+(`zero` in Russian, a copied English `one` in Japanese) is replaced as usual. The
+`<plurals>` start tag, its attributes and everything outside the items stay as they are, and a `<plurals>` whose forms already equal Taia's is not touched. Every form
 is checked against the source's `other` form: adding a placeholder or tag is refused, and
 leaving a placeholder out is allowed for every category but `other` ("one file" for "%d file"),
 because the source language's `one` says nothing about a language whose `one` covers more
@@ -60,6 +64,7 @@ from pathlib import Path, PurePosixPath
 
 from ..errors import ConfigError
 from .code_json import SourceEntry, SourceScan
+from .po_files import held_warning, used_plural_categories
 
 DEFAULT_PATH = "app/src/main/res/values{qualifier}/strings.xml"
 QUALIFIER_PLACEHOLDER = "{qualifier}"
@@ -1056,11 +1061,14 @@ class AndroidFiles:
         approved: bool = True,
         plurals: dict[str, dict[str, str]] | None = None,
         language: str | None = None,
-    ) -> None:
+    ) -> list[str]:
         """Set the text of each translated `<string>` and `<plurals>` (`plurals` is the
         export's `{key: {cldr category: text}}`); write the file only if it changed.
-        `language` is accepted for symmetry with the other formats: the categories come
-        from the export itself, so Android needs no plural rule table."""
+        The categories come from the export itself. A `<plurals>` whose file has a category
+        the export lacks AND the language uses (or a language the table does not know) is
+        left as it is, with a warning, because replacing its items would delete a translated
+        form; a category the language never uses is replaced. Returns the held keys, so pull
+        does not count them as written."""
         plurals = plurals or {}
         if self._is_source(locale) or (source_locale is not None and locale == source_locale):
             print(
@@ -1068,7 +1076,7 @@ class AndroidFiles:
                 f"{self.path_for_locale(root, self.source_locale)}",
                 file=sys.stderr,
             )
-            return
+            return []
         target = self.path_for_locale(root, locale)
         source: Doc | None = None
         if source_locale is not None:
@@ -1085,7 +1093,7 @@ class AndroidFiles:
                 f"to create it from; nothing written",
                 file=sys.stderr,
             )
-            return
+            return []
         # The document the strings are read against and the one whose root is used.
         base = tgt if tgt is not None else source
         assert base is not None
@@ -1096,6 +1104,7 @@ class AndroidFiles:
             if tgt else set()
         )
         src_strings = source.strings() if source is not None else {}
+        used = used_plural_categories(locale, language)
         tgt_plurals = tgt.plurals() if tgt is not None else {}
         src_plurals = source.plurals() if source is not None else {}
         # Names the target has as something other than a plural.
@@ -1105,6 +1114,8 @@ class AndroidFiles:
 
         skipped: list[str] = []
         commented: list[str] = []
+        dropped: dict[str, list[str]] = {}  # plural -> dead forms its rewrite removes
+        held: list[tuple[str, list[str]]] = []  # plural, its on-disk forms the export lacks
         refused: list[tuple[str, str]] = []
         unwritable: list[tuple[str, str]] = []
         edits: list[tuple[int, int, bytes]] = []
@@ -1278,6 +1289,14 @@ class AndroidFiles:
                     continue
                 if {q: tgt.item_decoded(it).text for q, it in cur_items.items()} == forms:
                     continue
+                extra = [q for q in CLDR_ORDER if q in cur_items and q not in forms]
+                # A form the language never uses (`zero` in Russian) is dead weight and is
+                # replaced as before; one it does use would be lost, so the key is held.
+                if extra and (used is None or any(q in used for q in extra)):
+                    held.append((key, extra))
+                    continue
+                if extra:
+                    dropped[key] = extra
                 if b"<!--" in tgt.data[tp.cstart : tp.cend]:
                     commented.append(key)
                     continue
@@ -1321,6 +1340,13 @@ class AndroidFiles:
             if tp is not None:
                 assert tgt is not None
                 edits.append(_plural_edit(tgt, tp, written, sp, source))
+                if key in dropped:
+                    forms = ", ".join(f"`{q}`" for q in dropped[key])
+                    print(
+                        f"note: {locale}: {key!r}: dropped {forms}, which "
+                        f"{language or locale} never uses",
+                        file=sys.stderr,
+                    )
             else:
                 new_plurals[key] = written
 
@@ -1341,6 +1367,11 @@ class AndroidFiles:
                 f"{'; '.join(reasons)}. Fix the file, then run pull --full to fetch them again.",
                 file=sys.stderr,
             )
+        for key, extra in held[:5]:
+            print(held_warning(locale, language or locale, key, extra), file=sys.stderr)
+        if len(held) > 5:
+            print(f"warning: {locale}: and {len(held) - 5} more plural(s) left untouched",
+                  file=sys.stderr)
         for items, lead in (
             (refused, "that drop or add a placeholder or tag"),
             (unwritable, "that cannot be written as valid Android XML"),
@@ -1360,16 +1391,17 @@ class AndroidFiles:
             assert source is not None
             out = self._create(source, new, new_plurals)
             if out is None:
-                return
+                return [k for k, _ in held]
             _left_alone_note(target, source, "left out")
         else:
             out = self._edit(tgt, source, edits, new, list(ns_add.values()), new_plurals)
             if out is None:
-                return
+                return [k for k, _ in held]
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target.parent / f".{target.name}.tmp"
         tmp_path.write_bytes(out)
         os.replace(tmp_path, target)
+        return [k for k, _ in held]
 
     @staticmethod
     def _new_element(src_child: Child, name: str, content: str) -> bytes:

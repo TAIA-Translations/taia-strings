@@ -17,7 +17,7 @@ import { isFile } from '../pyutil.js';
  * @typedef {object} Format
  * @property {string} name
  * @property {(root: string, locale: string, includeTheme?: boolean) => {entries: import('./code_json.js').SourceEntry[], skippedTheme: string[]}} scanSource
- * @property {(root: string, locale: string, translations: Map<string, any>, opts: {includeTheme?: boolean, approved?: boolean}) => void} writeTranslations
+ * @property {(root: string, locale: string, translations: Map<string, any>, opts: {includeTheme?: boolean, approved?: boolean}) => string[] | void} writeTranslations (returns the plural keys it left untouched)
  * @property {(root: string, locale: string) => string} pathForLocale
  * @property {(translations: Map<string, any>, includeTheme: boolean) => [Map<string, any>, string[]]} splitThemeKeys
  * @property {(root: string, locale: string) => boolean} hasSource

@@ -174,11 +174,16 @@ def _apply_payload(
         )
         plurals = {}
 
+    # Plural keys the format refused to write (a form the file has and Taia did not send,
+    # a Plural-Forms header it cannot trust). The warning names them; they do not count as
+    # written. The cursor still advances: holding it back would re-download everything on
+    # every pull and overwrite hand edits, and the warning says to run `pull --full`.
+    held: list[str] = []
     if translations or plurals:
         extra: dict[str, Any] = {}
         if fmt.supports_plurals:
             extra = {"plurals": plurals, "language": language}
-        fmt.write_translations(
+        refused = fmt.write_translations(
             config.dir,
             locale,
             translations,
@@ -186,6 +191,8 @@ def _apply_payload(
             approved=not args.preview,
             **extra,
         )
+        if isinstance(refused, list):
+            held = refused
 
     if args.preview:
         # --preview never deletes anything, now or later (Q-80, taia-ops #318).
@@ -201,7 +208,7 @@ def _apply_payload(
         # otherwise never be mentioned in a later plain delta.
         written = sorted(
             [k for k, v in translations.items() if isinstance(v, str) and v]
-            + [k for k, v in plurals.items() if v]
+            + [k for k, v in plurals.items() if v and k not in held]
         )
         if written:
             shown = ", ".join(repr(k) for k in written[:PREVIEW_KEYS_SHOWN])
@@ -221,7 +228,7 @@ def _apply_payload(
 
     return {
         "unchanged": False,
-        "written": len(translations) + len(plurals),
+        "written": len(translations) + len(plurals) - len(set(held) & set(plurals)),
         "reported_removed": len(removed),
         "not_ready": len(not_ready),
         "delta": is_delta,
