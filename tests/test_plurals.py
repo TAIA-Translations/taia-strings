@@ -1382,7 +1382,9 @@ def test_android_a_used_form_is_held_a_dead_one_beside_it_is_not_the_reason(tmp_
     )
     assert held == ["cart_items"] and path.read_bytes() == before
     err = capsys.readouterr().err
-    assert "left 'cart_items' untouched: the file has `zero`, `many`, which Taia doesn't send" in err
+    assert (
+        "left 'cart_items' untouched: the file has `zero`, `many`, which Taia doesn't send" in err
+    )
 
 
 def test_android_a_language_outside_the_table_holds_on_any_extra_form(tmp_path):

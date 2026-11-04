@@ -186,7 +186,11 @@ def held_warning(locale: str, language: str, key: str, extra: list[str]) -> str:
 # is in js/src/formats/po_files.js; keep them identical. A language not listed has no entry.
 CLDR_CATEGORIES: dict[str, tuple[str, ...]] = {
     **dict.fromkeys(("id", "ja", "km", "ko", "lo", "ms", "my", "th", "vi", "zh",), ("other",)),
-    **dict.fromkeys(("af", "am", "az", "bg", "bn", "da", "de", "el", "en", "et", "eu", "fa", "fi", "fil", "gl", "gu", "hi", "hu", "hy", "is", "ka", "kk", "kn", "lb", "mk", "ml", "mn", "mr", "nb", "ne", "nl", "nn", "no", "si", "sq", "sv", "sw", "ta", "te", "tr", "ur", "uz", "zu",), ("one", "other")),
+    **dict.fromkeys((
+        "af", "am", "az", "bg", "bn", "da", "de", "el", "en", "et", "eu", "fa", "fi", "fil",
+        "gl", "gu", "hi", "hu", "hy", "is", "ka", "kk", "kn", "lb", "mk", "ml", "mn", "mr",
+        "nb", "ne", "nl", "nn", "no", "si", "sq", "sv", "sw", "ta", "te", "tr", "ur", "uz", "zu",
+    ), ("one", "other")),
     **dict.fromkeys(("ca", "es", "fr", "it", "pt", "pt-br", "pt-pt",), ("one", "many", "other")),
     **dict.fromkeys(("sl",), ("one", "two", "few", "other")),
     **dict.fromkeys(("be", "cs", "lt", "pl", "ru", "sk", "uk",), ("one", "few", "many", "other")),

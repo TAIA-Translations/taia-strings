@@ -40,7 +40,8 @@ category Taia did not send and the language uses it (Russian `many` against an e
 `one`/`other`; any extra form for a language outside the gettext table), the key is left
 untouched and a warning names the key and the extra forms. A form the language never uses
 (`zero` in Russian, a copied English `one` in Japanese) is replaced as usual. The
-`<plurals>` start tag, its attributes and everything outside the items stay as they are, and a `<plurals>` whose forms already equal Taia's is not touched. Every form
+`<plurals>` start tag, its attributes and everything outside the items stay as they are, and a
+`<plurals>` whose forms already equal Taia's is not touched. Every form
 is checked against the source's `other` form: adding a placeholder or tag is refused, and
 leaving a placeholder out is allowed for every category but `other` ("one file" for "%d file"),
 because the source language's `one` says nothing about a language whose `one` covers more
