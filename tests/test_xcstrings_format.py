@@ -325,8 +325,10 @@ def test_pull_leaves_stale_keys_alone_unless_include_stale(tmp_path, capsys):
 def test_a_stale_key_that_would_be_empty_even_with_the_flag_is_not_named(tmp_path, capsys):
     root = tmp_path / "p"
     strings = {"Live": {}, "old_a": {"extractionState": "stale"},
-               "old_empty": {"extractionState": "stale", "localizations": {"en": _unit("new", " ")}},
-               "old_sub": {"extractionState": "stale", "localizations": {"en": _unit("new", "%#@x@")}}}
+               "old_empty": {"extractionState": "stale",
+                             "localizations": {"en": _unit("new", " ")}},
+               "old_sub": {"extractionState": "stale",
+                           "localizations": {"en": _unit("new", "%#@x@")}}}
     _write(root, CATALOG, _catalog(strings))
     _fmt().scan_source(root, "en")
     err = capsys.readouterr().err
@@ -377,7 +379,8 @@ def test_cli_a_never_pushed_stale_key_neither_warns_nor_blocks_archiving(
     data = _data(root)
     data["strings"]["Gone"] = {}
     _write(root, "Other.xcstrings", json.dumps(data))
-    assert run_cli(["push", "--format", "xcstrings", "--path", "Other.xcstrings"], env).exit_code == 0
+    result = run_cli(["push", "--format", "xcstrings", "--path", "Other.xcstrings"], env)
+    assert result.exit_code == 0
     segments = fake_taia.state.projects[PROJECT_ID].segments
     assert "Gone" in segments
     result = run_cli(["push", "--format", "xcstrings", "--archive-missing", "--force-archive"], env)
@@ -803,7 +806,8 @@ def test_cli_push_skips_stale_keys_with_a_warning_and_include_stale_sends_them(
     result = run_cli(["push", "--format", "xcstrings"], _env(base_env, root))
     assert result.exit_code == 0, result.stderr
     assert "Old banner" not in fake_taia.state.projects[PROJECT_ID].segments
-    assert "warning:" in result.stderr and "skipped 1 string(s) Xcode marks stale: 'Old banner'" in result.stderr
+    assert "warning:" in result.stderr
+    assert "skipped 1 string(s) Xcode marks stale: 'Old banner'" in result.stderr
     assert "--include-stale" in result.stderr
     result = run_cli(["push", "--format", "xcstrings", "--include-stale"], _env(base_env, root))
     assert result.exit_code == 0, result.stderr
@@ -820,7 +824,9 @@ def test_cli_pull_writes_stale_keys_only_with_include_stale(
     fake_taia.set_translation(PROJECT_ID, "Old banner", "es", "Cartel viejo", status="approved")
     assert run_cli(["pull", "--format", "xcstrings", "--locale", "es"], env).exit_code == 0
     assert _loc(root, "Old banner", "es") is None
-    result = run_cli(["pull", "--format", "xcstrings", "--locale", "es", "--full", "--include-stale"], env)
+    result = run_cli(
+        ["pull", "--format", "xcstrings", "--locale", "es", "--full", "--include-stale"], env
+    )
     assert result.exit_code == 0, result.stderr
     assert _loc(root, "Old banner", "es") == _unit("translated", "Cartel viejo")
 
