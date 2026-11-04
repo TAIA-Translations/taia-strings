@@ -45,6 +45,11 @@ INCLUDE_THEME_HELP = (
     "(config: include_theme = true)"
 )
 
+INCLUDE_STALE_HELP = (
+    "xcstrings only: also handle strings Xcode marks stale (extractionState \"stale\"), "
+    "which are skipped by default"
+)
+
 
 def _add_global_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--api-key", default=None, help="Taia API key (env: TAIA_API_KEY)")
@@ -63,7 +68,11 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format",
         default=None,
-        help="File format: docusaurus-code-json (default), json or po (config: format)",
+        help=(
+            "File format: docusaurus-code-json (default), json, po, android, ios-strings or "
+            "xcstrings "
+            "(config: format)"
+        ),
     )
     parser.add_argument(
         "--path",
@@ -71,8 +80,11 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
         help=(
             "json and po formats: where the files are, relative to --dir, with {locale}, "
             "e.g. 'locales/{locale}.json', 'locales/{locale}/*.json' or "
-            "'locale/{locale}/LC_MESSAGES/django.po' "
-            "(config: path, default '{locale}.json' or '{locale}.po')"
+            "'locale/{locale}/LC_MESSAGES/django.po'; android format: with {qualifier}, "
+            "e.g. 'app/src/main/res/values{qualifier}/strings.xml'; ios-strings format: with "
+            "{locale}, e.g. '{locale}.lproj/Localizable.strings'; xcstrings format: the one "
+            "catalog file, e.g. 'App/Localizable.xcstrings' "
+            "(config: path, default '{locale}.json', '{locale}.po' or that android/iOS/Xcode path)"
         ),
     )
 
@@ -109,6 +121,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=None,
         help=INCLUDE_THEME_HELP,
+    )
+    push_parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        default=None,
+        help=INCLUDE_STALE_HELP,
     )
     push_parser.add_argument(
         "--archive-missing",
@@ -163,6 +181,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=INCLUDE_THEME_HELP,
     )
+    pull_parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        default=None,
+        help=INCLUDE_STALE_HELP,
+    )
     pull_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
     translate_parser = subparsers.add_parser(
@@ -203,7 +227,13 @@ def main(argv: list[str] | None = None) -> int:
         config = resolve_config(args, os.environ)
         if args.command in ("push", "pull"):
             source_locale = getattr(args, "source_locale", None) or config.source_locale
-            fmt = get_format(config.format, config.path, source_locale, config.source_path)
+            fmt = get_format(
+                config.format,
+                config.path,
+                source_locale,
+                config.source_path,
+                include_stale=config.include_stale,
+            )
             if args.command == "push":
                 return push_cmd.run(args, config, fmt)
             return pull_cmd.run(args, config, fmt)

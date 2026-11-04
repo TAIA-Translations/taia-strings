@@ -13,7 +13,7 @@ from functools import partial
 from pathlib import Path
 
 from ..errors import ConfigError
-from . import code_json, json_files, po_files
+from . import android_files, code_json, ios_strings, json_files, po_files, xcstrings
 from .code_json import SourceEntry, SourceScan
 
 
@@ -21,7 +21,7 @@ from .code_json import SourceEntry, SourceScan
 class Format:
     name: str
     read_source_entries: Callable[..., list[SourceEntry]]
-    write_translations: Callable[..., None]
+    write_translations: Callable[..., list[str] | None]
     path_for_locale: Callable[[str | Path, str], Path]
     # Like read_source_entries, but also says which keys it left out as theme
     # labels, so push can tell the user instead of silently sending fewer keys.
@@ -33,6 +33,9 @@ class Format:
     # (root, locale) -> whether the source locale has anything to read. None:
     # `path_for_locale(...)` is a file that must exist.
     source_present: Callable[[str | Path, str], bool] | None = None
+    # Whether `write_translations` takes `plurals=` and `language=` (pull passes the
+    # export's plural forms only to such a format; for the others it says what it left out).
+    supports_plurals: bool = False
 
     def has_source(self, root: str | Path, locale: str) -> bool:
         if self.source_present is not None:
@@ -70,6 +73,50 @@ def po_format(path: str, source_locale: str, source_path: str | None = None) -> 
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
         split_theme_keys=_no_theme_keys,
+        supports_plurals=True,
+    )
+
+
+def android_format(path: str, source_locale: str) -> Format:
+    """The Android `strings.xml` format for one `path` pattern (see `android_files`)."""
+    files = android_files.AndroidFiles(path, source_locale)
+    return Format(
+        name="android",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+        supports_plurals=True,
+    )
+
+
+def ios_strings_format(path: str, source_locale: str) -> Format:
+    """The Apple `.strings` format for one `path` pattern (see `ios_strings`)."""
+    files = ios_strings.IosStrings(path, source_locale)
+    return Format(
+        name="ios-strings",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+        source_present=files.source_present,
+    )
+
+
+def xcstrings_format(path: str, source_locale: str, include_stale: bool = False) -> Format:
+    """The Xcode String Catalog format for one `path` (see `xcstrings`)."""
+    files = xcstrings.XcStrings(path, source_locale, include_stale)
+    return Format(
+        name="xcstrings",
+        read_source_entries=files.read_source_entries,
+        write_translations=partial(files.write_translations, source_locale=source_locale),
+        path_for_locale=files.path_for_locale,
+        scan_source=files.scan_source,
+        split_theme_keys=_no_theme_keys,
+        source_present=files.source_present,
+        supports_plurals=True,
     )
 
 
@@ -83,7 +130,7 @@ FORMATS: dict[str, Format] = {
 }
 
 
-KNOWN_FORMATS = ("docusaurus-code-json", "json", "po")
+KNOWN_FORMATS = ("docusaurus-code-json", "json", "po", "android", "ios-strings", "xcstrings")
 
 
 def get_format(
@@ -91,6 +138,7 @@ def get_format(
     path: str | None = None,
     source_locale: str = "en",
     source_path: str | None = None,
+    include_stale: bool = False,
 ) -> Format:
     if source_path is not None and name != "po":
         raise ConfigError(f"source_path is only used by format 'po', not '{name}'")
@@ -100,9 +148,22 @@ def get_format(
         )
     if name == "json":
         return json_format(json_files.DEFAULT_PATH if path is None else path, source_locale)
+    if name == "android":
+        return android_format(
+            android_files.DEFAULT_PATH if path is None else path, source_locale
+        )
+    if name == "ios-strings":
+        return ios_strings_format(
+            ios_strings.DEFAULT_PATH if path is None else path, source_locale
+        )
+    if name == "xcstrings":
+        return xcstrings_format(
+            xcstrings.DEFAULT_PATH if path is None else path, source_locale, include_stale
+        )
     if path is not None:
         raise ConfigError(
-            f"path is only used by formats 'json' and 'po'; "
+            f"path is only used by formats 'json' and 'po' (and 'android', 'ios-strings' and "
+            f"'xcstrings'); "
             f"format '{name}' always reads i18n/<locale>/"
         )
     try:

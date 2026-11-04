@@ -10,21 +10,55 @@ when the entry has a context, which is gettext's own convention (it is how a
 compiled `.mo` file keys them too). `#.` extracted comments (the developer's
 `# Translators:` notes) go to Taia as context, with the msgctxt when there is one.
 
-Left alone, never pushed and never rewritten: the header (`msgid ""`), obsolete
-entries (`#~`) and, until plurals are supported (taia-ops #481, #482), every
-entry with `msgid_plural`. Push and pull both say how many plural entries they
-skipped.
+Left alone, never pushed and never rewritten: the header (`msgid ""`) and obsolete
+entries (`#~`).
+
+Plurals (taia-ops #593). An entry with `msgid_plural` is pushed as one plural key with
+the forms `{"one": msgid, "other": msgid_plural}` (same key as a singular entry: msgctxt +
+U+0004 + msgid). An entry where either is blank is not pushed.
+
+On pull the server sends, per plural key, a text for each CLDR category of the target
+language, while a PO file numbers its forms `msgstr[0]`..`msgstr[N-1]` by the expression
+in its `Plural-Forms:` header. `GETTEXT_PLURALS` maps a base language (`pt-BR` is `pt`,
+`sr-Latn` is `sr`) to GNU gettext's `nplurals`, its expression and the CLDR category each
+index stands for (Polish has 3 gettext forms for 4 CLDR categories, and the table says which).
+The index map for one file is built from the `nplurals` in that file's header:
+
+- the language is in the table, the header's `nplurals` equals the table's and its `plural=`
+  expression gives the same index as the table's for every n from 0 to 1000 and a few large
+  ones: index i gets the table's category i. `nplurals` alone is not enough, because it does
+  not say which form is which (Latvian: one/other/zero in classic gettext, zero/one/other in
+  a CLDR-faithful file). The expression is customer input and is read by a small parser of
+  the C subset gettext uses (`n`, integers, `?:`, `||`, `&&`, comparisons, `+ - * / %`, `!`),
+  never eval; one it cannot read, or one over 500 characters, counts as different. A language
+  may have alternative rules (`ALTERNATIVE_PLURALS`: Latvian in CLDR order); the table row is
+  the one written into a new file;
+- the language is not in the table: only a one-form file, or a two-form file whose server
+  categories are one/other and whose expression gives n=1 index 0 (and no index beyond 1),
+  is accepted. With three or more forms the order cannot be known without CLDR rules, so it
+  is refused;
+- a file created in this pull for a language outside the table still has the source's
+  Plural-Forms, so its plural entries are refused;
+- anything else (no `Plural-Forms:` or a POT placeholder, a different `nplurals`, a different
+  or unreadable expression, a category the map needs that Taia did not send) is refused: the
+  entry is left untouched and named in one warning per file, with the header to set.
+  Guessing which form is which would put a wrong sentence in front of users, and msgfmt cannot tell.
 
 Pull never rewrites a file from server state. It reads the locale's file, sets
 `msgstr` on the entries Taia has a translation for and writes the file back only
 if something changed. Every entry it did not change stays byte-identical, so do
-comments, flags, references and order. An entry marked `#, fuzzy` is overwritten
+comments, flags, references and order. A plural entry gets `msgstr[0..N-1]` (indexes
+beyond N are removed). An entry marked `#, fuzzy` is overwritten
 only by an approved translation (a plain pull, never `--preview`), and then
 loses the fuzzy flag and its `#|` previous-msgid lines, as msgmerge would.
+A plural key that is absent from an export (not ready, or a delta that skipped it) is
+never touched: only the keys an export carries are written.
 A key the target file lacks is added from the source file, after the nearest
 entry that precedes it there. A missing target file is created from the source
-file (a POT works: set `source_path`) with `Language:` set in the header;
-entries Taia has no translation for get an empty msgstr.
+file (a POT works: set `source_path`) with `Language:` set in the header and, when the
+language is in `GETTEXT_PLURALS`, `Plural-Forms:` set to the table's rule (else the
+source's line is dropped, because it is for another language and plural pulls are refused
+until the file has its own); entries Taia has no translation for get an empty msgstr.
 
 Files must be UTF-8 (a POT's `charset=CHARSET` placeholder counts as UTF-8).
 """
@@ -34,7 +68,9 @@ from __future__ import annotations
 import os
 import re
 import sys
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
 from ..errors import ConfigError
@@ -53,6 +89,395 @@ _SIMPLE_ESCAPES = {
 }
 _ESCAPE_OUT = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\t": "\\t", "\r": "\\r",
                "\a": "\\a", "\b": "\\b", "\f": "\\f", "\v": "\\v"}
+
+
+CLDR_ORDER = ("zero", "one", "two", "few", "many", "other")
+_RU = "(n%10==1 && n%100!=11 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)"
+_GERMANIC = (2, "(n != 1)", ("one", "other"))
+_NONE = (1, "0", ("other",))
+
+# Base language -> (nplurals, plural expression, CLDR category of each msgstr index), from GNU
+# gettext's list of plural forms. A language not listed here is not guessed: pull then trusts
+# the file's own header (see the module docstring). Left out on purpose because the common
+# files disagree with Unicode or with each other: Hebrew (gettext has 2 to 4 forms).
+# Every row was compared with CLDR for n = 0..2000 and 10**6, 2*10**6. The known differences are
+# the standard gettext rules' own: `ro` (n%100 == 1 is `few` in gettext, `other` in CLDR), `pt`
+# (n == 0 is `other` in European Portuguese) and the classic Latvian and Irish alternatives.
+GETTEXT_PLURALS: dict[str, tuple[int, str, tuple[str, ...]]] = {
+    **dict.fromkeys(("ja", "zh", "ko", "vi", "th", "id", "ms"), _NONE),
+    **dict.fromkeys(
+        ("en", "de", "nl", "sv", "da", "nb", "nn", "no", "fi", "et", "hu", "el", "it", "es",
+         "pt", "ca", "tr", "bg", "eu", "gl", "af", "sq"),
+        _GERMANIC,
+    ),
+    "fr": (2, "(n > 1)", ("one", "other")),
+    "sl": (4, "(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3)",
+           ("one", "two", "few", "other")),
+    "pl": (3, "(n==1 ? 0 : n%10>=2 && n%10<=4 && (n%100<10 || n%100>=20) ? 1 : 2)",
+           ("one", "few", "many")),
+    **dict.fromkeys(("ru", "uk", "be"), (3, _RU, ("one", "few", "many"))),
+    **dict.fromkeys(("hr", "sr", "bs"), (3, _RU, ("one", "few", "other"))),
+    **dict.fromkeys(("cs", "sk"), (3, "(n==1) ? 0 : (n>=2 && n<=4) ? 1 : 2",
+                                   ("one", "few", "other"))),
+    "lt": (3, "(n%10==1 && n%100!=11 ? 0 : n%10>=2 && (n%100<10 || n%100>=20) ? 1 : 2)",
+           ("one", "few", "other")),
+    "lv": (3, "(n%10==0 || (n%100>=11 && n%100<=19) ? 0 : n%10==1 && n%100!=11 ? 1 : 2)",
+           ("zero", "one", "other")),
+    "ro": (3, "(n==1 ? 0 : (n==0 || (n%100 > 0 && n%100 < 20)) ? 1 : 2)",
+           ("one", "few", "other")),
+    "ar": (6, "(n==0 ? 0 : n==1 ? 1 : n==2 ? 2 : n%100>=3 && n%100<=10 ? 3 : n%100>=11 ? 4 : 5)",
+           ("zero", "one", "two", "few", "many", "other")),
+    "ga": (5, "(n==1 ? 0 : n==2 ? 1 : (n>2 && n<7) ? 2 : (n>6 && n<11) ? 3 : 4)",
+           ("one", "two", "few", "many", "other")),
+    # Verified against CLDR (Babel) for n = 0..2000 and 10**6, 2*10**6. Icelandic's `one` is
+    # n%10==1 && n%100!=11; Macedonian's the same; the others' `one` is 0 and 1.
+    "is": (2, "(n%10!=1 || n%100==11)", ("one", "other")),
+    "mk": (2, "(n%10==1 && n%100!=11 ? 0 : 1)", ("one", "other")),
+    **dict.fromkeys(("hi", "bn", "fa", "gu", "kn", "am", "zu", "hy"),
+                    (2, "(n > 1)", ("one", "other"))),
+    # Brazilian Portuguese counts 0 as singular, unlike European Portuguese (`pt`).
+    "pt-br": (2, "(n > 1)", ("one", "other")),
+}
+_PLURAL_FORMS_FIELD = re.compile(r"^\s*plural-forms\s*:(.*)$", re.IGNORECASE)
+_NPLURALS = re.compile(r"nplurals\s*=\s*(\d+)", re.IGNORECASE)
+_PLURAL_EXPR = re.compile(r"(?<![A-Za-z])plural\s*=([^;]*)", re.IGNORECASE)
+
+
+# Further accepted rules for a language, when a file may legitimately order its forms another
+# way. The table row stays the one written into a new file's header.
+ALTERNATIVE_PLURALS: dict[str, list[tuple[int, str, tuple[str, ...]]]] = {
+    # Classic gettext Latvian (its `zero` is only n == 0; the table row is CLDR's).
+    "lv": [(3, "(n%10==1 && n%100!=11 ? 0 : n != 0 ? 1 : 2)", ("one", "other", "zero"))],
+    # Classic gettext Irish, where n < 7 also takes 0.
+    "ga": [(5, "(n==1 ? 0 : n==2 ? 1 : n<7 ? 2 : n<11 ? 3 : 4)",
+            ("one", "two", "few", "many", "other"))],
+}
+
+
+def plural_rules(language: str) -> list[tuple[int, str, tuple[str, ...]]]:
+    """Every accepted rule for a language: the table row first, then any alternatives."""
+    rule = plural_rule(language)
+    if rule is None:
+        return []
+    tag = language.strip().lower().replace("_", "-")
+    base = re.split(r"[-_]", tag)[0]
+    return [rule, *ALTERNATIVE_PLURALS.get(tag, ALTERNATIVE_PLURALS.get(base, []))]
+
+
+def plural_rule(language: str) -> tuple[int, str, tuple[str, ...]] | None:
+    """The `GETTEXT_PLURALS` row for a locale or language tag, or None if it has none."""
+    tag = language.strip().lower().replace("_", "-")
+    return GETTEXT_PLURALS.get(tag) or GETTEXT_PLURALS.get(re.split(r"[-_]", tag)[0])
+
+
+def held_warning(locale: str, language: str, key: str, extra: list[str]) -> str:
+    """The warning for a plural left untouched because the file has forms Taia did not send."""
+    forms = ", ".join(f"`{q}`" for q in extra)
+    return (
+        f"warning: {locale}: left {key!r} untouched: the file has {forms}, which Taia "
+        f"doesn't send for {language}. Remove {'that item' if len(extra) == 1 else 'those items'} "
+        f"if you don't need {'it' if len(extra) == 1 else 'them'}, then run pull --full."
+    )
+
+
+# CLDR cardinal plural categories per language, from Babel 2.16.0 (CLDR 45, the version
+# taia-cat pins): `Locale.parse(tag).plural_form` keys plus `other`. This is what Android's ICU
+# uses at runtime, unlike the gettext rows above (which fold `many` into `other`). The same table
+# is in js/src/formats/po_files.js; keep them identical. A language not listed has no entry.
+CLDR_CATEGORIES: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(("id", "ja", "km", "ko", "lo", "ms", "my", "th", "vi", "zh",), ("other",)),
+    **dict.fromkeys((
+        "af", "am", "az", "bg", "bn", "da", "de", "el", "en", "et", "eu", "fa", "fi", "fil",
+        "gl", "gu", "hi", "hu", "hy", "is", "ka", "kk", "kn", "lb", "mk", "ml", "mn", "mr",
+        "nb", "ne", "nl", "nn", "no", "si", "sq", "sv", "sw", "ta", "te", "tr", "ur", "uz", "zu",
+    ), ("one", "other")),
+    **dict.fromkeys(("ca", "es", "fr", "it", "pt", "pt-br", "pt-pt",), ("one", "many", "other")),
+    **dict.fromkeys(("sl",), ("one", "two", "few", "other")),
+    **dict.fromkeys(("be", "cs", "lt", "pl", "ru", "sk", "uk",), ("one", "few", "many", "other")),
+    **dict.fromkeys(("bs", "hr", "ro", "sr",), ("one", "few", "other")),
+    **dict.fromkeys(("lv",), ("zero", "one", "other")),
+    **dict.fromkeys(("ar", "cy",), ("zero", "one", "two", "few", "many", "other")),
+    **dict.fromkeys(("ga", "mt",), ("one", "two", "few", "many", "other")),
+    **dict.fromkeys(("he",), ("one", "two", "other")),
+}
+
+
+def used_plural_categories(locale: str, language: str | None) -> frozenset[str] | None:
+    """The CLDR cardinal categories the language uses at runtime, or None when the table
+    above does not list it (the caller then treats every on-disk form as used)."""
+    tag = rule_tag(locale, language).strip().lower().replace("_", "-")
+    cats = CLDR_CATEGORIES.get(tag) or CLDR_CATEGORIES.get(re.split(r"[-_]", tag)[0])
+    return frozenset(cats) if cats else None
+
+
+def rule_tag(locale: str, language: str | None) -> str:
+    """The tag whose rule applies: the locale if the table knows it (`pt-BR` finds the `pt-br`
+    row even when `locale_map` sends it to the Taia language `pt`), else the Taia language.
+    One exception: a bare locale that the Taia language refines takes the language's own row,
+    so `pt` mapped to `pt-BR` gets `pt-br`. A region-tagged locale such as `pt-PT` keeps its
+    own base row, whatever language it maps to."""
+    norm_locale = locale.strip().lower().replace("_", "-")
+    if norm_locale in GETTEXT_PLURALS:
+        norm_language = (language or "").strip().lower().replace("_", "-")
+        if (
+            "-" not in norm_locale
+            and norm_language in GETTEXT_PLURALS
+            and norm_language.split("-")[0] == norm_locale
+        ):
+            return language or locale
+        return locale
+    return locale if plural_rule(locale) is not None else (language or locale)
+
+
+def plural_forms_header(rule: tuple[int, str, tuple[str, ...]]) -> str:
+    return f"nplurals={rule[0]}; plural={rule[1]};"
+
+
+def _plural_forms_field(po: PoFile) -> str | None:
+    for entry in po.entries():
+        if entry.is_header:
+            for line in (entry.msgstr or "").split("\n"):
+                m = _PLURAL_FORMS_FIELD.match(line)
+                if m:
+                    return m.group(1)
+            return None
+    return None
+
+
+def header_nplurals(po: PoFile) -> int | None:
+    """`nplurals` from the file's `Plural-Forms:` header; None if absent or a POT placeholder."""
+    field = _plural_forms_field(po)
+    n = _NPLURALS.search(field) if field is not None else None
+    return int(n.group(1)) if n else None
+
+
+def header_plural_expr(po: PoFile) -> str | None:
+    """The `plural=` expression of the header's `Plural-Forms:`, or None if there is none."""
+    field = _plural_forms_field(po)
+    m = _PLURAL_EXPR.search(field) if field is not None else None
+    return m.group(1).strip() if m else None
+
+
+# --- gettext plural expressions -------------------------------------------------------------
+#
+# The header's expression comes from a customer's file, so it is parsed here by a small
+# recursive-descent parser and evaluated on its own tree: never eval or exec. Anything the C
+# subset below does not cover is an error, and pull then refuses the entry.
+
+MAX_EXPR_LENGTH = 500
+_MAX_EXPR_DEPTH = 40
+_EXPR_TOKEN = re.compile(
+    r"\s*(?:(?P<num>\d+)|(?P<op>\|\||&&|==|!=|<=|>=|[-+*/%<>!?:()])|(?P<n>n)(?![A-Za-z0-9_]))"
+)
+# Every n the table's expression and the file's must agree on.
+_CHECKED_N = (*range(1001), 10**6, 10**6 + 1, 2 * 10**6)
+
+
+class PluralExpressionError(ValueError):
+    """The text is not a gettext plural expression this module can evaluate."""
+
+
+def _tokenize(text: str) -> list[tuple[str, str]]:
+    if len(text) > MAX_EXPR_LENGTH:
+        raise PluralExpressionError(f"longer than {MAX_EXPR_LENGTH} characters")
+    tokens: list[tuple[str, str]] = []
+    pos = 0
+    while pos < len(text):
+        if not text[pos:].strip():
+            break
+        m = _EXPR_TOKEN.match(text, pos)
+        if not m:
+            raise PluralExpressionError(f"cannot read {text[pos:pos + 10].strip()!r}")
+        kind = m.lastgroup or ""
+        tokens.append((kind, m.group(kind)))
+        pos = m.end()
+    return tokens
+
+
+class _ExprParser:
+    # Lowest to highest precedence, as in C; each level is left-associative.
+    _LEVELS = (("||",), ("&&",), ("==", "!="), ("<", ">", "<=", ">="), ("+", "-"), ("*", "/", "%"))
+
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self.tokens = tokens
+        self.i = 0
+        self.depth = 0
+
+    def peek(self) -> tuple[str, str] | None:
+        return self.tokens[self.i] if self.i < len(self.tokens) else None
+
+    def take(self, op: str) -> bool:
+        tok = self.peek()
+        if tok is not None and tok == ("op", op):
+            self.i += 1
+            return True
+        return False
+
+    def enter(self) -> None:
+        self.depth += 1
+        if self.depth > _MAX_EXPR_DEPTH:
+            raise PluralExpressionError("nested too deeply")
+
+    def ternary(self) -> tuple:
+        self.enter()
+        cond = self.binary(0)
+        if self.take("?"):
+            yes = self.ternary()
+            if not self.take(":"):
+                raise PluralExpressionError("'?' without ':'")
+            node: tuple = ("?", cond, yes, self.ternary())
+        else:
+            node = cond
+        self.depth -= 1
+        return node
+
+    def binary(self, level: int) -> tuple:
+        if level == len(self._LEVELS):
+            return self.unary()
+        left = self.binary(level + 1)
+        while True:
+            tok = self.peek()
+            if tok is None or tok[0] != "op" or tok[1] not in self._LEVELS[level]:
+                return left
+            self.i += 1
+            left = (tok[1], left, self.binary(level + 1))
+
+    def unary(self) -> tuple:
+        self.enter()
+        try:
+            if self.take("!"):
+                return ("!", self.unary())
+            if self.take("-"):
+                return ("-", ("num", 0), self.unary())
+            return self.atom()
+        finally:
+            self.depth -= 1
+
+    def atom(self) -> tuple:
+        tok = self.peek()
+        if tok is None:
+            raise PluralExpressionError("ends too early")
+        self.i += 1
+        if tok[0] == "num":
+            return ("num", int(tok[1]))
+        if tok[0] == "n":
+            return ("n",)
+        if tok == ("op", "("):
+            inner = self.ternary()
+            if not self.take(")"):
+                raise PluralExpressionError("missing ')'")
+            return inner
+        raise PluralExpressionError(f"unexpected {tok[1]!r}")
+
+
+def _evaluate(node: tuple, n: int) -> int:
+    kind = node[0]
+    if kind == "num":
+        return node[1]
+    if kind == "n":
+        return n
+    if kind == "!":
+        return int(not _evaluate(node[1], n))
+    if kind == "?":
+        return _evaluate(node[2] if _evaluate(node[1], n) else node[3], n)
+    if kind == "||":
+        return int(bool(_evaluate(node[1], n)) or bool(_evaluate(node[2], n)))
+    if kind == "&&":
+        return int(bool(_evaluate(node[1], n)) and bool(_evaluate(node[2], n)))
+    a, b = _evaluate(node[1], n), _evaluate(node[2], n)
+    if kind in ("/", "%"):
+        if b == 0:
+            raise PluralExpressionError("division by zero")
+        q = abs(a) // abs(b)  # C truncates toward zero
+        q = q if (a < 0) == (b < 0) else -q
+        return q if kind == "/" else a - q * b
+    return int({
+        "==": a == b, "!=": a != b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b,
+        "+": a + b, "-": a - b, "*": a * b,
+    }[kind])
+
+
+def compile_plural_expression(text: str) -> Callable[[int], int]:
+    """A function n -> msgstr index for a gettext `plural=` expression; raises
+    `PluralExpressionError` for anything outside the C subset (or over 500 characters)."""
+    parser = _ExprParser(_tokenize(text))
+    tree = parser.ternary()
+    if parser.peek() is not None:
+        raise PluralExpressionError("trailing text")
+    return lambda n: _evaluate(tree, n)
+
+
+@lru_cache(maxsize=256)
+def _same_indexes(expr_a: str, expr_b: str) -> bool:
+    """Whether two expressions give every checked n the same msgstr index."""
+    try:
+        fa, fb = compile_plural_expression(expr_a), compile_plural_expression(expr_b)
+        return all(fa(n) == fb(n) for n in _CHECKED_N)
+    except PluralExpressionError:
+        return False
+
+
+@lru_cache(maxsize=256)
+def _germanic_order(expr: str) -> bool:
+    """Whether an expression uses index 0 for n=1 and only the indexes 0 and 1."""
+    try:
+        f = compile_plural_expression(expr)
+        return f(1) == 0 and all(f(n) in (0, 1) for n in _CHECKED_N)
+    except PluralExpressionError:
+        return False
+
+
+def plural_index_map(
+    nplurals: int | None, expr: str | None, language: str, forms: dict[str, str]
+) -> tuple[list[str] | None, str | None]:
+    """See `_index_map`; cached on the categories, because the equivalence check evaluates
+    both expressions about a thousand times and a file has one answer per set of categories."""
+    cats, why = _index_map(nplurals, expr, language.strip().lower(), frozenset(forms))
+    return (list(cats) if cats is not None else None), why
+
+
+@lru_cache(maxsize=256)
+def _index_map(
+    nplurals: int | None, expr: str | None, language: str, forms: frozenset[str]
+) -> tuple[tuple[str, ...] | None, str | None]:
+    """(CLDR category of each msgstr index, None), or (None, why it is refused).
+
+    `nplurals` and `expr` are the file's own. `why` is "header" (no usable nplurals, or not
+    the table's), "expr" (the table language's expression is missing, unreadable or gives
+    other indexes than any accepted one), "unknown" (a language outside the table whose
+    order cannot be checked) or "forms" (Taia did not send a category the map needs).
+    """
+    rules = plural_rules(language)
+    if nplurals is None:
+        return None, "header"
+    if rules:
+        fitting = [r for r in rules if r[0] == nplurals]
+        if not fitting:
+            return None, "header"
+        # nplurals alone does not say which index is which (Latvian: one/other/zero in
+        # classic gettext, zero/one/other in a CLDR-faithful file).
+        match = next(
+            (r for r in fitting if expr is not None and _same_indexes(expr, r[1])), None
+        )
+        if match is None:
+            return None, "expr"
+        cats = list(match[2])
+    else:
+        # Without the language's rule only the simplest files can be trusted: one form, or
+        # the two-form one/other file where n=1 is index 0.
+        if nplurals != len(forms) or not set(forms) <= set(CLDR_ORDER):
+            return None, "header"
+        if nplurals == 1:
+            cats = list(forms)
+        elif nplurals == 2 and set(forms) == {"one", "other"}:
+            if expr is None or not _germanic_order(expr):
+                return None, "expr"
+            cats = ["one", "other"]
+        else:
+            return None, "unknown"
+    if any(c not in forms for c in cats):
+        return None, "forms"
+    return tuple(cats), None
 
 
 def validate_pattern(pattern: str) -> str:
@@ -400,8 +825,8 @@ def load(path: Path) -> PoFile:
 # --- rewriting entries --------------------------------------------------------
 
 
-def _with_msgstr(entry: Entry, text: str, clear_fuzzy: bool) -> list[str]:
-    """The entry's lines with msgstr set to `text`, the rest kept as they were."""
+def _head_lines(entry: Entry, clear_fuzzy: bool) -> list[str]:
+    """The entry's lines above its msgstr, with the fuzzy flag and `#|` lines dropped if asked."""
     assert entry.msgstr_at is not None
     head = entry.lines[: entry.msgstr_at]
     # A `#~` line cannot sit inside an entry, so the indent of msgstr is "".
@@ -416,7 +841,14 @@ def _with_msgstr(entry: Entry, text: str, clear_fuzzy: bool) -> list[str]:
                 out.append("#, " + ", ".join(flags) + entry.eol)
             continue
         out.append(line)
-    return out + [ln + entry.eol for ln in _render("msgstr", text)]
+    return out
+
+
+def _with_msgstr(entry: Entry, text: str, clear_fuzzy: bool) -> list[str]:
+    """The entry's lines with msgstr set to `text`, the rest kept as they were."""
+    return _head_lines(entry, clear_fuzzy) + [
+        ln + entry.eol for ln in _render("msgstr", text)
+    ]
 
 
 def _set_msgstr(entry: Entry, text: str, clear_fuzzy: bool) -> None:
@@ -429,7 +861,22 @@ def _set_msgstr(entry: Entry, text: str, clear_fuzzy: bool) -> None:
         entry.flags = [f for f in entry.flags if f != "fuzzy"]
 
 
-def _header_with_language(header: Entry, locale: str) -> list[str]:
+def _set_msgstr_plural(entry: Entry, texts: list[str], clear_fuzzy: bool) -> None:
+    """Rewrite a plural `entry` in place with msgstr[0..len(texts)-1] set to `texts`."""
+    head = _head_lines(entry, clear_fuzzy)
+    entry.lines = head + [
+        ln + entry.eol for i, t in enumerate(texts) for ln in _render(f"msgstr[{i}]", t)
+    ]
+    entry.msgstr_at = len(head)
+    entry.msgstr = None
+    entry.msgstr_plural = dict(enumerate(texts))
+    if clear_fuzzy:
+        entry.flags = [f for f in entry.flags if f != "fuzzy"]
+
+
+def _header_with_language(
+    header: Entry, locale: str, rule: tuple[int, str, tuple[str, ...]] | None = None
+) -> tuple[list[str], str]:
     """The source header's lines with `Language:` set to `locale` (added if absent)."""
     msgstr = header.msgstr or ""
     fields = msgstr.split("\n")
@@ -443,8 +890,9 @@ def _header_with_language(header: Entry, locale: str) -> list[str]:
         fields.insert(at, f"Language: {locale}")
     # A POT's `Plural-Forms: nplurals=INTEGER; plural=EXPRESSION;` is a placeholder
     # that Python's gettext refuses to load from a compiled .mo, so a new target
-    # does not get it. No per-locale rule is invented: without the field,
-    # gettext falls back to the Germanic default, and pull writes singulars only.
+    # does not keep it. A language in `GETTEXT_PLURALS` gets its real rule, replacing the
+    # source's line (a source PO's English rule is wrong for German or Slovenian) or added
+    # when there is none. For any other language the line is dropped, not kept.
     fields = [
         f
         for f in fields
@@ -452,6 +900,21 @@ def _header_with_language(header: Entry, locale: str) -> list[str]:
             f.strip().lower().startswith("plural-forms:") and ("INTEGER" in f or "EXPRESSION" in f)
         )
     ]
+    if rule is None:
+        # Not in the table: the source's rule is for another language (an English source says
+        # n != 1), and a later pull would trust it. No line means a later pull refuses.
+        fields = [f for f in fields if not _PLURAL_FORMS_FIELD.match(f)]
+    if rule is not None:
+        field_ = f"Plural-Forms: {plural_forms_header(rule)}"
+        at = next(
+            (i for i, f in enumerate(fields) if _PLURAL_FORMS_FIELD.match(f)), None
+        )
+        if at is not None:
+            fields[at] = field_
+        else:
+            # Before the trailing empty piece the final "\n" leaves, as msginit writes it.
+            end = len(fields) - 1 if fields and fields[-1] == "" else len(fields)
+            fields.insert(end, field_)
     new_msgstr = "\n".join(fields).replace("charset=CHARSET", "charset=UTF-8")
     assert header.msgstr_at is not None
     # A new file is not fuzzy any more than msginit's output is: drop the POT's flag.
@@ -465,9 +928,7 @@ def _header_with_language(header: Entry, locale: str) -> list[str]:
             continue
         head.append(line)
     # One header field per line, as gettext writes it (`_render` does exactly that).
-    return head + [
-        ln + header.eol for ln in _render("msgstr", new_msgstr)
-    ]
+    return head + [ln + header.eol for ln in _render("msgstr", new_msgstr)], new_msgstr
 
 
 def _with_msgid_edges(msgid: str, text: str) -> str:
@@ -557,18 +1018,6 @@ def _obsolete_blocks(items: list[Entry | str]) -> dict[str, tuple[int, int]]:
     return blocks
 
 
-def _skipped_plural_note(path: Path, plural: list[Entry], verb: str) -> None:
-    if not plural:
-        return
-    shown = ", ".join(repr(e.msgid) for e in plural[:3])
-    more = f" and {len(plural) - 3} more" if len(plural) > 3 else ""
-    print(
-        f"note: {path}: {verb} {len(plural)} plural entr{'y' if len(plural) == 1 else 'ies'} "
-        f"(msgid_plural), which taia-strings does not translate yet: {shown}{more}",
-        file=sys.stderr,
-    )
-
-
 class PoFiles:
     """The file layout one `path` pattern describes."""
 
@@ -595,12 +1044,9 @@ class PoFiles:
             return SourceScan([], [])
         po = load(path)
         entries: list[SourceEntry] = []
-        plural: list[Entry] = []
+        broken: list[str] = []
         for e in po.entries():
             if e.is_header:
-                continue
-            if e.is_plural:
-                plural.append(e)
                 continue
             assert e.msgid is not None
             if not e.msgid.strip():
@@ -608,8 +1054,27 @@ class PoFiles:
             notes = list(e.extracted)
             if e.msgctxt is not None:
                 notes.insert(0, f"msgctxt: {e.msgctxt}")
-            entries.append(SourceEntry(e.key, e.msgid, "\n".join(notes) or None))
-        _skipped_plural_note(path, plural, "left alone")
+            context = "\n".join(notes) or None
+            if e.is_plural:
+                # Not pushed: a plural entry without a usable singular and plural msgid.
+                if e.msgid_plural is None or not e.msgid_plural.strip():
+                    broken.append(e.msgid)
+                    continue
+                entries.append(SourceEntry(
+                    e.key, e.msgid_plural, context,
+                    forms={"one": e.msgid, "other": e.msgid_plural},
+                ))
+                continue
+            entries.append(SourceEntry(e.key, e.msgid, context))
+        if broken:
+            shown = ", ".join(repr(m) for m in broken[:3])
+            more = f" and {len(broken) - 3} more" if len(broken) > 3 else ""
+            noun = "entry" if len(broken) == 1 else "entries"
+            print(
+                f"note: {path}: left alone {len(broken)} plural {noun} without a "
+                f"msgid_plural: {shown}{more}",
+                file=sys.stderr,
+            )
         return SourceScan(entries, [])
 
     def read_source_entries(
@@ -627,19 +1092,25 @@ class PoFiles:
         include_theme: bool = False,
         source_locale: str | None = None,
         approved: bool = True,
-    ) -> None:
+        plurals: dict[str, dict[str, str]] | None = None,
+        language: str | None = None,
+    ) -> list[str]:
         """Set msgstr for each translated key; write the file only if something changed.
+        Returns the plural keys it refused, so pull does not count them as pulled.
 
         `approved` is False for `pull --preview`, whose text may be a draft: then
-        fuzzy entries are left as they are.
+        fuzzy entries are left as they are. `plurals` is the export's `{key: {cldr category:
+        text}}` and `language` the Taia language of `locale` (it picks the plural rule).
         """
+        plurals = plurals or {}
+        lang = rule_tag(locale, language)
         if self.source_path is not None and locale == self.source_locale:
             # That path is the template (`source_path`), never a translation.
             print(
                 f"warning: {locale} is the source locale; nothing written to {self.source_path}",
                 file=sys.stderr,
             )
-            return
+            return []
         target = self.path_for_locale(root, locale)
         source: PoFile | None = None
         if source_locale is not None and source_locale != locale:
@@ -651,25 +1122,32 @@ class PoFiles:
         po_existing = load(target) if target.is_file() else None
         # A file with no entries at all has no header to keep: create it like a
         # missing one, or it ends up with no charset declaration.
+        # A file created in this pull for a language outside the table still carries the
+        # source's Plural-Forms, which say nothing about this language.
+        copied_rule = False
         if po_existing is not None and (source is None or po_existing.entries()):
             po = po_existing
-            created = False
         elif source is not None:
-            po = self._new_from_source(source, locale)
-            created = True
+            po = self._new_from_source(source, locale, lang)
+            copied_rule = plural_rule(lang) is None
         else:
             print(
                 f"warning: {locale}: {target} does not exist and there is no source file "
                 f"to create it from; nothing written",
                 file=sys.stderr,
             )
-            return
+            return []
 
         by_key = {e.key: e for e in po.entries() if not e.is_header}
         changed = False
         kept_fuzzy: list[str] = []
         skipped: list[str] = []
-        missing: dict[str, str] = {}
+        missing: dict[str, str | list[str]] = {}
+        refused: dict[str, list[str]] = {
+            "header": [], "expr": [], "unknown": [], "newfile": [], "forms": [],
+        }
+        nplurals = header_nplurals(po)
+        expr = header_plural_expr(po)
         for key, text in translations.items():
             if not isinstance(text, str) or not text:
                 skipped.append(key)
@@ -691,24 +1169,73 @@ class PoFiles:
             _set_msgstr(entry, text, clear_fuzzy=entry.fuzzy)
             changed = True
 
+        for key, forms in plurals.items():
+            if not forms or not all(
+                isinstance(c, str) and isinstance(t, str) and t for c, t in forms.items()
+            ):
+                skipped.append(key)
+                continue
+            entry = by_key.get(key)
+            if entry is not None and not entry.is_plural:
+                skipped.append(key)
+                continue
+            cats, why = plural_index_map(nplurals, expr, lang, forms)
+            if copied_rule:
+                cats, why = None, "newfile"
+            if cats is None:
+                refused[why or "header"].append(key)
+                continue
+            if entry is None:
+                missing[key] = [forms[c] for c in cats]
+                continue
+            if entry.msgid is None or entry.msgid_plural is None:
+                # msgstr[n] without msgid_plural: a broken entry, left as it is.
+                skipped.append(key)
+                continue
+            if entry.fuzzy and not approved:
+                kept_fuzzy.append(key)
+                continue
+            texts = [
+                _with_msgid_edges(entry.msgid if i == 0 else entry.msgid_plural, forms[c])
+                for i, c in enumerate(cats)
+            ]
+            if (
+                [entry.msgstr_plural.get(i) for i in range(len(texts))] == texts
+                and len(entry.msgstr_plural) == len(texts)
+                and not entry.fuzzy
+            ):
+                continue
+            _set_msgstr_plural(entry, texts, clear_fuzzy=entry.fuzzy)
+            changed = True
+
         if missing:
             src_entries = {} if source is None else {
-                e.key: e for e in source.entries() if not e.is_header and not e.is_plural
+                e.key: e for e in source.entries() if not e.is_header
             }
-            unplaced = [k for k in missing if k not in src_entries]
+            unplaced = [
+                k for k, v in missing.items()
+                if k not in src_entries
+                or src_entries[k].is_plural != isinstance(v, list)
+                # msgstr[n] with no msgid_plural: inserting it would not compile
+                or (src_entries[k].is_plural and src_entries[k].msgid_plural is None)
+            ]
             if unplaced:
                 skipped.extend(unplaced)
-            if src_entries and len(unplaced) < len(missing):
-                changed = self._insert_new(po, source, src_entries, missing) or changed
+            placeable = {k: v for k, v in missing.items() if k not in unplaced}
+            if src_entries and placeable:
+                changed = self._insert_new(po, source, src_entries, placeable) or changed
 
         if skipped:
             shown = ", ".join(repr(k) for k in sorted(skipped)[:5])
             print(
                 f"warning: {locale}: left {len(skipped)} key(s) unwritten: no matching "
-                f"singular entry in {target} or the source file, or the translation was "
-                f"empty ({shown}). Fix the file, then run pull --full to fetch them again.",
+                f"entry of the same kind (singular or plural) in {target} or the source "
+                f"file, or the translation was empty ({shown}). Fix the file, then run "
+                f"pull --full to fetch them again.",
                 file=sys.stderr,
             )
+        if any(refused.values()):
+            self._refusal_warning(locale, lang, target, nplurals, expr, refused, plurals)
         if kept_fuzzy:
             print(
                 f"note: {locale}: --preview left {len(kept_fuzzy)} fuzzy entr"
@@ -716,19 +1243,102 @@ class PoFiles:
                 f"overwrites them with the approved translation",
                 file=sys.stderr,
             )
-        if created:
-            _skipped_plural_note(target, [e for e in po.entries() if e.is_plural], "copied")
+        held = [k for keys in refused.values() for k in keys]
         if not changed:
-            return
+            return held
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = target.parent / f".{target.name}.tmp"
         # Bytes, so the line endings are exactly the file's own.
         tmp_path.write_bytes(po.dump().encode("utf-8"))
         os.replace(tmp_path, target)
+        return held
 
     @staticmethod
-    def _new_from_source(source: PoFile, locale: str) -> PoFile:
+    def _refusal_warning(
+        locale: str, language: str, target: Path, nplurals: int | None, expr: str | None,
+        refused: dict[str, list[str]], plurals: dict[str, dict[str, str]],
+    ) -> None:
+        """One warning for the plural entries pull left untouched, and why."""
+        rule = plural_rule(language)
+        parts: list[str] = []
+
+        def lead(keys: list[str]) -> tuple[str, str]:
+            shown = ", ".join(repr(k) for k in sorted(keys)[:5])
+            more = f" and {len(keys) - 5} more" if len(keys) > 5 else ""
+            noun = "entry" if len(keys) == 1 else "entries"
+            return f"left {len(keys)} plural {noun} untouched: {target}", f"({shown}{more})"
+
+        if refused["header"]:
+            head, keys = lead(refused["header"])
+            have = len(plurals[sorted(refused["header"])[0]])
+            forms = rule[0] if rule is not None else have
+            says = (
+                f"says nplurals={nplurals}" if nplurals is not None
+                else "has no usable Plural-Forms header (no nplurals)"
+            )
+            header = (
+                plural_forms_header(rule) if rule is not None
+                else "nplurals=1; plural=0;" if have == 1
+                else "nplurals=2; plural=(n != 1);" if have == 2
+                else None
+            )
+            fix = (
+                f'Set its Plural-Forms header to "{header}", then run pull --full.'
+                if header is not None
+                # Outside the table only one or two forms are accepted, so no header would do.
+                else f"{language} is not in taia-strings' gettext table, and outside it only "
+                f"languages with one form, or two (n != 1), are accepted."
+            )
+            parts.append(
+                f"{head} {says}{' but' if nplurals is not None else ' and'} "
+                f"{language} has {forms} plural forms {keys}. {fix}"
+            )
+        if refused["expr"]:
+            head, keys = lead(refused["expr"])
+            if rule is not None:
+                accepted = " or ".join(
+                    f'"{plural_forms_header(r)}"' for r in plural_rules(language)
+                )
+                parts.append(
+                    f"{head} has a plural= expression ({expr or 'none'}) that is missing, "
+                    f"unreadable or differs from the standard one for {language} {keys}. "
+                    f"Set its Plural-Forms header to {accepted}, then run pull --full."
+                )
+            else:
+                parts.append(
+                    f"{head} has a plural= expression ({expr or 'none'}) that is missing, "
+                    f"unreadable or does not give n=1 the first form {keys}. Set its "
+                    f'Plural-Forms header to "nplurals=2; plural=(n != 1);", then run pull --full.'
+                )
+        if refused["unknown"]:
+            head, keys = lead(refused["unknown"])
+            parts.append(
+                f"{head} says nplurals={nplurals}, and {language} is not in taia-strings' "
+                f"gettext table, so the order of its forms cannot be checked {keys}. Only "
+                f"languages with one form, or two (n != 1), are accepted outside the table."
+            )
+        if refused["newfile"]:
+            head, keys = lead(refused["newfile"])
+            parts.append(
+                f"{head} was created from the source without a Plural-Forms header, because "
+                f"{language} is not in taia-strings' gettext table {keys}. Add its "
+                f"Plural-Forms header, then run pull --full."
+            )
+        if refused["forms"]:
+            head, keys = lead(refused["forms"])
+            parts.append(
+                f"{head.split(': ')[0]}: Taia did not send every plural form {language} "
+                f"needs {keys}"
+            )
+        print(f"warning: {locale}: " + "; ".join(parts), file=sys.stderr)
+
+    @staticmethod
+    def _new_from_source(source: PoFile, locale: str, language: str | None = None) -> PoFile:
         """A target file for `locale`: the source's header and entries, every msgstr empty."""
+        rule = plural_rule(language or locale)
+        # How many msgstr[] a plural entry gets: the new header's nplurals, which is the
+        # table's for a known language and else whatever the source header says.
+        nplurals = rule[0] if rule is not None else None
         items: list[Entry | str] = []
         # Obsolete `#~` entries, and the comments above them, belong to the
         # source's own history.
@@ -742,15 +1352,13 @@ class PoFiles:
             clone = Entry(**{**item.__dict__, "lines": list(item.lines),
                              "msgstr_plural": dict(item.msgstr_plural)})
             if item.is_header:
-                clone.lines = _header_with_language(item, locale)
+                clone.lines, clone.msgstr = _header_with_language(item, locale, rule)
             elif not item.is_plural:
                 _set_msgstr(clone, "", clear_fuzzy=True)
             elif item.msgstr_at is not None:
                 # The source's own plural msgstr (an English en.po) is not a translation.
-                clone.lines = item.lines[: item.msgstr_at] + [
-                    f'msgstr[{i}] ""' + item.eol for i in sorted(item.msgstr_plural)
-                ]
-                clone.msgstr_plural = {i: "" for i in item.msgstr_plural}
+                count = nplurals or max(len(item.msgstr_plural), 1)
+                _set_msgstr_plural(clone, [""] * count, clear_fuzzy=True)
             items.append(clone)
         # Dropping `#~` blocks leaves their blank separators behind: one blank
         # line between entries, none at the end.
@@ -767,7 +1375,7 @@ class PoFiles:
     @staticmethod
     def _insert_new(
         po: PoFile, source: PoFile | None, src_entries: dict[str, Entry],
-        missing: dict[str, str],
+        missing: dict[str, str | list[str]],
     ) -> bool:
         """Add entries the target lacks, each after the nearest one preceding it in the source."""
         assert source is not None
@@ -798,7 +1406,16 @@ class PoFiles:
                                if isinstance(e, Entry) and e.is_header), None)
                 at = 0 if header is None else header + 1
             new.eol = po.eol
-            _set_msgstr(new, _with_msgid_edges(src.msgid or "", missing[key]), clear_fuzzy=True)
+            value = missing[key]
+            if isinstance(value, list):
+                _set_msgstr_plural(
+                    new,
+                    [_with_msgid_edges((src.msgid if i == 0 else src.msgid_plural) or "", t)
+                     for i, t in enumerate(value)],
+                    clear_fuzzy=True,
+                )
+            else:
+                _set_msgstr(new, _with_msgid_edges(src.msgid or "", value), clear_fuzzy=True)
             po.items[at:at] = [po.eol, new] if at > 0 else [new, po.eol]
             changed = True
         return changed

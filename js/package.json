@@ -1,0 +1,21 @@
+{
+  "name": "taia-strings",
+  "version": "0.1.0",
+  "description": "CLI to push i18n source strings to Taia and pull approved translations back",
+  "type": "module",
+  "bin": {
+    "taia-strings": "bin/taia-strings.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "license": "MIT"
+}

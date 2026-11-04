@@ -42,7 +42,12 @@ def _exceeds_archive_cap(missing: int, active: int | None) -> bool:
 
 
 def _entry_to_segment(entry: SourceEntry) -> dict[str, Any]:
-    segment: dict[str, Any] = {"key": entry.key, "source_text": entry.source_text}
+    segment: dict[str, Any] = {"key": entry.key}
+    if entry.forms:
+        # A plural key sends its forms and no source_text (the server's contract).
+        segment["forms"] = dict(entry.forms)
+    else:
+        segment["source_text"] = entry.source_text
     if entry.context:
         segment["context"] = entry.context
     if entry.max_length:
@@ -100,6 +105,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
 
     client = TaiaClient(config.base_url, config.api_key)
     local_keys = {e.key for e in entries}
+    keep_keys = set(scan.skipped_keys)
     left_out_theme = set(scan.skipped_theme)
 
     if args.dry_run:
@@ -111,7 +117,9 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         found_dry: tuple[list[str], int] | None = ([], 0)
         supported = True
         if config.archive_missing:
-            found_dry = _find_missing(client, config.project_id, local_keys, pushed=False)
+            found_dry = _find_missing(
+                client, config.project_id, local_keys, keep=keep_keys, pushed=False
+            )
             supported = found_dry is not None
         missing, active = found_dry or ([], 0)
         _report_dry_run(
@@ -176,7 +184,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         )
     else:
         try:
-            found = _find_missing(client, config.project_id, local_keys)
+            found = _find_missing(client, config.project_id, local_keys, keep=keep_keys)
         except _UntrustedListing as e:
             found = None
             archive.checked = False
@@ -349,13 +357,21 @@ def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
 
 
 def _find_missing(
-    client: TaiaClient, project_id: str, local_keys: set[str], *, pushed: bool = True
+    client: TaiaClient,
+    project_id: str,
+    local_keys: set[str],
+    *,
+    keep: set[str] = frozenset(),
+    pushed: bool = True,
 ) -> tuple[list[str], int] | None:
     """Active keys in Taia that `local_keys` (what push just computed) lacks.
 
     Returns (missing keys, number of active keys in Taia at the time of the
     listing). With `pushed=False` (dry run) that is the project's size before the
     push, which is what the archive safety cap compares against.
+
+    `keep` are keys push left out on purpose (stale) but which are still in the files: they
+    are never candidates, and are not expected in the listing.
 
     `pushed=False` (dry run) skips the sanity check that those keys are active.
 
@@ -382,7 +398,7 @@ def _find_missing(
         # same key shape as push, or is truncated, or is another project's:
         # "everything else is missing" would then be wrong, so say nothing.
         raise _UntrustedListing(len(absent))
-    return sorted(remote - local_keys), len(remote)
+    return sorted(remote - local_keys - keep), len(remote)
 
 
 def _archive(

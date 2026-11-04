@@ -29,6 +29,8 @@ class Config:
     locale_map: dict[str, str] = field(default_factory=dict)
     # Docusaurus' own `theme.*` labels: skipped on push and pull unless set (#406).
     include_theme: bool = False
+    # `xcstrings` only: strings Xcode marks stale are skipped on push and pull unless set.
+    include_stale: bool = False
     # `push` archives keys that left the local files (never deletes them).
     archive_missing: bool = False
     # On-disk shape: "docusaurus-code-json" (default) or "json" (#455).
@@ -141,6 +143,7 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         locales=locales,
         locale_map=locale_map,
         include_theme=include_theme,
+        include_stale=bool(getattr(args, "include_stale", None)),
         archive_missing=archive_missing,
         format=format_,
         path=path,
