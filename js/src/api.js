@@ -258,6 +258,8 @@ export function urlencode(pairs) {
   return pairs.map(([k, v]) => `${quotePlus(k)}=${quotePlus(v)}`).join('&');
 }
 
+const PLAN_LIMIT_ERRORS = ['strings_limit', 'languages_limit'];
+
 /**
  * The server's `error` field (and the whole JSON body) out of an error response.
  * Anything that is not a JSON object gives the HTTP reason phrase instead.
@@ -269,7 +271,14 @@ function errorFromResponse(resp, raw, reason) {
     const text = decodeUtf8(raw);
     const payload = loads(text);
     if (payload instanceof Map && payload.has('error')) {
-      return [pyStr(payload.get('error')), payload];
+      // A plan limit (taia-ops #629): the code alone tells a CI log nothing,
+      // the server's sentence names the plan and the limit. Same as Python.
+      const code = payload.get('error');
+      const message = payload.get('message');
+      if (PLAN_LIMIT_ERRORS.includes(code) && typeof message === 'string' && message.trim()) {
+        return [`${code}: ${message}`, payload];
+      }
+      return [pyStr(code), payload];
     }
     return [text || reason, payload instanceof Map ? payload : null];
   } catch {

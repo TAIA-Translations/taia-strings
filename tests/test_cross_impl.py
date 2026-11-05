@@ -2925,3 +2925,23 @@ def test_ios_python_push_then_js_pull_over_two_rounds_is_byte_identical_to_pytho
             )
             same_result(py, js, [py_root, fake], [js_root, fake], f"{language} round {round_no}")
             assert tree(py_root) == tree(js_root), (language, round_no)
+
+
+def test_a_plan_limit_refusal_reports_identically(tmp_path, servers):
+    """taia-ops #629: both CLIs print the server's sentence on one line, exit 2."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.state.push_refusal = (402, {
+        "error": "strings_limit",
+        "message": "This push adds 3 new string(s), and the free plan allows 1,000 "
+                   "across your Strings projects (999 in use).",
+        "limit": 1000, "used": 999, "requested": 3, "plan": "free",
+    })
+    results = []
+    for which in ("py", "js"):
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        results.append((root, run_cli(which, ["push"], env_for(fake, root))))
+    (ra, a), (rb, b) = results
+    same_result(a, b, [ra, fake], [rb, fake])
+    assert a.code == 2
+    assert "strings_limit: This push adds 3 new string(s), and the free plan allows 1,000" in a.err

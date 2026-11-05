@@ -156,6 +156,20 @@ class TaiaClient:
         return self._request("GET", path)
 
 
+_PLAN_LIMIT_ERRORS = ("strings_limit", "languages_limit")
+
+
+def _plan_limit_message(payload: dict) -> str | None:
+    message = payload.get("message")
+    return message if isinstance(message, str) and message.strip() else None
+
+
+def is_plan_limit(payload: dict[str, Any] | None) -> bool:
+    """A plan-limit refusal whose sentence is already in the error line."""
+    return bool(payload) and payload.get("error") in _PLAN_LIMIT_ERRORS \
+        and _plan_limit_message(payload) is not None
+
+
 def _error_from_http_error(e: urllib.error.HTTPError) -> tuple[str, dict[str, Any] | None]:
     """Pull the server's `error` field (and the whole JSON body) out of an HTTPError.
 
@@ -167,6 +181,10 @@ def _error_from_http_error(e: urllib.error.HTTPError) -> tuple[str, dict[str, An
         raw = e.read()
         payload = json.loads(raw.decode("utf-8"))
         if isinstance(payload, dict) and "error" in payload:
+            if payload["error"] in _PLAN_LIMIT_ERRORS and _plan_limit_message(payload):
+                # A plan limit (taia-ops #629): the code alone tells a CI log
+                # nothing, the server's sentence names the plan and the limit.
+                return f'{payload["error"]}: {payload["message"]}', payload
             return str(payload["error"]), payload
         return raw.decode("utf-8", errors="replace") or e.reason, (
             payload if isinstance(payload, dict) else None
