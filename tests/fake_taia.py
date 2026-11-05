@@ -99,6 +99,8 @@ class FakeTaiaState:
         self.archive_reply_names_keys = True
         # Keys a misbehaving server archives on top of the ones it was asked for.
         self.archive_also: list[str] = []
+        # A plan-limit refusal (taia-ops #629) every push answers with, when set.
+        self.push_refusal: tuple[int, dict] | None = None
 
     def _project(self, project_id: str) -> Project:
         return self.projects.setdefault(project_id, Project())
@@ -234,6 +236,8 @@ class FakeTaiaState:
     # -- request handling ----------------------------------------------
 
     def handle_push(self, project_id: str, body: dict) -> tuple[int, dict]:
+        if self.push_refusal is not None:
+            return self.push_refusal
         segments = body.get("segments")
         if not isinstance(segments, list):
             return 400, {"error": "segments must be a list"}

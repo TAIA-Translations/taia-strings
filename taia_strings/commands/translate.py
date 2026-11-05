@@ -17,7 +17,7 @@ import sys
 from argparse import Namespace
 from typing import Any
 
-from ..api import TaiaClient
+from ..api import TaiaClient, is_plan_limit
 from ..config import Config
 from ..errors import ApiError
 
@@ -58,7 +58,7 @@ def run(args: Namespace, config: Config) -> int:
             if not e.payload or not ({"failed", "credits_deducted"} & set(e.payload)):
                 errors.append(str(e))
                 print(f"error: {e}", file=sys.stderr)
-                if e.payload and e.payload.get("message"):
+                if e.payload and e.payload.get("message") and not is_plan_limit(e.payload):
                     print(f"  {e.payload['message']}", file=sys.stderr)
                 if e.payload is None:
                     print(
