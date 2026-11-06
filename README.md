@@ -361,10 +361,10 @@ What it does today:
   two can be used on the same project, even alternately: a key pushed by one is the same key to
   the other, and a cursor stored by one is read by the other. Tests run both CLIs against the
   same fake server and compare the requests they send and the bytes they write.
-- Five formats: `docusaurus-code-json` (the default), `json`, `po` (gettext, plurals included),
-  `android` (`strings.xml`, plurals included) and `ios-strings` (Apple `.strings`). The other
-  format, `xcstrings`, and the `translate` command, are the Python CLI for now; the JavaScript
-  one says so and exits `1` if you ask for them.
+- All six formats: `docusaurus-code-json` (the default), `json`, `po` (gettext, plurals
+  included), `android` (`strings.xml`, plurals included), `ios-strings` (Apple `.strings`) and
+  `xcstrings` (Xcode string catalogs, plurals included). The `translate` command is the Python
+  CLI for now; the JavaScript one says so and exits `1` if you ask for it.
 - Node's `fetch` does not read `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY`, which Python's does.
   Behind a proxy, use the Python CLI for now.
 - `taia-strings.toml` is read by a small built-in reader that covers what a config file uses:

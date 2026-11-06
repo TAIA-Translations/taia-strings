@@ -130,6 +130,8 @@ export async function run(args, config, fmt) {
 
   const client = new TaiaClient(config.baseUrl, config.apiKey);
   const localKeys = new Set(entries.map((e) => e.key));
+  // Keys the format left out on purpose (xcstrings: stale) but which are still in the files.
+  const keepKeys = new Set(scan.skippedKeys ?? []);
   const leftOutTheme = new Set(scan.skippedTheme);
 
   if (args.dryRun) {
@@ -138,7 +140,7 @@ export async function run(args, config, fmt) {
     let foundDry = [[], 0];
     let supported = true;
     if (config.archiveMissing) {
-      foundDry = await findMissing(client, config.projectId, localKeys, false);
+      foundDry = await findMissing(client, config.projectId, localKeys, false, keepKeys);
       supported = foundDry !== null;
     }
     const [missing, active] = foundDry ?? [[], 0];
@@ -198,7 +200,7 @@ export async function run(args, config, fmt) {
   } else {
     let found;
     try {
-      found = await findMissing(client, config.projectId, localKeys);
+      found = await findMissing(client, config.projectId, localKeys, true, keepKeys);
     } catch (e) {
       if (e instanceof UntrustedListing) {
         found = null;
@@ -335,12 +337,13 @@ async function activeBeforePush(client, projectId) {
 
 /**
  * Active keys in Taia that `localKeys` lacks: [missing keys, number of active keys].
- * null means the server predates key archiving (404 on `/keys`). Any other API
+ * `keep` are keys push left out on purpose (stale) but which are still in the files: never
+ * candidates. null means the server predates key archiving (404 on `/keys`). Any other API
  * failure propagates.
  *
  * @returns {Promise<[string[], number] | null>}
  */
-async function findMissing(client, projectId, localKeys, pushed = true) {
+async function findMissing(client, projectId, localKeys, pushed = true, keep = new Set()) {
   let resp;
   try {
     resp = await client.listKeys(projectId, 'active');
@@ -362,7 +365,7 @@ async function findMissing(client, projectId, localKeys, pushed = true) {
     // push, or is truncated, or is another project's.
     throw new UntrustedListing(absent.length);
   }
-  return [sortedCp([...remote].filter((k) => !localKeys.has(k))), remote.size];
+  return [sortedCp([...remote].filter((k) => !localKeys.has(k) && !keep.has(k))), remote.size];
 }
 
 /** A count from the server; anything else than an int falls back instead of crashing. */

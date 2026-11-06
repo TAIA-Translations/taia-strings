@@ -88,6 +88,7 @@ export class JSONDecodeError extends Error {
     super(`${msg}: line ${lineno} column ${colno} (char ${cpLen(before)})`);
     this.name = 'JSONDecodeError';
     this.msg = msg;
+    this.lineno = lineno;
   }
 }
 

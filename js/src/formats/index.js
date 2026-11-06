@@ -1,9 +1,9 @@
 // Format registry (port of taia_strings/formats/__init__.py).
 //
 // A format bundles the read (for `push`) and write (for `pull`) sides for one
-// on-disk shape. The JavaScript CLI has five: `docusaurus-code-json`, `json`, `po`, `android` and
-// `ios-strings`. The other one the Python CLI knows (`xcstrings`) is refused with a message that
-// says so.
+// on-disk shape. The JavaScript CLI has the same six as the Python CLI: `docusaurus-code-json`,
+// `json`, `po`, `android`, `ios-strings` and `xcstrings`. Only the `translate` command is still
+// Python-only.
 
 import { ConfigError } from '../errors.js';
 import * as codeJson from './code_json.js';
@@ -11,6 +11,7 @@ import * as jsonFiles from './json_files.js';
 import * as poFiles from './po_files.js';
 import * as androidFiles from './android_files.js';
 import * as iosStrings from './ios_strings.js';
+import * as xcstrings from './xcstrings.js';
 import { isFile } from '../pyutil.js';
 
 /**
@@ -84,6 +85,21 @@ function iosStringsFormat(pattern, sourceLocale) {
   };
 }
 
+/** The Xcode String Catalog format for one `path` (see xcstrings.js). */
+function xcstringsFormat(pattern, sourceLocale, includeStale) {
+  const files = new xcstrings.XcStrings(pattern, sourceLocale, includeStale);
+  return {
+    name: 'xcstrings',
+    scanSource: (root, locale) => files.scanSource(root, locale),
+    writeTranslations: (root, locale, translations, opts) =>
+      files.writeTranslations(root, locale, translations, { ...opts, sourceLocale }),
+    pathForLocale: (root, locale) => files.pathForLocale(root, locale),
+    splitThemeKeys: (translations) => [new Map(translations), []],
+    hasSource: (root, locale) => files.sourcePresent(root, locale),
+    supportsPlurals: true,
+  };
+}
+
 const DOCUSAURUS = {
   name: 'docusaurus-code-json',
   scanSource: codeJson.scanSource,
@@ -96,24 +112,19 @@ const DOCUSAURUS = {
 
 /** Every format the Python CLI knows, in its order. */
 export const KNOWN_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android', 'ios-strings', 'xcstrings'];
-export const SUPPORTED_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android', 'ios-strings'];
+export const SUPPORTED_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android', 'ios-strings', 'xcstrings'];
 
 /**
  * @param {string} name
  * @param {string | null} [path]
  * @param {string} [sourceLocale]
  * @param {string | null} [sourcePath]
+ * @param {boolean} [includeStale] xcstrings only: also handle strings Xcode marks stale
  * @returns {Format}
  */
-export function getFormat(name, path = null, sourceLocale = 'en', sourcePath = null) {
+export function getFormat(name, path = null, sourceLocale = 'en', sourcePath = null, includeStale = false) {
   if (sourcePath !== null && name !== 'po') {
     throw new ConfigError(`source_path is only used by format 'po', not '${name}'`);
-  }
-  if (name === 'xcstrings') {
-    throw new ConfigError(
-      `Format '${name}' is not supported by the JavaScript CLI yet; use the Python CLI. ` +
-        `This CLI supports: ${SUPPORTED_FORMATS.join(', ')}`,
-    );
   }
   if (name === 'po') {
     return poFormat(path === null ? poFiles.DEFAULT_PATH : path, sourceLocale, sourcePath);
@@ -123,6 +134,9 @@ export function getFormat(name, path = null, sourceLocale = 'en', sourcePath = n
   }
   if (name === 'ios-strings') {
     return iosStringsFormat(path === null ? iosStrings.DEFAULT_PATH : path, sourceLocale);
+  }
+  if (name === 'xcstrings') {
+    return xcstringsFormat(path === null ? xcstrings.DEFAULT_PATH : path, sourceLocale, includeStale);
   }
   if (name === 'json') {
     return jsonFormat(path === null ? jsonFiles.DEFAULT_PATH : path, sourceLocale);

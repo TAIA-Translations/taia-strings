@@ -939,10 +939,6 @@ def test_argument_handling_matches_argparse(argv, tmp_path):
     cwd.mkdir()
     env = {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p", "TAIA_STRINGS_DIR": str(tmp_path / "none")}
     py, js = both(argv, env, cwd_py=cwd, cwd_js=cwd)
-    if argv[:1] == ["push"] and "xcstrings" in argv:
-        # the one deliberate difference: the formats the JavaScript CLI does not do yet
-        assert js.code == 1 and "not supported by the JavaScript CLI yet" in js.err
-        return
     same_result(py, js, [tmp_path], [tmp_path], " ".join(argv))
 
 
@@ -2925,6 +2921,665 @@ def test_ios_python_push_then_js_pull_over_two_rounds_is_byte_identical_to_pytho
             )
             same_result(py, js, [py_root, fake], [js_root, fake], f"{language} round {round_no}")
             assert tree(py_root) == tree(js_root), (language, round_no)
+
+
+# --- (i) format "xcstrings": the same checks the ios-strings format gets ----------------------
+#
+# Both CLIs run against the shared fixtures/xcstrings tree plus "edge" catalogs built here (a
+# catalog Xcode would write, with `\/` escapes: awkward text (`\/`, quotes, backslashes, `\n`, an
+# emoji, a no-break space, U+2028), numbers that must stay as written, the empty-object quirk, plurals
+# of every shape, strings left alone for every reason, an existing target with its own state and key
+# order, unsorted localizations and a second spelling of a locale), in other layouts too (no trailing
+# newline + BOM, 4-space indent, CRLF). A plural that is missing a category is checked in both. The
+# Python CLI is the reference for every byte.
+
+
+def _xu(state: str, value: str) -> dict:
+    return {"stringUnit": {"state": state, "value": value}}
+
+
+def xc_text(strings: dict, source: str = "en", slash: bool = False) -> str:
+    """A catalog in Xcode's layout, built independently of the code under test. A value written
+    `"@@1.50@@"` becomes the bare number token."""
+    text = json.dumps(
+        {"sourceLanguage": source, "strings": strings, "version": "1.0"},
+        indent=2, ensure_ascii=False, separators=(",", " : "),
+    )
+    text = re.sub(r"^(\s*)(.*) : \{\}", lambda m: f"{m[1]}{m[2]} : {{\n\n{m[1]}}}", text, flags=re.M)
+    text = re.sub(r'"@@(.*?)@@"', r"\1", text)
+    if slash:
+        text = text.replace("/", "\\/")
+    return text + "\n"
+
+
+def xc_edge(with_de: bool = True) -> dict:
+    plural = lambda **forms: {"variations": {"plural": {c: _xu("translated", t) for c, t in forms.items()}}}  # noqa: E731
+    de = lambda value: {"de": value} if with_de else {}  # noqa: E731
+    return {
+        "": {},
+        "Cancel": {"localizations": {"ja": _xu("translated", "キャンセル")}},
+        "greeting": {
+            "comment": "Greeting. %@ is the name.",
+            "extractionState": "manual",
+            "localizations": de(_xu("needs_review", "Hallo, %@!")),
+        },
+        "escapes": {
+            "comment": 'Escapes: \\ " / tab\t',
+            "localizations": {
+                "en": _xu("new", 'Slash / back\\slash "quote" new\nline 😀     end'),
+                **de({"stringUnit": {"value": "Alt / \\", "state": "new"}, "x": "@@1.50@@"}),
+            },
+        },
+        "price": {"localizations": {"en": _xu("new", "Only 100%% sure, %1$@ of %2$lld at %3$.2f")}},
+        "docs/help": {"weight": "@@1E3@@", "big": "@@12345678901234567890123@@"},
+        "😀 Žiga's čaj": {"comment": "emoji key"},
+        "files": {
+            "comment": "Number of files",
+            "localizations": {
+                "en": plural(one="%lld file", other="%lld files"),
+                **de(plural(one="%lld Datei", other="%lld Dateien")),
+                "xx": plural(one="%lld a", few="%lld b", other="%lld c"),
+            },
+        },
+        "days": {"localizations": {"en": plural(zero="no days", one="%lld day", other="%lld days")}},
+        "no_other": {"localizations": {"en": plural(one="%lld x")}},
+        "device": {"localizations": {"en": {"variations": {"device": {"iphone": _xu("new", "Tap")}}}}},
+        "sub": {"localizations": {"en": _xu("new", "%#@n@ left")}},
+        "off": {"shouldTranslate": False},
+        "old": {"extractionState": "stale"},
+        "old_empty": {"extractionState": "stale", "localizations": {"en": _xu("new", " ")}},
+        "old_plural": {
+            "extractionState": "stale",
+            "localizations": {"en": plural(one="%lld old", other="%lld olds")},
+        },
+        "zz_last": {
+            "localizations": {
+                "pt-BR": _xu("new", "Último"),
+                **de({"variations": {"device": {"mac": _xu("translated", "Klick")}}}),
+                "af": _xu("new", "Laaste"),
+            },
+        },
+    }
+
+
+XC_CASES = ["fixture", "infoplist", "edge", "edge-plain", "edge-noncanonical", "edge-crlf", "edge-no-de"]
+XC_SCENES = [pytest.param(c, id=f"xc-{c}") for c in XC_CASES]
+
+
+def xc_scene(tmp_path: Path, name: str, case: str, strings: dict | None = None):
+    """(root, flags, cwd): a copy of an Xcode string catalog tree."""
+    dest = tmp_path / name
+    flags = ["--format", "xcstrings"]
+    if case in ("fixture", "infoplist"):
+        shutil.copytree(FIXTURES / "xcstrings", dest)
+        if case == "infoplist":
+            flags += ["--path", "InfoPlist.xcstrings"]
+    else:
+        dest.mkdir(parents=True)
+        strings = strings if strings is not None else xc_edge(with_de=case != "edge-no-de")
+        path = dest / "Localizable.xcstrings"
+        if case == "edge-plain":
+            path.write_bytes(b"\xef\xbb\xbf" + xc_text(strings).rstrip("\n").encode("utf-8"))
+        elif case == "edge-noncanonical":
+            text = json.dumps(
+                {"sourceLanguage": "en", "strings": strings, "version": "1.0"}, indent=4, ensure_ascii=False
+            )
+            path.write_text(re.sub(r'"@@(.*?)@@"', r"\1", text) + "\n", encoding="utf-8", newline="")
+        elif case == "edge-crlf":
+            path.write_bytes(xc_text(strings, slash=True).replace("\n", "\r\n").encode("utf-8"))
+        else:
+            path.write_bytes(xc_text(strings, slash=True).encode("utf-8"))
+    cwd = tmp_path / f"{name}-cwd"
+    cwd.mkdir()
+    return dest, flags, cwd
+
+
+XC_CATEGORIES = {
+    "en": ("one", "other"),
+    "es": ("one", "many", "other"),
+    "de": ("one", "other"),
+    "fr": ("one", "other"),
+    "xx": ("one", "other"),
+    "ru": ("one", "few", "many", "other"),
+    "pt-BR": ("one", "many", "other"),
+    "pt_BR": ("one", "many", "other"),
+    "zh-Hans": ("other",),
+    "sr-Latn": ("one", "few", "other"),
+    "es_419": ("one", "many", "other"),
+    "ar": ("zero", "one", "two", "few", "many", "other"),
+}
+
+XC_EXTRAS = [
+    "Übersetzt",
+    'Zitat "x" \\ back / slash',
+    "Zeile1\nZeile2",
+    "Tab\tTab",
+    "😀 Emoji   sep   nbsp",
+    "l'ami & co <3",
+    "  gap  ",
+    "ctrl \x01 char \x7f del",
+    "Žiga's čaj",
+    "100%% sicher",
+]
+
+
+def seed_xc(fake: FakeTaia, language: str = "de", salt: int = 0, drop: tuple[str, ...] = ()) -> list[str]:
+    """Approve text for every key: the source text with a tricky tail (so most pass the
+    placeholder check), the tail alone (so some are refused) or the source text itself; plural
+    keys get a form per category (one salt in four sends text without the placeholder)."""
+    segments = fake.state.projects[PROJECT_ID].segments
+    keys = sorted(segments)
+    for i, key in enumerate(keys):
+        seg = segments[key]
+        extra = XC_EXTRAS[(i + salt) % len(XC_EXTRAS)]
+        mode = (i + salt) % 4
+        if seg.forms is not None:
+            base = seg.forms.get("other") or key
+            text = {0: f"{base} {extra}", 1: extra, 2: base, 3: f"{base}{extra}"}[mode]
+            forms = {c: f"{text} [{c}]" if mode != 1 else text for c in XC_CATEGORIES[language] if c not in drop}
+            fake.set_plural_translation(PROJECT_ID, key, language, forms)
+        else:
+            text = {0: f"{seg.source_text} {extra}", 1: extra, 2: seg.source_text, 3: f"{seg.source_text}{extra}"}[mode]
+            fake.set_translation(PROJECT_ID, key, language, text)
+    return keys
+
+
+@pytest.mark.parametrize("case", XC_SCENES)
+def test_xc_pull_writes_the_same_bytes_as_python_then_a_delta(case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    pushed = run_cli("py", ["push", *flags], env_for(fake, py_root), cwd)
+    assert pushed.code == 0, pushed
+    seed_xc(fake)
+    changed = False
+    for round_no, extra in enumerate([[], ["--json"], ["--json"]], start=1):
+        before = tree(py_root)
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *extra],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], f"pull round {round_no}")
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), f"round {round_no}"
+        changed = changed or tree(py_root) != before
+        # a change in Taia: every key changes
+        seed_xc(fake, salt=3 + round_no)
+    assert changed, "the pull wrote nothing, so nothing was compared"
+    assert (js_root / ".taia-strings" / "state.json").is_file()
+
+
+@pytest.mark.parametrize("case", XC_SCENES)
+def test_xc_preview_full_and_dry_run_pulls_match(case, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    keys = seed_xc(fake)
+    singles = [k for k in keys if fake.state.projects[PROJECT_ID].segments[k].forms is None]
+    fake.set_translation(PROJECT_ID, singles[0], "de", "Entwurf", status="draft")
+    before = last = tree(js_root)
+    for argv in (
+        ["--dry-run", "--json"],
+        ["--preview"],
+        ["--full", "--json"],
+        [],
+        ["--preview", "--dry-run"],
+        [],
+    ):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *argv],
+            env_for(fake, py_root),
+            env_for(fake, js_root),
+            cwd,
+            cwd,
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert py.code == 0, (argv, py)
+        assert tree(py_root) == tree(js_root), argv
+        if "--dry-run" in argv:
+            assert tree(js_root) == last, f"a dry run wrote to the catalog: {argv}"
+        last = tree(js_root)
+    assert tree(js_root) != before, "no pull wrote anything, so nothing was compared"
+
+
+@pytest.mark.parametrize("locale", ["fr", "ru", "pt-BR", "pt_BR", "zh-Hans", "sr-Latn", "es_419", "ar"])
+@pytest.mark.parametrize("case", ["fixture", "edge", "edge-no-de"])
+def test_xc_pull_into_a_new_locale_matches(locale, case, tmp_path, servers):
+    """A locale the catalog does not hold yet (or holds under another spelling): every category
+    the export sent is written, sorted, in the place the sorted keys around it dictate."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, locale)
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_xc(fake, locale)
+    py, js = both(
+        ["pull", "--locale", locale, *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+    )
+    same_result(py, js, [py_root, fake], [js_root, fake])
+    assert py.code == 0, py
+    assert tree(py_root) == tree(js_root)
+    orig = xc_scene(tmp_path, "orig", case)[0] / "Localizable.xcstrings"
+    assert (js_root / "Localizable.xcstrings").read_bytes() != orig.read_bytes(), "nothing was written"
+    assert not any(p.suffix == ".lproj" for p in js_root.iterdir())
+
+
+@pytest.mark.parametrize("case", ["fixture", "edge"])
+def test_xc_a_plural_missing_a_category_is_never_written_and_both_say_so(case, tmp_path, servers):
+    """SAFETY: Taia sends `one` but not `other` for a German plural. Neither CLI may write the
+    plural (an Xcode plural without `other` shows nothing at run time); the rest of the file is
+    still pulled and the existing plural keeps both of its forms. A delta where the plural
+    changes again reports it the same way in both."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_xc(fake, "de", drop=("other",))
+    before = tree(js_root)
+    plural_keys = [k for k, s in fake.state.projects[PROJECT_ID].segments.items() if s.forms is not None]
+    assert plural_keys
+    for round_no, argv in enumerate((["--json"], ["--json"], ["--full", "--json"]), start=1):
+        py, js = both(
+            ["pull", "--locale", "de", *flags, *argv], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], f"round {round_no}")
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), round_no
+        if round_no == 1:
+            # a delta: the plural changes again, still without `other`
+            seed_xc(fake, "de", salt=2, drop=("other",))
+        for result in (py, js):
+            if round_no == 1:
+                # xcstrings needs `other` (and only that) of a plural: without it the key is
+                # left alone and counted with the empty ones
+                assert re.search(r"left alone: .*with an empty source text or translation", result.err), result
+    after = tree(js_root)
+    assert after["Localizable.xcstrings"] != before["Localizable.xcstrings"], "the strings were still pulled"
+    text = after["Localizable.xcstrings"].decode("utf-8")
+    assert "[one]" not in text, text
+    if case == "fixture":
+        assert text.count('"value" : "%lld Artikel"') == 2
+    else:
+        assert '"value" : "%lld Datei"' in text and '"value" : "%lld Dateien"' in text
+
+
+def test_xc_a_plural_with_forms_the_export_lacks_is_left_untouched_alike(tmp_path, servers):
+    """The file holds a `few` form for a locale Taia sends only `one` and `other` for: replacing
+    the set would delete a translated form, so both CLIs leave the plural, say so, and still
+    write the rest."""
+    fake = servers()
+    fake.add_job(PROJECT_ID, "xx")
+    py_root, flags, cwd = xc_scene(tmp_path, "py", "edge")
+    js_root, _, _ = xc_scene(tmp_path, "js", "edge")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_xc(fake, "xx")
+    fake.set_plural_translation(PROJECT_ID, "files", "xx", {"one": "%lld x", "other": "%lld y"})
+    for argv in (["--json"], ["--json", "--full"]):
+        py, js = both(
+            ["pull", "--locale", "xx", *flags, *argv], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake])
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root)
+        for result in (py, js):
+            assert "left 'files' untouched: the file has `few`, which Taia doesn't send for xx" in result.err, result
+    text = (js_root / "Localizable.xcstrings").read_text(encoding="utf-8")
+    assert '"value" : "%lld b"' in text  # the held plural is as it was
+
+
+def test_xc_awkward_text_is_escaped_the_same_way(tmp_path, servers):
+    """`\\/`, a quote, a backslash, a newline, an emoji, a no-break space and U+2028 in a pulled
+    value, in a catalog that escapes `/` and in one that does not."""
+    text = 'Pfad \\/ a/b "zitat" back\\slash \\\\ neu\nzeile 😀     \u0001 \x7f é'
+    for case, slash in (("edge", True), ("edge-plain", False)):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        py_root, flags, cwd = xc_scene(tmp_path, f"py-{case}", case)
+        js_root, _, _ = xc_scene(tmp_path, f"js-{case}", case)
+        assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+        for key in ("Cancel", "escapes", "docs/help", "😀 Žiga's čaj"):
+            fake.set_translation(PROJECT_ID, key, "de", text)
+        py, js = both(
+            ["pull", "--locale", "de", *flags], env_for(fake, py_root), env_for(fake, js_root), cwd, cwd
+        )
+        same_result(py, js, [py_root, fake], [js_root, fake], case)
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), case
+        out = (js_root / "Localizable.xcstrings").read_bytes().decode("utf-8")
+        want = 'Pfad \\\\\\/ a\\/b' if slash else 'Pfad \\\\/ a/b'
+        assert want in out, out
+        assert '\\"zitat\\"' in out and "back\\\\slash" in out and "neu\\nzeile" in out
+        assert "😀     \\u0001 \x7f é" in out
+        assert out.endswith("\n") == (case != "edge-plain")
+
+
+@pytest.mark.parametrize("case", ["fixture", "edge"])
+def test_xc_include_stale_behaves_identically(case, tmp_path, servers):
+    """Stale strings are skipped (and the warning names them) unless --include-stale: on push,
+    on a dry run, on pull (the note says how to get them), on a full pull and with archiving."""
+    fakes = {"py": servers(), "js": servers()}
+    for fake in fakes.values():
+        for language in ("de", "es"):
+            fake.add_job(PROJECT_ID, language)
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    stale = "Old banner" if case == "fixture" else "old"
+
+    def step(argv, what):
+        py = run_cli("py", argv, env_for(fakes["py"], py_root), cwd)
+        js = run_cli("js", argv, env_for(fakes["js"], js_root), cwd)
+        same_result(py, js, [py_root, fakes["py"]], [js_root, fakes["js"]], what)
+        assert tree(py_root) == tree(js_root), what
+        assert py.code == 0, py
+        return py
+
+    def segments(which):
+        return fakes[which].state.projects[PROJECT_ID].segments
+
+    step(["push", *flags, "--dry-run"], "dry run")
+    step(["push", *flags, "--include-stale", "--dry-run", "--json"], "dry run with the flag")
+    plain = step(["push", *flags, "--json"], "push")
+    assert all(stale not in segments(w) for w in fakes)
+    assert "Xcode marks stale" in plain.err and "--include-stale" in plain.err
+    step(["push", *flags, "--include-stale", "--json"], "push with the flag")
+    assert all(stale in segments(w) for w in fakes)
+    for fake in fakes.values():
+        seed_xc(fake, "de")
+        seed_xc(fake, "es")
+    def stale_de():
+        doc = json.loads((js_root / "Localizable.xcstrings").read_text(encoding="utf-8-sig"))
+        return json.dumps(((doc["strings"].get(stale) or {}).get("localizations") or {}).get("de"))
+
+    for argv in (
+        ["pull", "--locale", "de"],
+        ["pull", "--locale", "es", "--json"],
+        ["pull", "--locale", "de", "--full"],
+    ):
+        step([argv[0], *flags, *argv[1:]], " ".join(argv))
+    skipped = stale_de()
+    for argv in (
+        ["pull", "--locale", "de", "--full", "--include-stale"],
+        ["pull", "--locale", "es", "--full", "--include-stale", "--json"],
+        ["pull", "--locale", "de", "--preview", "--include-stale"],
+    ):
+        step([argv[0], *flags, *argv[1:]], " ".join(argv))
+    assert stale_de() != skipped, "--include-stale did not write the stale string's translation"
+    # archiving: a skipped stale key is still in the file, so it is never archived
+    keep = step(["push", *flags, "--archive-missing", "--force-archive", "--json"], "archive plain")
+    assert keep.json()["archived"] == 0 and keep.json()["missing_keys"] == [], keep
+    assert not any(segments(w)[stale].archived for w in fakes)
+    step(["push", *flags, "--archive-missing", "--include-stale", "--dry-run"], "archive dry run")
+
+
+def test_xc_a_key_that_left_the_catalog_is_archived_but_a_stale_one_is_not(tmp_path, servers):
+    fakes = {"py": servers(), "js": servers()}
+    roots = {w: xc_scene(tmp_path, w, "edge") for w in fakes}
+    (py_root, flags, cwd), (js_root, _, _) = roots["py"], roots["js"]
+    for which, fake in fakes.items():
+        fake.add_job(PROJECT_ID, "de")
+        run = run_cli(which, ["push", *flags, "--include-stale"], env_for(fake, roots[which][0]), cwd)
+        assert run.code == 0, run
+        assert {"old", "old_plural"} <= set(fake.state.projects[PROJECT_ID].segments)
+    for root in (py_root, js_root):
+        path = root / "Localizable.xcstrings"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        del data["strings"]["price"]
+        path.write_text(xc_text(data["strings"], slash=True), encoding="utf-8")
+    for argv in (
+        ["push", *flags, "--archive-missing", "--dry-run", "--json"],
+        ["push", *flags, "--archive-missing", "--force-archive", "--json"],
+    ):
+        py = run_cli("py", argv, env_for(fakes["py"], py_root), cwd)
+        js = run_cli("js", argv, env_for(fakes["js"], js_root), cwd)
+        same_result(py, js, [py_root, fakes["py"]], [js_root, fakes["js"]], " ".join(argv))
+        assert py.code == 0, py
+        assert py.json()["missing_keys"] == ["price"], py
+    assert py.json()["archived"] == 1, py
+    for fake in fakes.values():
+        segments = fake.state.projects[PROJECT_ID].segments
+        assert segments["price"].archived
+        assert not segments["old"].archived and not segments["old_plural"].archived
+
+
+@pytest.mark.parametrize("case", XC_SCENES)
+@pytest.mark.parametrize(
+    "extra",
+    [[], ["--chunk-size", "2"], ["--json"], ["--dry-run"], ["--include-stale"], ["--include-stale", "--dry-run", "--json"]],
+    ids=lambda e: " ".join(e) or "plain",
+)
+def test_xc_push_sends_identical_requests(case, extra, tmp_path, servers, recorder):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    recorder.raw.clear()
+    py = run_cli("py", ["push", *flags, *extra], env_for(py_server, py_root), cwd)
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", *flags, *extra], env_for(js_server, js_root), cwd)
+    js_bodies = list(recorder.raw)
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert py_bodies == js_bodies
+    assert [json.dumps(b) for _, _, b in py_server.request_log] == [
+        json.dumps(b) for _, _, b in js_server.request_log
+    ]
+    if "--dry-run" not in extra:
+        py_segments = py_server.state.projects[PROJECT_ID].segments
+        js_segments = js_server.state.projects[PROJECT_ID].segments
+        assert sorted(py_segments) == sorted(js_segments)
+        assert {k: (s.source_text, s.context, s.forms) for k, s in py_segments.items()} == {
+            k: (s.source_text, s.context, s.forms) for k, s in js_segments.items()
+        }
+        assert py_bodies, "nothing was pushed"
+        if case in ("fixture", "edge"):
+            want = {"one": "%lld item", "other": "%lld items"} if case == "fixture" else {"one": "%lld file", "other": "%lld files"}
+            assert [s.forms for k, s in py_segments.items() if s.forms is not None and "other" in s.forms and s.forms["other"] == want["other"]] == [want]
+
+
+def test_xc_pulling_the_source_locale_or_a_mismatched_catalog_reports_alike(tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.add_job(PROJECT_ID, "en")
+    py_root, flags, cwd = xc_scene(tmp_path, "py", "edge")
+    js_root, _, _ = xc_scene(tmp_path, "js", "edge")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    seed_xc(fake)
+    seed_xc(fake, "en")
+    for argv in (
+        ["pull", "--locale", "en", *flags],
+        ["pull", "--locale", "EN", *flags],
+        ["pull", "--locale", "de", *flags, "--source-locale", "fr"],
+        ["push", *flags, "--source-locale", "de"],
+        ["push", *flags, "--source-locale", "fr", "--dry-run"],
+        ["push", *flags, "--source-locale", "EN", "--dry-run"],
+    ):
+        py, js = both(argv, env_for(fake, py_root), env_for(fake, js_root), cwd, cwd)
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert tree(py_root) == tree(js_root)
+
+
+def test_xc_two_spellings_of_one_locale_are_refused_alike(tmp_path, servers):
+    strings = {"Save": {"localizations": {"pt-BR": _xu("new", "a"), "pt_br": _xu("new", "b")}}, "Open": {}}
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "pt-BR")
+        root, flags, cwd = xc_scene(tmp_path, which, "edge", strings)
+        fake.set_translation(PROJECT_ID, "Save", "pt-BR", "Guardar")
+        fake.set_translation(PROJECT_ID, "Open", "pt-BR", "Abrir")
+        results.append((run_cli(which, ["pull", "--locale", "pt-BR", *flags, "--json"], env_for(fake, root), cwd), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    same_result(py, js, [rp, fp], [rj, fj])
+    assert tree(rp) == tree(rj)
+    assert "are both 'pt-BR'" in py.out + py.err, py
+
+
+def test_xc_a_custom_path_and_a_bad_one_behave_alike(tmp_path, servers):
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root = tmp_path / which
+        (root / "App").mkdir(parents=True)
+        (root / "App" / "Strings.xcstrings").write_text(xc_text({"a": {}, "b": {"comment": "B"}}), encoding="utf-8")
+        outs = []
+        for argv in (
+            ["push", "--format", "xcstrings", "--path", "App/Strings.xcstrings", "--json"],
+            ["pull", "--locale", "de", "--format", "xcstrings", "--path", "App/Strings.xcstrings"],
+            ["push", "--format", "xcstrings", "--path", "values{qualifier}/x.xcstrings"],
+            ["push", "--format", "xcstrings", "--path", "{locale}.xcstrings"],
+            ["push", "--format", "xcstrings", "--path", "{locale}/Localizable.xcstrings"],
+            ["push", "--format", "xcstrings", "--path", "*.xcstrings"],
+            ["push", "--format", "xcstrings", "--path", "../Localizable.xcstrings"],
+            ["push", "--format", "xcstrings", "--path", "App/Strings.strings"],
+            ["push", "--format", "xcstrings", "--path", "Missing.xcstrings"],
+            ["pull", "--locale", "de", "--format", "xcstrings", "--path", "Missing.xcstrings"],
+            ["pull", "--locale", "../x", "--format", "xcstrings", "--path", "App/Strings.xcstrings"],
+        ):
+            if argv[0] == "pull" and "Strings.xcstrings" in argv[-1] and "../x" not in argv:
+                fake.set_translation(PROJECT_ID, "a", "de", "Ä")
+                fake.set_translation(PROJECT_ID, "b", "de", "Bé")
+            outs.append(run_cli(which, argv, env_for(fake, root)))
+        results.append((outs, root, fake))
+    (po, rp, fp), (jo, rj, fj) = results
+    for i, (p, j) in enumerate(zip(po, jo, strict=True)):
+        same_result(p, j, [rp, fp], [rj, fj], f"step {i}")
+    assert tree(rp) == tree(rj)
+    assert b'"de"' in (rj / "App" / "Strings.xcstrings").read_bytes()
+
+
+XC_OK = '{"sourceLanguage":"en","strings":{"a":{"comment":"A"},"b":{}}}'
+XC_BOM = b"\xef\xbb\xbf"
+BAD_XC = {
+    "empty": b"",
+    "blank": b" \n\n",
+    "bom-only": XC_BOM,
+    "double-bom": XC_BOM + XC_BOM + XC_OK.encode(),
+    "bad-utf8": b'{"sourceLanguage":"en","strings":{"a":"\xff\xfe\xfa"}}',
+    "not-json": b"hello",
+    "unterminated": b'{"sourceLanguage":"en","strings":{',
+    "unterminated-string": b'{"sourceLanguage":"en","strings":{"a',
+    "trailing-comma": b'{"sourceLanguage":"en","strings":{"a":{},}}',
+    "extra-data": XC_OK.encode() + b" x",
+    "control-char": b'{"sourceLanguage":"en","strings":{"a\n":{}}}',
+    "bad-escape": b'{"sourceLanguage":"en","strings":{"a\\q":{}}}',
+    "bad-unicode-escape": b'{"sourceLanguage":"en","strings":{"a\\u12":{}}}',
+    "single-quotes": b"{'sourceLanguage':'en'}",
+    "comment": b'{"sourceLanguage":"en", /* x */ "strings":{}}',
+    "dup-top": b'{"sourceLanguage":"en","sourceLanguage":"en","strings":{}}',
+    "dup-nested": b'{"sourceLanguage":"en","strings":{"a":{"comment":"x","comment":"y"},"b":{}}}',
+    "dup-key-twice-reported-first": b'{"sourceLanguage":"en","strings":{"a":{},"b":{},"a":{},"b":{}}}',
+    "dup-after-syntax-error": b'{"sourceLanguage":"en","strings":{"a":{},"a":{} x}}',
+    "array-top": b"[]",
+    "string-top": b'"x"',
+    "no-source-language": b'{"strings":{"a":{}}}',
+    "source-language-number": b'{"sourceLanguage":1,"strings":{"a":{}}}',
+    "no-strings": b'{"sourceLanguage":"en"}',
+    "strings-array": b'{"sourceLanguage":"en","strings":[]}',
+    "no-translatable": b'{"sourceLanguage":"en","strings":{}}',
+    "other-source": b'{"sourceLanguage":"fr","strings":{"a":{},"b":{}}}',
+    "source-underscore": b'{"sourceLanguage":"EN","strings":{"a":{},"b":{}}}',
+    "nan-and-numbers": b'{"sourceLanguage":"en","strings":{"a":{"n":NaN,"m":-Infinity,"o":[1,2.50,-0,1e5,-0.0,1E+2],"p":Infinity,"q":1e400},"b":{}}}',
+    "big-numbers": b'{"sourceLanguage":"en","strings":{"a":{"n":12345678901234567890123456789,"m":0.1000000000000000055511151231257827},"b":{}}}',
+    "deep": b'{"sourceLanguage":"en","strings":' + b"[" * 100000,
+    "crlf": XC_OK.replace(",", ",\n").encode().replace(b"\n", b"\r\n"),
+    "compact": XC_OK.encode(),
+    "tabs": b'{\n\t"sourceLanguage" : "en",\n\t"strings" : {\n\t\t"a" : {\n\n\t\t},\n\t\t"b" : {}\n\t}\n}\n',
+    "no-final-newline-bom": XC_BOM + XC_OK.encode(),
+    "null-node": b'{"sourceLanguage":"en","strings":{"a":null,"b":{}}}',
+    "odd-types": b'{"sourceLanguage":"en","strings":{"a":[],"b":5,"c":{"localizations":[]},"d":{"localizations":{"en":[]}},"e":{"localizations":null},"f":{"comment":5,"shouldTranslate":"no"},"g":{}}}',
+    "odd-units": b'{"sourceLanguage":"en","strings":{"a":{"localizations":{"en":{"stringUnit":5}}},"b":{"localizations":{"en":{"stringUnit":{"value":5}}}},"c":{"localizations":{"en":{"stringUnit":{"value":"x"}}}},"d":{"localizations":{"de":{"stringUnit":null}}},"e":{"localizations":{"de":5}}}}',
+    "escaped-slash-in-key": b'{"sourceLanguage":"en","strings":{"a\\/b":{},"c":{}}}',
+    "double-backslash-slash": b'{"sourceLanguage":"en","strings":{"a\\\\/b":{},"c":{}}}',
+    "unicode-escapes": b'{"sourceLanguage":"en","strings":{"\\u00e9\\ud83d\\ude00":{},"a\\u0001":{},"c":{}}}',
+    "lone-surrogate-value": b'{"sourceLanguage":"en","strings":{"a":{"localizations":{"en":{"stringUnit":{"value":"x\\ud800y"}}}},"b":{}}}',
+    "lone-surrogate-key": b'{"sourceLanguage":"en","strings":{"a\\udc00":{},"b":{}}}',
+    "empty-key-only": b'{"sourceLanguage":"en","strings":{"":{}}}',
+    "whitespace-source": b'{"sourceLanguage":"en","strings":{"a":{"localizations":{"en":{"stringUnit":{"value":"  "}}}},"b":{}}}',
+}
+
+
+@pytest.mark.parametrize("label", list(BAD_XC))
+@pytest.mark.parametrize("command", ["push", "pull"])
+def test_xc_reading_or_pulling_into_an_odd_file_reports_the_same(label, command, tmp_path, servers):
+    flags = ["--format", "xcstrings"]
+    results = []
+    for which in ("py", "js"):
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root = tmp_path / which
+        root.mkdir()
+        (root / "Localizable.xcstrings").write_bytes(BAD_XC[label])
+        if command == "push":
+            argv = ["push", *flags, "--json"]
+        else:
+            argv = ["pull", "--locale", "de", *flags, "--json"]
+            for key in ["a", "b", "c", "d", "e", "g", "a\ud800", "a\udc00", "x"]:
+                fake.set_translation(PROJECT_ID, key, "de", "Neu")
+        results.append((run_cli(which, argv, env_for(fake, root)), root, fake))
+    (py, rp, fp), (js, rj, fj) = results
+    same_result(py, js, [rp, fp], [rj, fj], label)
+    assert tree(rp) == tree(rj), label
+
+
+@pytest.mark.parametrize("first,second", [("py", "js"), ("js", "py")])
+def test_xc_a_state_file_and_the_key_set_are_shared_between_the_clis(first, second, tmp_path, servers):
+    for case in XC_CASES:
+        fake = servers()
+        fake.add_job(PROJECT_ID, "de")
+        root, flags, cwd = xc_scene(tmp_path, f"{first}-{case}", case)
+        env = env_for(fake, root)
+        one = run_cli(first, ["push", *flags, "--json"], env, cwd)
+        assert one.code == 0, one
+        keys = sorted(fake.state.projects[PROJECT_ID].segments)
+        seed_xc(fake)
+        a = run_cli(first, ["pull", "--locale", "de", *flags], env, cwd)
+        assert a.code == 0, a
+        state_bytes = (root / ".taia-strings" / "state.json").read_bytes()
+        b = run_cli(second, ["pull", "--locale", "de", *flags, "--json"], env, cwd)
+        assert b.code == 0 and b.json()["de"]["unchanged"] is True, (case, b)
+        assert (root / ".taia-strings" / "state.json").read_bytes() == state_bytes
+        fake.request_log.clear()
+        two = run_cli(second, ["push", *flags, "--archive-missing", "--json"], env, cwd)
+        assert two.code == 0, two
+        label = f"{first}->{second} {case}"
+        assert two.json()["created"] == 0 and two.json()["archived"] == 0, label
+        assert two.json()["missing_keys"] == [], label
+        assert sorted(fake.state.projects[PROJECT_ID].segments) == keys, label
+
+
+@pytest.mark.parametrize("case", ["fixture", "edge", "edge-plain", "edge-noncanonical"])
+def test_xc_python_push_then_js_pull_over_two_rounds_is_byte_identical_to_python(case, tmp_path, servers):
+    """The headline check: Python pushes, then Python and JS each pull twice (two locales) into
+    their own copy of the tree, and the catalog matches byte for byte after each round."""
+    fake = servers()
+    for language in ("de", "fr", "ru"):
+        fake.add_job(PROJECT_ID, language)
+    py_root, flags, cwd = xc_scene(tmp_path, "py", case)
+    js_root, _, _ = xc_scene(tmp_path, "js", case)
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root), cwd).code == 0
+    for round_no in (1, 2):
+        for language in ("de", "fr", "ru"):
+            seed_xc(fake, language, salt=round_no)
+            py, js = both(
+                ["pull", "--locale", language, *flags],
+                env_for(fake, py_root),
+                env_for(fake, js_root),
+                cwd,
+                cwd,
+            )
+            same_result(py, js, [py_root, fake], [js_root, fake], f"{language} round {round_no}")
+            assert tree(py_root) == tree(js_root), (language, round_no)
+    assert b'"ru"' in (js_root / "Localizable.xcstrings").read_bytes()
 
 
 def test_a_plan_limit_refusal_reports_identically(tmp_path, servers):
