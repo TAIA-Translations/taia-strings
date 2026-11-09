@@ -59,6 +59,13 @@ class TaiaClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         timeout = self.timeout if timeout is None else timeout
+        # http.client's own complaint about a bad header value quotes the value, and the
+        # value here is the API key. Refuse it first, with a message that never does.
+        if any(c in "\r\n\0" or ord(c) > 255 for c in self._api_key):
+            raise ApiError(
+                f"{method} {path} failed: the API key contains characters "
+                "that cannot be sent in a header"
+            )
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers=self._headers())
@@ -154,6 +161,14 @@ class TaiaClient:
         query = urllib.parse.urlencode(params)
         path = f"/api/v1/strings/{project_id}/export?{query}"
         return self._request("GET", path)
+
+    def summary(self, project_id: str) -> dict[str, Any]:
+        """GET `.../summary`: per-language counts of strings by review state.
+
+        Raises `ApiError` with `status == 404` on a server that predates the
+        summary route; callers that can live without it check for that.
+        """
+        return self._request("GET", f"/api/v1/strings/{project_id}/summary")
 
 
 _PLAN_LIMIT_ERRORS = ("strings_limit", "languages_limit")

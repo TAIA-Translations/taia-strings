@@ -457,6 +457,26 @@ string; pushing a string or having it translated only ever leaves it `draft`. So
 project, plain `pull` legitimately returns nothing at all until someone has approved a string.
 That's expected: don't read an empty result as a broken CLI.
 
+**What is waiting for approval.** After the locale lines, `pull` makes one read-only call
+for the whole run (`GET .../summary`) and adds two counts to each locale it reports:
+
+```
+de: written=0 reported_removed=0 not_ready=0 awaiting_approval=55 untranslated=0
+note: 55 string(s) are translated but not approved yet (de 55). Approve them in Taia; a plain pull writes only approved strings.
+```
+
+- `awaiting_approval` is the strings that are translated but not approved yet (draft plus
+  in review). `untranslated` is the strings with no translation at all.
+- With `--json` both fields are present on every locale that did not error: integers, or
+  `null` when they could not be read. In text output they are appended to the locale line only when known.
+- The `note:` line (stdout, text output only) appears when at least one locale has strings
+  waiting, and names those locales in the order you gave them.
+- `--dry-run` and `--preview` report the counts too: it is a read.
+- Reading the counts never changes what `pull` writes or its exit code. If the call fails
+  (network, an HTTP error, an older server without the route, an unexpected answer), the
+  counts are `null` and text output prints one line on stderr: `note: could not read approval
+  counts from Taia (<reason>)`. `--json` prints no such line.
+
 Pass `--preview` to see everything regardless of review state (`status=all` under the hood,
 never `status=draft`; asking for drafts only would hide every already-approved string from a
 preview). A preview pull always downloads everything and never advances the stored cursor,
@@ -543,11 +563,26 @@ The full loop in CI is just `taia-strings push && taia-strings translate`.
 ### `taia-strings status`
 
 Shows the stored cursor for each locale and whether the next pull would be a full export or
-a delta, without making a network call.
+a delta. The cursor part is local: it needs no network.
 
 ```
 taia-strings status
 ```
+
+When an API key is available (`--api-key` or `TAIA_API_KEY`), `status` also makes one
+read-only call for the approval counts and adds them to each locale, the same two numbers
+`pull` reports:
+
+```
+project 123
+  de (de-DE): delta since 41, awaiting approval 55, untranslated 0
+note: 55 string(s) are translated but not approved yet (de 55). Approve them in Taia; a plain pull writes only approved strings.
+```
+
+With `--json` each locale carries `awaiting_approval` and `untranslated`: integers, or `null`
+when unknown (no key, the call failed, or the server has no entry for that language). A
+failed call prints one `note: could not read approval counts from Taia (<reason>)` line on
+stderr in text mode and never changes the exit code.
 
 ## Running it on a schedule
 

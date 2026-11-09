@@ -59,11 +59,20 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
     # (which is the repo root holding `i18n/`, a separate concept, per the spec).
     toml_data = _load_toml(Path("."))
 
-    flag_or_env_key = getattr(args, "api_key", None) or env.get("TAIA_API_KEY")
-    api_key = flag_or_env_key or toml_data.get("api_key")
+    # A CI variable often ends in a newline; spaces, tabs and line breaks around the
+    # key are never part of it. Each source is trimmed before they are compared, so a
+    # whitespace-only flag counts as not given.
+    toml_key = toml_data.get("api_key")
+    if toml_key is not None and not isinstance(toml_key, str):
+        raise ConfigError(f"api_key in {TOML_FILENAME} must be a string")
+    flag_key = (getattr(args, "api_key", None) or "").strip(" \t\r\n")
+    env_key = (env.get("TAIA_API_KEY") or "").strip(" \t\r\n")
+    flag_or_env_key = flag_key or env_key
+    toml_key = (toml_key or "").strip(" \t\r\n")
+    api_key = flag_or_env_key or toml_key
     if not api_key:
         raise ConfigError("Missing API key: pass --api-key or set TAIA_API_KEY")
-    if not flag_or_env_key and toml_data.get("api_key"):
+    if not flag_or_env_key and toml_key:
         # Read, but flagged: a key in git is a leak waiting to happen. Only
         # fires when the TOML value is the one actually in use, not just
         # because the file happens to carry one alongside a flag/env override.
