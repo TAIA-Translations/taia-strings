@@ -59,6 +59,7 @@ class Segment:
     plural_translations: dict[str, dict[str, Translation]] = field(default_factory=dict)
 
 
+COUNT_KEYS = ("untranslated", "draft", "in_review", "approved", "rejected")
 CLDR_ORDER = ("zero", "one", "two", "few", "many", "other")
 PLURALITY_CHANGE = (
     "this key is {kind}; converting a key between singular and plural is not supported, "
@@ -101,6 +102,16 @@ class FakeTaiaState:
         self.archive_also: list[str] = []
         # A plan-limit refusal (taia-ops #629) every push answers with, when set.
         self.push_refusal: tuple[int, dict] | None = None
+        # `GET .../summary`: None answers normally, 500 / 404 make the route fail (404 models
+        # a server that predates it), "bad_shape" answers 200 with a body that has no
+        # `languages` list.
+        self.summary_mode: int | str | None = None
+        # Per-language counts to answer with, {language: {"untranslated": n, "draft": n, ...}};
+        # missing counts are 0 and `total` is their sum. None derives them from the segments.
+        self.summary_counts: dict[str, dict[str, int]] | None = None
+        # Entries to answer with verbatim as `languages` (malformed ones included); wins over
+        # `summary_counts`.
+        self.summary_raw_languages: list | None = None
 
     def _project(self, project_id: str) -> Project:
         return self.projects.setdefault(project_id, Project())
@@ -488,6 +499,46 @@ class FakeTaiaState:
                 "translation_version": project.version,
             }
 
+    def handle_summary(self, project_id: str) -> tuple[int, dict]:
+        if self.summary_mode == 404:
+            return 404, {"error": "not found"}
+        if self.summary_mode == 500:
+            return 500, {"error": "summary failed"}
+        if self.summary_mode == "bad_shape":
+            return 200, {"languages": "nope"}
+        if self.summary_raw_languages is not None:
+            return 200, {"project_id": project_id, "languages": self.summary_raw_languages}
+        with self.lock:
+            project = self._project(project_id)
+            if self.summary_counts is not None:
+                counts = {lang: dict(c) for lang, c in self.summary_counts.items()}
+            else:
+                counts = {}
+                for language in sorted(project.jobs):
+                    c = dict.fromkeys(COUNT_KEYS, 0)
+                    for seg in project.segments.values():
+                        if seg.archived:
+                            continue
+                        t = seg.translations.get(language)
+                        if t is None:
+                            c["untranslated"] += 1
+                        elif t.status == "approved":
+                            c["approved"] += 1
+                        else:
+                            c["draft"] += 1
+                    counts[language] = c
+            languages = []
+            for language, c in counts.items():
+                entry = {"language": language, "job_id": f"job-{language}"}
+                full = dict.fromkeys(COUNT_KEYS, 0)
+                full.update(c)
+                entry["total"] = (
+                    full["untranslated"] + full["draft"] + full["in_review"] + full["approved"]
+                )
+                entry.update(full)
+                languages.append(entry)
+            return 200, {"project_id": project_id, "languages": languages}
+
     def handle_export(self, project_id: str, query: dict) -> tuple[int, dict]:
         if "language" not in query:
             return 400, {"error": "language is required"}
@@ -683,6 +734,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) != 5 or parts[:3] != ["api", "v1", "strings"] or parts[4] not in (
             "export",
             "keys",
+            "summary",
         ):
             self._send_json(404, {"error": "not found"})
             return
@@ -692,7 +744,9 @@ class _Handler(BaseHTTPRequestHandler):
         project_id = parts[3]
         query = parse_qs(parsed.query)
         self.server.request_log.append(("GET", self.path, None))
-        if parts[4] == "keys":
+        if parts[4] == "summary":
+            status, payload = self.server.state.handle_summary(project_id)
+        elif parts[4] == "keys":
             status, payload = self.server.state.handle_keys(project_id, query)
         else:
             status, payload = self.server.state.handle_export(project_id, query)

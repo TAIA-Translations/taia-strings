@@ -7,6 +7,7 @@
 // retry starts from the last version that was actually written to disk.
 
 import { TaiaClient } from '../api.js';
+import { approvalNote, readCounts } from '../approval.js';
 import { ApiError, ConfigError } from '../errors.js';
 import { eprint, print } from '../io.js';
 import { dumps } from '../pyjson.js';
@@ -69,7 +70,25 @@ export async function run(args, config, fmt) {
     reports.set(locale, report);
   }
 
+  // One summary call for the whole run, a read, so --dry-run and --preview make it too.
+  // Skipped when no locale got as far as a report (nothing worked: the summary would only
+  // add a second complaint). It never changes the exit code or a file.
+  let counts = new Map();
+  if ([...reports.values()].some((r) => !('error' in r))) {
+    counts = await readCounts(client, config.projectId, [...reports.keys()], config.localeMap, args.json);
+    for (const [locale, report] of reports) {
+      if ('error' in report) continue;
+      const c = counts.get(locale) ?? null;
+      report.awaiting_approval = c ? c.awaiting_approval : null;
+      report.untranslated = c ? c.untranslated : null;
+    }
+  }
+
   printReports(reports, args.json);
+  if (!args.json) {
+    const note = approvalNote(counts);
+    if (note) print(note);
+  }
 
   if (hadError) {
     const failed = [...reports.values()].filter((r) => 'error' in r).length;
@@ -192,13 +211,18 @@ function printReports(reports, asJson) {
       continue;
     }
     if (report.unchanged) {
-      print(`${locale}: unchanged`);
+      print(`${locale}: unchanged${countsSuffix(report)}`);
       continue;
     }
     let line =
       `${locale}: written=${report.written} ` +
       `reported_removed=${report.reported_removed} not_ready=${report.not_ready}`;
     if (report.skipped_theme) line += ` skipped_theme=${report.skipped_theme}`;
-    print(line);
+    print(line + countsSuffix(report));
   }
+}
+
+function countsSuffix(report) {
+  if (report.awaiting_approval == null || report.untranslated == null) return '';
+  return ` awaiting_approval=${report.awaiting_approval} untranslated=${report.untranslated}`;
 }

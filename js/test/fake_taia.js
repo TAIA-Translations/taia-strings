@@ -49,6 +49,14 @@ export class FakeTaiaState {
     this.archiveReplyNamesKeys = true;
     // Keys a misbehaving server archives on top of the ones it was asked for.
     this.archiveAlso = [];
+    // `GET .../summary`: null answers normally, 500 / 404 make the route fail (404 models a
+    // server that predates it), 'bad_shape' answers 200 with no `languages` list.
+    this.summaryMode = null;
+    // Per-language counts to answer with, {language: {untranslated, draft, ...}}; missing
+    // counts are 0 and `total` is their sum. null derives them from the segments.
+    this.summaryCounts = null;
+    // Entries to answer with verbatim as `languages` (malformed ones included); wins over summaryCounts.
+    this.summaryRawLanguages = null;
   }
 
   project(id) {
@@ -266,6 +274,36 @@ export class FakeTaiaState {
     return [200, reply];
   }
 
+  handleSummary(projectId) {
+    if (this.summaryMode === 404) return [404, { error: 'not found' }];
+    if (this.summaryMode === 500) return [500, { error: 'summary failed' }];
+    if (this.summaryMode === 'bad_shape') return [200, { languages: 'nope' }];
+    if (this.summaryRawLanguages !== null) return [200, { project_id: projectId, languages: this.summaryRawLanguages }];
+    const project = this.project(projectId);
+    let counts;
+    if (this.summaryCounts !== null) {
+      counts = Object.entries(this.summaryCounts);
+    } else {
+      counts = [...project.jobs].sort().map((language) => {
+        const c = { untranslated: 0, draft: 0, in_review: 0, approved: 0, rejected: 0 };
+        for (const seg of project.segments.values()) {
+          if (seg.archived) continue;
+          const t = seg.translations.get(language);
+          if (t === undefined) c.untranslated += 1;
+          else if (t.status === 'approved') c.approved += 1;
+          else c.draft += 1;
+        }
+        return [language, c];
+      });
+    }
+    const languages = counts.map(([language, partial]) => {
+      const full = { untranslated: 0, draft: 0, in_review: 0, approved: 0, rejected: 0, ...partial };
+      const total = full.untranslated + full.draft + full.in_review + full.approved;
+      return { language, job_id: `job-${language}`, total, ...full };
+    });
+    return [200, { project_id: projectId, languages }];
+  }
+
   handleExport(projectId, query) {
     if (!query.has('language')) return [400, { error: 'language is required' }];
     const language = query.get('language')[0];
@@ -428,7 +466,7 @@ export class FakeTaia {
       return this._send(res, result[0], result[1]);
     }
     if (req.method === 'GET') {
-      if (parts.length !== 5 || parts.slice(0, 3).join('/') !== 'api/v1/strings' || !['export', 'keys'].includes(parts[4])) {
+      if (parts.length !== 5 || parts.slice(0, 3).join('/') !== 'api/v1/strings' || !['export', 'keys', 'summary'].includes(parts[4])) {
         return this._send(res, 404, { error: 'not found' });
       }
       if (!this._authOk(req)) return this._send(res, 401, { error: 'invalid or missing API key' });
@@ -438,7 +476,8 @@ export class FakeTaia {
       const name = parts[4];
       let result = this.before[name]?.(query);
       if (result === undefined) {
-        result = name === 'keys' ? this.state.handleKeys(projectId, query) : this.state.handleExport(projectId, query);
+        if (name === 'summary') result = this.state.handleSummary(projectId);
+        else result = name === 'keys' ? this.state.handleKeys(projectId, query) : this.state.handleExport(projectId, query);
         this.after[name]?.(result[1]);
       }
       return this._send(res, result[0], result[1]);

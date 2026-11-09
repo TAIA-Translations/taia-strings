@@ -192,7 +192,7 @@ test('the text report shows the per-locale error line and the failure count', as
   const result = await run(['pull', '--locale', 'sl', '--locale', 'de']);
   assert.equal(result.exitCode, 2);
   assert.ok(result.stdout.includes('sl: error: GET /api/v1/strings/proj-1/export?language=sl&status=approved failed (404): No job for target language sl\n'));
-  assert.ok(result.stdout.includes('de: written=0 reported_removed=0 not_ready=0\n'));
+  assert.ok(result.stdout.includes('de: written=0 reported_removed=0 not_ready=0 awaiting_approval=0 untranslated=0\n'));
   assert.ok(result.stderr.includes('error: 1 locale(s) failed'));
 });
 

@@ -97,7 +97,10 @@ export class TaiaClient {
 
     // Built once, in a try of its own: undici's complaint about a bad header value quotes the
     // value, and the value here is the API key. Never echo it.
+    // Refused up front for the characters Python's http.client refuses, so both CLIs agree
+    // (config resolution has already trimmed the ends).
     try {
+      if (/[\r\n\0]|[^\x00-\xff]/.test(this._apiKey)) throw new Error('bad header');
       new Headers(this._headers());
     } catch {
       throw new ApiError(`${method} ${path} failed: the API key contains characters that cannot be sent in a header`);
@@ -246,6 +249,14 @@ export class TaiaClient {
     if (status !== null) params.push(['status', status]);
     if (sinceVersion !== null) params.push(['since_version', String(sinceVersion)]);
     return this._request('GET', `/api/v1/strings/${projectId}/export?${urlencode(params)}`);
+  }
+
+  /**
+   * GET `.../summary`: per-language counts of strings by review state. Throws `ApiError`
+   * with status 404 on a server that predates the summary route.
+   */
+  summary(projectId) {
+    return this._request('GET', `/api/v1/strings/${projectId}/summary`);
   }
 }
 

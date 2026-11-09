@@ -45,8 +45,16 @@ function loadToml() {
 export function resolveConfig(args, env) {
   const toml = loadToml();
 
-  const flagOrEnvKey = args.apiKey || env.TAIA_API_KEY;
-  const tomlKey = toml.get('api_key');
+  // A CI variable often ends in a newline; spaces, tabs and line breaks around the key are
+  // never part of it. Each source is trimmed before they are compared, so a whitespace-only
+  // flag counts as not given.
+  const trimKey = (v) => (v || '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  const rawTomlKey = toml.get('api_key');
+  if (rawTomlKey !== undefined && rawTomlKey !== null && typeof rawTomlKey !== 'string') {
+    throw new ConfigError(`api_key in ${TOML_FILENAME} must be a string`);
+  }
+  const flagOrEnvKey = trimKey(args.apiKey) || trimKey(env.TAIA_API_KEY);
+  const tomlKey = trimKey(rawTomlKey);
   const apiKey = flagOrEnvKey || tomlKey;
   if (!truthy(apiKey)) {
     throw new ConfigError('Missing API key: pass --api-key or set TAIA_API_KEY');

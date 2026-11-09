@@ -22,7 +22,7 @@ test('status reports a full export before any pull', async (t) => {
   assert.equal(row.cursor, null);
   assert.ok(row.next_pull.includes('full export'));
   assert.deepEqual(Object.keys(result.json()), ['project_id', 'locales']);
-  assert.deepEqual(Object.keys(row), ['locale', 'language', 'cursor', 'next_pull']);
+  assert.deepEqual(Object.keys(row), ['locale', 'language', 'cursor', 'next_pull', 'awaiting_approval', 'untranslated']);
 });
 
 test('status reports a delta after a real cursor is stored', async (t) => {
