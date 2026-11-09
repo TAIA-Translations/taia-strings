@@ -328,11 +328,9 @@ test('an unknown format lists the known ones', () => {
   assert.throws(() => getFormat('yaml'), /Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings/);
 });
 
-for (const name of ['xcstrings']) {
-  test(`format ${name} is refused as not supported by the JavaScript CLI yet`, () => {
-    assert.throws(() => getFormat(name, null), /not supported by the JavaScript CLI yet; use the Python CLI/);
-  });
-}
+test('format xcstrings is supported', () => {
+  assert.equal(getFormat('xcstrings', null).name, 'xcstrings');
+});
 
 test('source_path is only for po', () => {
   assert.throws(() => getFormat('json', null, 'en', 'x.pot'), /source_path is only used by format 'po', not 'json'/);

@@ -276,7 +276,7 @@ export async function main(argv, env = process.env) {
     const config = resolveConfig(args, env);
     if (args.command === 'push' || args.command === 'pull') {
       const sourceLocale = args.sourceLocale || config.sourceLocale;
-      const fmt = getFormat(config.format, config.path, sourceLocale, config.sourcePath);
+      const fmt = getFormat(config.format, config.path, sourceLocale, config.sourcePath, config.includeStale);
       return args.command === 'push' ? await pushRun(args, config, fmt) : await pullRun(args, config, fmt);
     }
     return await statusRun(args, config);

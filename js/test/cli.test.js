@@ -75,10 +75,11 @@ test('--include-stale is accepted on push and pull, and listed in their help', a
   assert.ok(!pulled.stderr.includes('unrecognized arguments'), pulled.stderr); // parsed; the fake has no job for sl
   // not valid on the others, as in the Python CLI
   assert.equal((await runCli(['status', '--include-stale'], bare)).exitCode, 2);
-  // the one format it is about is still the Python CLI's
+  // the one format it is about is read by this CLI too (the docusaurus fixture has no catalog)
   const xc = await run(['push', '--format', 'xcstrings', '--include-stale']);
   assert.equal(xc.exitCode, 1);
-  assert.ok(xc.stderr.includes('not supported by the JavaScript CLI yet'));
+  assert.ok(xc.stderr.includes('Source locale file not found'), xc.stderr);
+  assert.ok(!xc.stderr.includes('not supported by the JavaScript CLI'), xc.stderr);
 });
 
 test('usage errors exit 2 with usage and "prog: error:" on stderr', async () => {
@@ -140,11 +141,11 @@ test('--source-locale picks the source folder', async (t) => {
   assert.ok(missing.stderr.includes("(checked --source-locale 'xx' under --dir"));
 });
 
-test('an unsupported format is a ConfigError', async (t) => {
-  const { run } = await scene(t);
+test('an unknown format is a ConfigError', async (t) => {
+  const { run, repo } = await scene(t);
   const r = await run(['push', '--format', 'xcstrings']);
   assert.equal(r.exitCode, 1);
-  assert.equal(r.stderr, "error: Format 'xcstrings' is not supported by the JavaScript CLI yet; use the Python CLI. This CLI supports: docusaurus-code-json, json, po, android, ios-strings\n");
+  assert.equal(r.stderr, `error: Source locale file not found: ${repo}/Localizable.xcstrings (checked --source-locale 'en' under --dir '${repo}')\n`);
   const unknown = await run(['push', '--format', 'yaml']);
   assert.equal(unknown.stderr, "error: Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings\n");
 });

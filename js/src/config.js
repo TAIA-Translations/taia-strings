@@ -21,6 +21,7 @@ export const TOML_FILENAME = 'taia-strings.toml';
  * @property {string[]} locales
  * @property {Map<string, string>} localeMap
  * @property {boolean} includeTheme
+ * @property {boolean} includeStale
  * @property {boolean} archiveMissing
  * @property {string} format
  * @property {string | null} path
@@ -116,6 +117,7 @@ export function resolveConfig(args, env) {
     locales,
     localeMap,
     includeTheme,
+    includeStale: Boolean(args.includeStale),
     archiveMissing,
     format,
     path,
