@@ -13,9 +13,10 @@ npx taia-strings status --locale de
 
 Needs Node 20 or newer. No dependencies.
 
-Supported today: `push`, `pull` and `status` for the `docusaurus-code-json`, `json`, `po`,
+Supported today: `push`, `pull`, `translate` and `status`. `push` and `pull` work with the `docusaurus-code-json`, `json`, `po`,
 `android`, `ios-strings` and `xcstrings` formats (`po`, `android` and `xcstrings` with plurals).
-`translate` is the Python CLI for now; this one tells you so and exits `1`.
+`translate` is the same as in the Python CLI: one request per language, a report of what was
+translated and what it cost, and exit `2` if any language failed.
 `--include-stale` only matters for `xcstrings`; for the other formats it is accepted and ignored,
 so one command line works with every format.
 

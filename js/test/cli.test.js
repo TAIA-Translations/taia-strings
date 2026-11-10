@@ -45,12 +45,7 @@ test('a malformed TOML is a ConfigError naming the file and line', async (t) => 
   assert.equal(result.stderr, 'error: taia-strings.toml: line 2: expected a value\n');
 });
 
-test('translate is refused with a clear error and a nonzero exit', async () => {
-  const result = await runCli(['translate', '--locale', 'sl'], bare);
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.stderr, 'error: translate is not supported by the JavaScript CLI yet; use the Python CLI (taia-strings translate)\n');
-  assert.equal(result.stdout, '');
-  // its options are still parsed, so a typo is a usage error, as before
+test('translate parses its options, so a typo is a usage error', async () => {
   assert.equal((await runCli(['translate', '--bogus'], bare)).exitCode, 2);
 });
 

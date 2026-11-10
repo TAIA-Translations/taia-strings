@@ -275,3 +275,25 @@ def test_json_credits_are_null_when_no_call_returned_a_report(
 
     assert result.exit_code == 2
     assert result.json()["credits_deducted"] is None
+
+
+def test_409_already_running_is_printed_once_per_language_and_exits_2(
+    base_env, run_cli, fake_taia
+):
+    """taia-ops #416: another run holds the language. Report it, do not retry, go on."""
+    _setup(base_env, run_cli, fake_taia)
+    fake_taia.state.already_running.add("de")
+
+    result = run_cli(["translate", "--locale", "de", "--locale", "sl"], base_env)
+
+    assert result.exit_code == 2
+    assert "failed (409): translate_in_progress" in result.stderr
+    assert (
+        "failed: de: already_running; another translate is still running for it, "
+        "wait for it to finish (nothing charged)"
+    ) in result.stderr
+    assert "1 language(s) failed" in result.stderr
+    assert "may still be translating" not in result.stderr
+    assert "sl: translated 12" in result.stdout
+    bodies = [b for _, b in _translate_requests(fake_taia)]
+    assert bodies == [{"target_languages": ["de"]}, {"target_languages": ["sl"]}]

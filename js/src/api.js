@@ -227,6 +227,17 @@ export class TaiaClient {
   }
 
   /**
+   * POST `.../translate`: machine-translate everything still pending. `target_languages` and
+   * `engine` are only sent when set, so the server's own defaults apply otherwise.
+   */
+  translate(projectId, languages = null, engine = null) {
+    const body = {};
+    if (languages && languages.length) body.target_languages = languages;
+    if (engine) body.engine = engine;
+    return this._request('POST', `/api/v1/strings/${projectId}/translate`, body, TRANSLATE_TIMEOUT);
+  }
+
+  /**
    * GET `.../keys?state=active|archived|all`. Throws `ApiError` with status 404 on
    * a server that predates key archiving.
    */
@@ -270,6 +281,15 @@ export function urlencode(pairs) {
 }
 
 const PLAN_LIMIT_ERRORS = ['strings_limit', 'languages_limit'];
+
+/** A plan-limit refusal whose sentence is already in the error line. */
+export function isPlanLimit(payload) {
+  if (!(payload instanceof Map) || payload.size === 0) return false;
+  const message = payload.get('message');
+  return (
+    PLAN_LIMIT_ERRORS.includes(payload.get('error')) && typeof message === 'string' && message.trim() !== ''
+  );
+}
 
 /**
  * The server's `error` field (and the whole JSON body) out of an error response.
