@@ -288,7 +288,10 @@ def test_409_already_running_is_printed_once_per_language_and_exits_2(
 
     assert result.exit_code == 2
     assert "failed (409): translate_in_progress" in result.stderr
-    assert "failed: de: already_running; another translate is still running for it, wait for it to finish (nothing charged)" in result.stderr
+    assert (
+        "failed: de: already_running; another translate is still running for it, "
+        "wait for it to finish (nothing charged)"
+    ) in result.stderr
     assert "1 language(s) failed" in result.stderr
     assert "may still be translating" not in result.stderr
     assert "sl: translated 12" in result.stdout
