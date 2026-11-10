@@ -381,3 +381,32 @@ def test_a_push_whose_only_pages_were_left_out_says_why(base_env, repo_dir, run_
     result = _push(run_cli, base_env)
     assert result.exit_code == 1
     assert "left out 1 page(s)" in result.stderr
+
+
+def test_a_pulled_page_is_readable_like_any_other_file(base_env, repo_dir, run_cli, fake_taia):
+    """mkstemp creates 0600; a build running as another user must still read the page."""
+    import os
+    import stat
+    _docs(repo_dir)
+    _push(run_cli, base_env)
+    _approve_all(fake_taia, "de")
+    old = os.umask(0o022)
+    try:
+        b = _out(repo_dir, "de", "guides/b.md")
+        b.parent.mkdir(parents=True)
+        b.write_text("old")
+        os.chmod(b, 0o664)                      # an existing page keeps its own mode
+        assert _pull(run_cli, base_env, "--locale", "de").exit_code == 0
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(_out(repo_dir, "de", "a.md").stat().st_mode) == 0o644
+    assert stat.S_IMODE(b.stat().st_mode) == 0o664
+
+
+def test_push_checks_the_layout_before_walking(base_env, repo_dir, run_cli, fake_taia, tmp_path):
+    (repo_dir / "node_modules" / "x").mkdir(parents=True)
+    (repo_dir / "node_modules" / "x" / "c#.md").write_text("Not a page.\n")
+    (tmp_path / "taia-strings.toml").write_text('format = "markdown-pages"\npath = "."\n')
+    result = run_cli(["push"], base_env, cwd=tmp_path)
+    assert result.exit_code == 1 and "not the whole --dir" in result.stderr
+    assert "left out" not in result.stderr

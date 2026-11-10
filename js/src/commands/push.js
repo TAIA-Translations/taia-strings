@@ -102,6 +102,8 @@ export async function run(args, config, fmt) {
   // exit-code contract exists to prevent.
   const sourcePath = fmt.pathForLocale(config.dir, sourceLocale);
   if (fmt.pages) {
+    // The layout first: `path = "."` must not walk the whole --dir (node_modules) first.
+    fmt.pages.checkLayout(config.dir);
     // Said before "not found": a docs folder whose only pages were left out must say why.
     fmt.pages.pages(config.dir);
     fmt.pages.warnUnusable();

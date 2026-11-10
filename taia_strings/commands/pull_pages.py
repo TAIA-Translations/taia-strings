@@ -18,10 +18,12 @@ from __future__ import annotations
 
 import json as jsonlib
 import os
+import stat
 import sys
 import tempfile
 from argparse import Namespace
 from collections import Counter
+from pathlib import Path
 from typing import Any
 
 from ..api import TaiaClient
@@ -127,11 +129,16 @@ def _pull_locale(
                 # newline="" keeps the page's line endings exactly as Taia built them.
                 # mkstemp opens a new, randomly named file exclusively (O_EXCL), so a link
                 # planted where a fixed temp name would be cannot redirect the write.
+                mode = _page_mode(target)
                 fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.",
                                            suffix=".tmp")
                 try:
                     with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
                         f.write(content)
+                    # mkstemp creates the file 0600; a page must stay readable by whoever
+                    # builds the site, as the JS CLI's ordinary write leaves it. By path, after
+                    # closing: os.fchmod does not exist on Windows before Python 3.13.
+                    os.chmod(tmp, mode)
                     os.replace(tmp, target)
                 except BaseException:
                     if os.path.lexists(tmp):
@@ -159,6 +166,20 @@ def _pull_locale(
         "refused": sorted(refused),
         "dry_run": bool(args.dry_run),
     }
+
+
+def _page_mode(target: Path) -> int:
+    """The existing page's permissions, or what an ordinary new file would get (0666 less the
+    umask), so a pull never changes who can read a page."""
+    try:
+        st = target.lstat()
+        if stat.S_ISREG(st.st_mode):
+            return stat.S_IMODE(st.st_mode)
+    except FileNotFoundError:
+        pass
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
 
 
 def _read(path) -> str | None:

@@ -113,11 +113,14 @@ async function pullLocale(client, config, fmt, pages, locale, language, args) {
         // Through a temporary file, so an interrupted pull never leaves half a page.
         // A new, randomly named file opened exclusively ('wx': O_EXCL), so a link planted
         // where a fixed temp name would be cannot redirect the write.
+        const mode = pageMode(target);
         const tmp = path.join(
           path.dirname(target), `.${path.basename(target)}.${crypto.randomBytes(6).toString('hex')}.tmp`,
         );
         try {
-          fs.writeFileSync(tmp, encodeUtf8(content), { flag: 'wx' });
+          fs.writeFileSync(tmp, encodeUtf8(content), { flag: 'wx', mode });
+          // The exact mode, as Python's fchmod sets it (the create above is masked by umask).
+          fs.chmodSync(tmp, mode);
           fs.renameSync(tmp, target);
         } catch (e) {
           fs.rmSync(tmp, { force: true });
@@ -149,6 +152,17 @@ async function pullLocale(client, config, fmt, pages, locale, language, args) {
     refused: sortedCp(refused),
     dry_run: Boolean(args.dryRun),
   };
+}
+
+/** The existing page's permissions, or 0666 less the umask (see pull_pages.py). */
+function pageMode(target) {
+  try {
+    const st = fs.lstatSync(target);
+    if (st.isFile()) return st.mode & 0o7777;
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+  }
+  return 0o666 & ~process.umask();
 }
 
 /** open(encoding="utf-8", newline="").read(), or null when it cannot be read. */

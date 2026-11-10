@@ -76,6 +76,8 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     # exit-code contract exists to prevent.
     source_path = fmt.path_for_locale(config.dir, source_locale)
     if fmt.pages is not None:
+        # The layout first: `path = "."` must not walk the whole --dir (node_modules) first.
+        fmt.pages.check_layout(config.dir)
         # Said before "not found": a docs folder whose only pages were left out must say why.
         fmt.pages.pages(config.dir)
         fmt.pages.warn_unusable()

@@ -102,6 +102,12 @@ def test_push_with_toml_options_and_archive_matches(tmp_path, servers, recorder)
     same_requests(["push", "--json"])
 
 
+def _modes(root: Path) -> dict[str, int]:
+    import stat
+    return {str(p.relative_to(root)): stat.S_IMODE(p.lstat().st_mode)
+            for p in sorted(root.rglob("*")) if p.is_file() and not p.is_symlink()}
+
+
 @pytest.mark.parametrize("argv", [
     ["--locale", "de"],
     ["--locale", "de", "--json"],
@@ -119,6 +125,7 @@ def test_pull_reports_and_writes_identically(argv, tmp_path, servers):
         _approve(srv, "de", only=lambda k: k.startswith("a.md#"), status="draft")
     _run(["pull", "--format", "markdown-pages", *argv], py, js)
     assert tree(py[0]) == tree(js[0])
+    assert _modes(py[0]) == _modes(js[0])
 
 
 def test_a_second_pull_and_an_outdated_page_match(tmp_path, servers):
