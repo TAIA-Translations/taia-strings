@@ -90,6 +90,9 @@ class FakeTaiaState:
         self.engine_fails: set[str] = set()  # languages whose engine call raises
         self.unusable: set[str] = set()  # languages whose answers all come back empty
         self.out_of_credits = False
+        # languages another translate run already holds (taia-ops #416): reported as failed
+        # "already_running", and answered 409 when nothing else was translated
+        self.already_running: set[str] = set()
         self.known_engines = {"basic", "standard", "advanced"}
         # False models a server that predates key archiving: its /keys routes 404.
         self.archive_supported = True
@@ -454,6 +457,10 @@ class FakeTaiaState:
             failed: dict[str, str] = {}
             deducted = refunded = 0
             for lang in languages:
+                # The server takes the per-job lock before anything else (strings.py ~1467).
+                if lang in self.already_running:
+                    failed[lang] = "already_running"
+                    continue
                 pending = [
                     seg
                     for seg in project.segments.values()
@@ -487,6 +494,14 @@ class FakeTaiaState:
                     "credits_deducted": deducted,
                     "credits_refunded": refunded,
                 }
+                if all(reason == "already_running" for reason in failed.values()):
+                    return 409, {
+                        "error": "translate_in_progress",
+                        "message": "A translation is already running for this project. "
+                        "Wait for it to finish, then run translate again.",
+                        "languages": list(failed),
+                        **payload,
+                    }
                 if self.out_of_credits:
                     return 402, {**payload, "error": "Insufficient credits"}
                 return 500, {**payload, "error": "Translation failed"}

@@ -363,8 +363,8 @@ What it does today:
   same fake server and compare the requests they send and the bytes they write.
 - All six formats: `docusaurus-code-json` (the default), `json`, `po` (gettext, plurals
   included), `android` (`strings.xml`, plurals included), `ios-strings` (Apple `.strings`) and
-  `xcstrings` (Xcode string catalogs, plurals included). The `translate` command is the Python
-  CLI for now; the JavaScript one says so and exits `1` if you ask for it.
+  `xcstrings` (Xcode string catalogs, plurals included). `push`, `pull`, `translate` and `status`
+  all work, with the same output and exit codes as the Python CLI.
 - Node's `fetch` does not read `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY`, which Python's does.
   Behind a proxy, use the Python CLI for now.
 - `taia-strings.toml` is read by a small built-in reader that covers what a config file uses:
@@ -620,7 +620,7 @@ above. Schedule it for the corrupt-cursor recovery, not because it's secretly a 
 |---|---|
 | `0` | Ok. |
 | `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local translation file. Fix the invocation or the file, don't retry as-is. |
-| `2` | `push --archive-missing` refused to archive more than half of the project (the safety cap): not worth retrying, check `--dir` and `--source-locale` or pass `--force-archive`. Otherwise: the Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again. |
+| `2` | `push --archive-missing` refused to archive more than half of the project (the safety cap): not worth retrying, check `--dir` and `--source-locale` or pass `--force-archive`. Otherwise: the Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again, and a language reported `already_running`: another translate holds it, so wait for that one to finish. |
 | `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. |
 | `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report -- without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
 

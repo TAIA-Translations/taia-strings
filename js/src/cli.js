@@ -8,13 +8,14 @@
 
 import { VERSION } from './api.js';
 import { resolveConfig } from './config.js';
-import { ConfigError, TaiaStringsError } from './errors.js';
+import { TaiaStringsError } from './errors.js';
 import { getFormat } from './formats/index.js';
 import { HELP } from './help.js';
 import { eprint, print } from './io.js';
 import { run as pullRun } from './commands/pull.js';
 import { run as pushRun } from './commands/push.js';
 import { run as statusRun } from './commands/status.js';
+import { run as translateRun } from './commands/translate.js';
 import { excName, pyRepr } from './pyutil.js';
 
 const PROG = 'taia-strings';
@@ -268,17 +269,13 @@ export async function main(argv, env = process.env) {
   }
 
   try {
-    if (args.command === 'translate') {
-      throw new ConfigError(
-        'translate is not supported by the JavaScript CLI yet; use the Python CLI (taia-strings translate)',
-      );
-    }
     const config = resolveConfig(args, env);
     if (args.command === 'push' || args.command === 'pull') {
       const sourceLocale = args.sourceLocale || config.sourceLocale;
       const fmt = getFormat(config.format, config.path, sourceLocale, config.sourcePath, config.includeStale);
       return args.command === 'push' ? await pushRun(args, config, fmt) : await pullRun(args, config, fmt);
     }
+    if (args.command === 'translate') return await translateRun(args, config);
     return await statusRun(args, config);
   } catch (e) {
     if (e instanceof TaiaStringsError) {

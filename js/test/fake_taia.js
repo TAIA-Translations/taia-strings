@@ -7,8 +7,7 @@
 // source-text-clears-translations rule, and the delta / removed / not_ready /
 // unchanged semantics of `GET .../export`.
 //
-// Left out because the two JavaScript formats never reach them: plural keys and the
-// `translate` route (the JavaScript CLI has no `translate`; the route answers 404).
+// Left out because the two JavaScript formats never reach them: plural keys.
 
 import http from 'node:http';
 
@@ -40,6 +39,15 @@ export class FakeTaiaState {
     this.apiKey = apiKey;
     /** @type {Map<string, Project>} */
     this.projects = new Map();
+    // Knobs for `handleTranslate`, set by tests.
+    this.creditsPerString = 10;
+    this.engineFails = new Set(); // languages whose engine call raises
+    this.unusable = new Set(); // languages whose answers all come back empty
+    this.outOfCredits = false;
+    // languages another translate run already holds (taia-ops #416): reported as failed
+    // "already_running", and answered 409 when nothing else was translated
+    this.alreadyRunning = new Set();
+    this.knownEngines = new Set(['basic', 'standard', 'advanced']);
     // False models a server that predates key archiving: its /keys routes 404.
     this.archiveSupported = true;
     // Archive calls (1-based) to answer with a 500.
@@ -274,6 +282,83 @@ export class FakeTaiaState {
     return [200, reply];
   }
 
+  /** POST .../translate, in the shape of taia-cat's `translate_pending` (see tests/fake_taia.py). */
+  handleTranslate(projectId, body) {
+    const raw = body instanceof Map ? body.get('engine') : null;
+    const engine = (truthy(raw) ? raw : 'basic').toLowerCase();
+    if (!this.knownEngines.has(engine)) {
+      return [400, { error: `Unknown engine '${engine}'`, supported: [...this.knownEngines].sort() }];
+    }
+    const project = this.project(projectId);
+    const requested = body instanceof Map ? body.get('target_languages') : null;
+    const languages = [...project.jobs].filter((l) => !truthy(requested) || requested.includes(l)).sort();
+    const translated = {};
+    const unusable = {};
+    const failed = {};
+    let deducted = 0;
+    let refunded = 0;
+    for (const lang of languages) {
+      // The server takes the per-job lock before anything else (strings.py ~1467).
+      if (this.alreadyRunning.has(lang)) {
+        failed[lang] = 'already_running';
+        continue;
+      }
+      const pending = [...project.segments.values()].filter(
+        (seg) => seg.targetLanguages.has(lang) && !seg.translations.has(lang),
+      );
+      if (!pending.length) continue;
+      if (this.outOfCredits) {
+        failed[lang] = 'insufficient_credits';
+        break;
+      }
+      if (this.engineFails.has(lang)) {
+        failed[lang] = 'engine_error';
+        continue;
+      }
+      const cost = pending.length * this.creditsPerString;
+      if (this.unusable.has(lang)) {
+        unusable[lang] = pending.length;
+        refunded += cost;
+        continue;
+      }
+      const version = project.bump();
+      for (const seg of pending) {
+        seg.translations.set(lang, { text: `[${lang}] ${seg.sourceText}`, status: 'draft' });
+        seg.events.push([version, lang, 'changed']);
+      }
+      translated[lang] = pending.length;
+      deducted += cost;
+    }
+    if (!Object.keys(translated).length && Object.keys(failed).length) {
+      const payload = { failed, unusable, credits_deducted: deducted, credits_refunded: refunded };
+      if (Object.values(failed).every((reason) => reason === 'already_running')) {
+        return [
+          409,
+          {
+            error: 'translate_in_progress',
+            message:
+              'A translation is already running for this project. Wait for it to finish, then run translate again.',
+            languages: Object.keys(failed),
+            ...payload,
+          },
+        ];
+      }
+      if (this.outOfCredits) return [402, { ...payload, error: 'Insufficient credits' }];
+      return [500, { ...payload, error: 'Translation failed' }];
+    }
+    return [
+      200,
+      {
+        translated,
+        unusable,
+        failed,
+        credits_deducted: deducted,
+        credits_refunded: refunded,
+        translation_version: project.version,
+      },
+    ];
+  }
+
   handleSummary(projectId) {
     if (this.summaryMode === 404) return [404, { error: 'not found' }];
     if (this.summaryMode === 500) return [500, { error: 'summary failed' }];
@@ -459,7 +544,7 @@ export class FakeTaia {
       if (result === undefined) {
         if (route === 'archive') result = this.state.handleArchive(projectId, body, false);
         else if (route === 'unarchive') result = this.state.handleArchive(projectId, body, true);
-        else if (route === 'translate') result = [404, { error: 'not found' }];
+        else if (route === 'translate') result = this.state.handleTranslate(projectId, body);
         else result = this.state.handlePush(projectId, body);
         this.after[route]?.(result[1]);
       }

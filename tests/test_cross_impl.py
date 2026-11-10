@@ -949,9 +949,188 @@ def test_missing_credentials_report_identically(tmp_path):
         assert py.code == 1
 
 
-def test_translate_is_refused_by_the_js_cli_only(tmp_path):
-    js = run_cli("js", ["translate"], {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p"}, tmp_path)
-    assert js.code == 1 and "use the Python CLI" in js.err and js.out == ""
+def _translate_scene(servers, tmp_path, knobs, languages=("de", "sl")):
+    """One fake server plus one scene per CLI, pushed with Python so both start alike."""
+    out = []
+    for which in ("py", "js"):
+        fake = servers()
+        for lang in languages:
+            fake.add_job(PROJECT_ID, lang)
+        for knob, value in knobs.items():
+            setattr(fake.state, knob, value)
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        assert run_cli("py", ["push"], env_for(fake, root)).code == 0
+        out.append((which, fake, root))
+    return out
+
+
+def _translate_both(servers, tmp_path, recorder, argv, knobs=None, env_extra=None, cwd_toml=None):
+    """Run `translate argv` with each CLI against its own identical fake; assert identical."""
+    results = []
+    bodies = {}
+    for which, fake, root in _translate_scene(servers, tmp_path, knobs or {}):
+        env = {**env_for(fake, root), **(env_extra or {})}
+        cwd = None
+        if cwd_toml is not None:
+            cwd = tmp_path / f"cwd-{which}"
+            cwd.mkdir()
+            (cwd / "taia-strings.toml").write_text(cwd_toml, encoding="utf-8")
+        before = len(fake.request_log)
+        recorder.raw.clear()
+        res = run_cli(which, argv, env, cwd)
+        bodies[which] = list(recorder.raw)
+        log = [(m, p, b) for m, p, b in fake.request_log[before:] if p.endswith("/translate")]
+        results.append((res, root, fake, log))
+    (py, rp, fp, lp), (js, rj, fj, lj) = results
+    same_result(py, js, [rp, fp], [rj, fj], " ".join(argv))
+    assert lp == lj
+    assert bodies["py"] == bodies["js"]
+    return py, lp
+
+
+@pytest.mark.parametrize(
+    "argv,toml,code,needle",
+    [
+        pytest.param(["translate", "--locale", "de", "--locale", "sl"], None, 0, "de: translated 23", id="two-locales"),
+        pytest.param(
+            ["translate"],
+            'locales = ["pt-BR", "pt-PT", "de"]\n[locale_map]\n"pt-BR" = "pt"\n"pt-PT" = "pt"\n',
+            0,
+            "de: translated 23",
+            id="locale-map-dedupe",
+        ),
+        pytest.param(["translate", "--locale", "de", "--json"], None, 0, '"translated": {"de": 23}', id="json"),
+        pytest.param(["translate", "--locale", "sl", "--engine", "advanced"], None, 0, "sl: translated 23", id="engine"),
+        pytest.param(["translate", "--engine", "bogus", "--locale", "de", "--locale", "sl"], None, 2, "Unknown engine", id="bad-engine-stops"),
+        pytest.param(["translate"], None, 0, "one request", id="no-locales-warning"),
+        pytest.param(["translate", "--locale", "de"], None, 0, "de: translated 23", id="single"),
+        pytest.param(["translate", "--locale", "fr-FR"], None, 0, "nothing came back for fr-FR", id="no-job-warning"),
+    ],
+)
+def test_translate_reports_and_sends_identically(
+    argv, toml, code, needle, tmp_path, servers, recorder
+):
+    py, log = _translate_both(servers, tmp_path, recorder, argv, cwd_toml=toml)
+    assert py.code == code, py
+    assert needle in py.out + py.err
+    assert log, "no translate request was made"
+
+
+@pytest.mark.parametrize(
+    "knobs,argv,needles",
+    [
+        pytest.param(
+            {"engine_fails": {"sl"}},
+            ["translate", "--locale", "de", "--locale", "sl"],
+            ["failed: sl: engine_error", "1 language(s) failed"],
+            id="partial-failure",
+        ),
+        pytest.param(
+            {"out_of_credits": True},
+            ["translate", "--locale", "de", "--locale", "sl"],
+            ["Insufficient credits", "Nothing was translated.", "credits: 0 charged, 0 refunded"],
+            id="402-total-failure",
+        ),
+        pytest.param(
+            {"already_running": {"de"}},
+            ["translate", "--locale", "de", "--locale", "sl"],
+            ["failed (409): translate_in_progress", "failed: de: already_running; another translate is still running for it, wait for it to finish (nothing charged)", "sl: translated 23"],
+            id="409-already-running",
+        ),
+        pytest.param(
+            {"already_running": {"de"}},
+            ["translate", "--locale", "de", "--json"],
+            ['"already_running"'],
+            id="409-only-language-json",
+        ),
+    ],
+)
+def test_translate_failures_report_identically(knobs, argv, needles, tmp_path, servers, recorder):
+    results = []
+    bodies = {}
+    for which, fake, root in _translate_scene(servers, tmp_path, knobs):
+        recorder.raw.clear()
+        res = run_cli(which, argv, env_for(fake, root))
+        bodies[which] = list(recorder.raw)
+        log = [(m, p, b) for m, p, b in fake.request_log if p.endswith("/translate")]
+        results.append((res, root, fake, log))
+    (py, rp, fp, lp), (js, rj, fj, lj) = results
+    same_result(py, js, [rp, fp], [rj, fj])
+    assert lp == lj and bodies["py"] == bodies["js"]
+    assert py.code == 2, py
+    for needle in needles:
+        assert needle in py.out + py.err, (needle, py)
+    # one request per language asked for: a 409 or a failure is never retried
+    assert len(lp) == argv.count("--locale")
+
+
+def test_translate_with_a_wrong_key_reports_identically(tmp_path, servers, recorder):
+    py, log = _translate_both(
+        servers, tmp_path, recorder, ["translate", "--locale", "de", "--locale", "sl"],
+        env_extra={"TAIA_API_KEY": "wrong-key-xyz"},
+    )
+    assert py.code == 2
+    assert "wrong-key-xyz" not in py.out + py.err
+    # the fake rejects the key before logging, and the 401 stops the loop either way
+    assert log == []
+
+
+class _GatewayTimeout(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(504, "Gateway Time-out")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class _EmptyObject(http.server.BaseHTTPRequestHandler):
+    """A 400 whose body is exactly `{}`: a payload, but an empty one."""
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(400, "Bad Request")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+
+def test_an_empty_error_object_reports_identically_without_the_wait_hint(tmp_path):
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _EmptyObject)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        env = {"TAIA_API_KEY": API_KEY, "TAIA_PROJECT_ID": PROJECT_ID, "TAIA_BASE_URL": url}
+        py, js = both(["translate", "--locale", "de", "--locale", "sl"], env, cwd_py=tmp_path, cwd_js=tmp_path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    same_result(py, js, [tmp_path], [tmp_path])
+    assert py.code == 2, py
+    assert "may still be translating" not in py.err
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]], ids=["text", "json"])
+def test_a_504_without_a_body_reports_identically(extra, tmp_path):
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _GatewayTimeout)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        env = {"TAIA_API_KEY": API_KEY, "TAIA_PROJECT_ID": PROJECT_ID, "TAIA_BASE_URL": url}
+        py, js = both(["translate", "--locale", "de", "--locale", "sl", *extra], env, cwd_py=tmp_path, cwd_js=tmp_path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    same_result(py, js, [tmp_path], [tmp_path])
+    assert py.code == 2, py
+    assert "may still be translating" in py.err
+    assert py.err.count("may still be translating") == 2  # 5xx does not stop the loop
 
 
 def test_the_http_error_paths_report_identically(tmp_path, servers):
