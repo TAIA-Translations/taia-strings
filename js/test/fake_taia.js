@@ -7,7 +7,8 @@
 // source-text-clears-translations rule, and the delta / removed / not_ready /
 // unchanged semantics of `GET .../export`.
 //
-// Left out because the two JavaScript formats never reach them: plural keys and the
+// Plural keys are only modelled as far as a push goes (a plural cannot become singular and
+// back, as on the real server); there are no plural translations or exports. Left out: the
 // `translate` route (the JavaScript CLI has no `translate`; the route answers 404).
 
 import http from 'node:http';
@@ -148,7 +149,8 @@ export class FakeTaiaState {
         continue;
       }
       const key = entry.has('key') ? entry.get('key') : null;
-      const raw = entry.get('source_text');
+      const forms = entry.get('forms');
+      const raw = forms instanceof Map ? forms.get('other') : entry.get('source_text');
       const sourceText = truthy(raw) ? pyStrip(raw) : '';
       if (!sourceText || !truthy(key)) {
         skipped.push({ key, reason: 'source_text and key required' });
@@ -158,9 +160,20 @@ export class FakeTaiaState {
       const requested = entry.get('target_languages');
       const targetLanguages = new Set(truthy(requested) ? requested : project.jobs);
       const existing = project.segments.get(key);
+      const isPlural = forms instanceof Map;
+      if (existing !== undefined && Boolean(existing.plural) !== isPlural) {
+        skipped.push({
+          key,
+          reason:
+            `this key is ${existing.plural ? 'plural' : 'singular'}; converting a key between ` +
+            `singular and plural is not supported, so push it under a new key`,
+        });
+        continue;
+      }
 
       if (existing === undefined) {
         project.segments.set(key, {
+          plural: isPlural,
           key,
           sourceText,
           context,

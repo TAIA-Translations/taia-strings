@@ -22,7 +22,8 @@ const PROG = 'taia-strings';
 // --- option tables (order matters: it is the order argparse lists ambiguous matches) ---
 
 const flag = (flags, dest, def = false) => ({ flags, dest, kind: 'flag', def });
-const value = (flags, dest) => ({ flags, dest, kind: 'value', def: null });
+const value = (flags, dest, choices = null) => ({ flags, dest, kind: 'value', def: null, choices });
+const THEME_CHOICES = ['skip', 'missing', 'all'];
 
 const HELP_OPT = { flags: ['-h', '--help'], dest: null, kind: 'help' };
 const GLOBAL = [
@@ -44,6 +45,7 @@ const COMMANDS = {
     { flags: ['--chunk-size'], dest: 'chunkSize', kind: 'int', def: 1000 },
     flag(['--dry-run'], 'dryRun'),
     flag(['--allow-skipped'], 'allowSkipped'),
+    value(['--theme'], 'theme', THEME_CHOICES),
     flag(['--include-theme'], 'includeTheme', null),
     flag(['--include-stale'], 'includeStale', null),
     flag(['--archive-missing'], 'archiveMissing', null),
@@ -59,6 +61,7 @@ const COMMANDS = {
     flag(['--preview'], 'preview'),
     flag(['--full'], 'full'),
     flag(['--dry-run'], 'dryRun'),
+    value(['--theme'], 'theme', THEME_CHOICES),
     flag(['--include-theme'], 'includeTheme', null),
     flag(['--include-stale'], 'includeStale', null),
     flag(['--json'], 'json'),
@@ -221,6 +224,12 @@ function parseWith(options, argv, helpKey, prog, { stopAtPositional = false } = 
     } else if (spec.kind === 'append') {
       ns[spec.dest] = [...(ns[spec.dest] ?? []), text];
     } else {
+      if (spec.choices && !spec.choices.includes(text)) {
+        fail(
+          `argument ${display(spec)}: invalid choice: ${pyRepr(text)} ` +
+            `(choose from ${spec.choices.map(pyRepr).join(', ')})`,
+        );
+      }
       ns[spec.dest] = text;
     }
   }

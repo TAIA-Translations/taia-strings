@@ -92,16 +92,28 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
     return { unchanged: true, written: 0, reported_removed: 0, not_ready: 0, delta: false };
   }
 
-  // Docusaurus' own theme.* labels are never written unless the user opted in.
   const rawTranslations = truthy(payload.get('translations')) ? payload.get('translations') : new Map();
-  const [translations, skippedTheme] = fmt.splitThemeKeys(rawTranslations, config.includeTheme);
   // Plural keys come in their own object; a malformed value for one key is ignored.
   const rawPlurals = payload.get('plurals');
   /** @type {Map<string, any>} */
-  let plurals = new Map();
+  let rawPluralMap = new Map();
   if (rawPlurals instanceof Map) {
-    plurals = new Map([...rawPlurals].filter(([k, v]) => typeof k === 'string' && v instanceof Map));
+    rawPluralMap = new Map([...rawPlurals].filter(([k, v]) => typeof k === 'string' && v instanceof Map));
   }
+  // Docusaurus' own theme.* labels (#666): never written in `skip`; in `missing` only where
+  // this locale still lacks Docusaurus' translation (or holds what an earlier pull wrote).
+  const filtered = fmt.filterTheme(
+    config.dir,
+    locale,
+    config.sourceLocale,
+    rawTranslations,
+    rawPluralMap,
+    config.theme,
+    state.getThemeWritten(config.projectId, locale),
+  );
+  const translations = filtered.translations;
+  let plurals = filtered.plurals;
+  const skippedTheme = filtered.dropped;
   const isDelta = truthy(payload.get('delta'));
   const removed = isDelta && truthy(payload.get('removed')) ? payload.get('removed') : [];
   const notReady = isDelta && truthy(payload.get('not_ready')) ? payload.get('not_ready') : [];
@@ -141,7 +153,7 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
   let held = [];
   if (translations.size || plurals.size) {
     const refusedKeys = fmt.writeTranslations(config.dir, locale, translations, {
-      includeTheme: config.includeTheme,
+      includeTheme: true, // filterTheme already applied the `theme` setting
       approved: !args.preview,
       ...(fmt.supportsPlurals ? { plurals, language } : {}),
     });
@@ -163,12 +175,18 @@ function applyPayload(config, fmt, state, locale, language, payload, args) {
         `warning: ${locale}: --preview wrote ${written.length} key(s) at every ` +
           `review status, approved or not: ${list}. A later pull will not ` +
           `remove them; discard this checkout or revert the file before ` +
-          `publishing.`,
+          `publishing.` +
+          (written.some((k) => filtered.texts.has(k))
+            ? ' Theme keys it wrote will not be updated by later pulls in this checkout.'
+            : ''),
       );
     }
-  } else if (translationVersion !== null) {
-    state.setCursor(config.projectId, locale, translationVersion);
-    state.save();
+  } else {
+    if (translationVersion !== null) state.setCursor(config.projectId, locale, translationVersion);
+    // What this pull put into theme keys, so a later pull still updates them (#666).
+    const texts = new Map([...filtered.texts].filter(([k]) => !held.includes(k)));
+    state.setThemeWritten(config.projectId, locale, texts);
+    if (translationVersion !== null || texts.size) state.save();
   }
 
   return {

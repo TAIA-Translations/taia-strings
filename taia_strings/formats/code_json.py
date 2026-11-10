@@ -14,9 +14,15 @@ projects pushed before this change already hold them, so an upgrade does not
 turn every existing key into a new one. Keys from any other file are sent as
 `<path relative to i18n/<locale>/>#<key>`, so two files can both have a `title`.
 
-Keys starting `theme.` are Docusaurus' own labels. It ships and maintains its
-own translations for them, so they are skipped on push and on pull unless
-`include_theme` is set (#406).
+Keys starting `theme.` are Docusaurus' own labels. It ships translations for some of
+them, not all (#666), so the `theme` setting has three modes: `skip` (#406's old
+default), `missing` (the default: only the keys Docusaurus leaves untranslated in a
+locale) and `all`.
+
+Docusaurus plurals (#666): a key whose last segment is `plurals` and whose message is
+pipe-joined (`1 document found|{count} documents found`) is one plural key. The forms
+are in the canonical order zero, one, two, few, many, other, cut down to the locale's
+`Intl.PluralRules` categories, as `usePluralForm` reads them.
 """
 
 from __future__ import annotations
@@ -25,6 +31,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -54,6 +61,8 @@ class SourceScan(NamedTuple):
     # Keys the format skipped on purpose (xcstrings: stale). They are still in the files, so
     # `--archive-missing` must not treat them as gone.
     skipped_keys: tuple[str, ...] | list[str] = ()
+    # Theme keys kept in `entries` because a locale still lacks Docusaurus' translation.
+    sent_theme: int = 0
 
 
 def code_json_path(root: str | Path, locale: str) -> Path:
@@ -162,6 +171,165 @@ def split_theme_keys(
     return kept, dropped
 
 
+CANONICAL_CATEGORIES = ("zero", "one", "two", "few", "many", "other")
+_PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+
+
+def plural_categories(locale: str) -> tuple[str, ...] | None:
+    """The locale's plural categories in Docusaurus' order, or None if the table lacks it.
+
+    Docusaurus (`usePluralForm`) sorts `Intl.PluralRules(locale)`'s categories as zero, one,
+    two, few, many, other, and reads the pipe-separated forms in that order. The table is the
+    CLDR one the other formats use; a test compares it with Node's `Intl.PluralRules`.
+    """
+    from .po_files import CLDR_CATEGORIES  # po_files imports this module
+
+    tag = locale.strip().lower().replace("_", "-")
+    cats = CLDR_CATEGORIES.get(tag) or CLDR_CATEGORIES.get(re.split(r"[-_]", tag)[0])
+    if not cats:
+        return None
+    return tuple(c for c in CANONICAL_CATEGORIES if c in cats)
+
+
+def join_plural(locale: str, forms: dict[str, str]) -> tuple[str | None, list[str]]:
+    """(the pipe-joined message, []) or (None, the categories the export lacks).
+
+    With a locale the table does not know, the lacking list is empty and the text None.
+    """
+    cats = plural_categories(locale)
+    if cats is None:
+        return None, []
+    absent = [c for c in cats if not isinstance(forms.get(c), str) or not forms[c]]
+    if absent:
+        return None, absent
+    return "|".join(forms[c] for c in cats), []
+
+
+def is_plural_key(key: str, message: str) -> bool:
+    """A Docusaurus plural: the key's last segment is `plurals` and the message has a `|`."""
+    return key.rsplit(".", 1)[-1] == "plurals" and "|" in message
+
+
+def _has_letters(message: str) -> bool:
+    """False for a message that is only placeholders and punctuation: nothing to translate."""
+    return any(ch.isalpha() for ch in _PLACEHOLDER.sub("", message))
+
+
+def _message_of(value: Any) -> str | None:
+    if isinstance(value, dict):
+        value = value.get("message")
+    return value if isinstance(value, str) else None
+
+
+def theme_key_missing(
+    target_raw: dict[str, Any],
+    key: str,
+    source_message: str | None,
+    written: str | None = None,
+) -> bool:
+    """Is this theme key still a gap in the locale's file?
+
+    Only a key that is PRESENT can be a gap: an absent key (or a locale with no file)
+    is filled in by Docusaurus from the translations it ships, and the file only
+    overrides them. A present message is a gap when it is byte-identical to the source's,
+    or equals the text this tool wrote into it last time (`written`, from the state file), so
+    a key we filled in keeps following the source. A message with no letters is never a gap.
+    """
+    if source_message is not None and not _has_letters(source_message):
+        return False
+    current = _message_of(target_raw.get(key))
+    if not current:
+        return False
+    return current == source_message or (written is not None and current == written)
+
+
+def lacks_theme_note(locale: str) -> str:
+    """The note for a locale whose file has no theme.* keys to judge Docusaurus by."""
+    return (
+        f"note: {locale}: i18n/{locale}/code.json is missing or has no theme.* keys, so what "
+        f"Docusaurus already translates cannot be told; no theme.* keys are sent or written "
+        f"for it. Run `npm run write-translations -- --locale {locale}`, then "
+        f"`taia-strings pull --full` (a delta pull will not fetch the keys left out now)."
+    )
+
+
+def _lacks_theme_keys(raw: dict[str, Any]) -> bool:
+    return not any(_is_theme_key(k) for k in raw)
+
+
+def discover_locales(root: str | Path, source_locale: str) -> list[str]:
+    """Locale folders under `i18n/` other than the source, for a project with no `locales`."""
+    base = Path(root) / "i18n"
+    if not base.is_dir():
+        return []
+    return sorted(
+        d.name for d in base.iterdir()
+        if d.is_dir() and not d.name.startswith(".") and d.name != source_locale
+    )
+
+
+def filter_theme(
+    root: str | Path,
+    locale: str,
+    source_locale: str,
+    translations: dict[str, str],
+    plurals: dict[str, dict[str, str]],
+    theme: str,
+    written: dict[str, str],
+) -> tuple[dict[str, str], dict[str, dict[str, str]], list[str], dict[str, str]]:
+    """Pull side of the `theme` setting: which theme keys may be written into this locale.
+
+    `all` keeps everything, `skip` drops every theme key, `missing` keeps a theme key only
+    if the locale still lacks Docusaurus' translation of it, or if the text in the file is
+    the one an earlier pull wrote (`written`, from the state file), so an updated
+    translation of a key we filled in still lands.
+
+    Returns (translations, plurals, dropped keys, the text each kept theme key will get),
+    the last for the state file.
+    """
+    cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def raw_of(loc: str, rel: str) -> dict[str, Any]:
+        if (loc, rel) not in cache:
+            target = _safe_target(root, loc, rel)
+            cache[(loc, rel)] = _load_raw(target) if target is not None else {}
+        return cache[(loc, rel)]
+
+    def keep(server_key: str) -> bool:
+        rel, key = split_key(server_key)
+        if not _is_theme_key(key):
+            return True
+        if theme == "skip":
+            return False
+        if theme == "all" or _safe_target(root, locale, rel) is None:
+            return True  # unsafe names are reported by write_translations
+        target_raw = raw_of(locale, rel)
+        source = _message_of(raw_of(source_locale, rel).get(key))
+        return theme_key_missing(target_raw, key, source, written.get(server_key))
+
+    if theme == "missing" and any(
+        _is_theme_key(split_key(k)[1]) for k in (*translations, *plurals)
+    ):
+        code = _safe_target(root, locale, CODE_JSON)
+        if code is not None and _lacks_theme_keys(_load_raw(code)):
+            print(lacks_theme_note(locale), file=sys.stderr)
+    dropped = [k for k in (*translations, *plurals) if not keep(k)]
+    drop = set(dropped)
+    kept_t = {k: v for k, v in translations.items() if k not in drop}
+    kept_p = {k: v for k, v in plurals.items() if k not in drop}
+    texts: dict[str, str] = {}
+    if theme != "skip":
+        for k, v in kept_t.items():
+            if _is_theme_key(split_key(k)[1]) and isinstance(v, str) and v:
+                texts[k] = v
+        for k, forms in kept_p.items():
+            if _is_theme_key(split_key(k)[1]):
+                joined, _ = join_plural(locale, forms)
+                if joined:
+                    texts[k] = joined
+    return kept_t, kept_p, dropped, texts
+
+
 def _safe_target(root: str | Path, locale: str, rel_path: str) -> Path | None:
     """The file `rel_path` names under `i18n/<locale>/`, or None if it names anything else.
 
@@ -197,11 +365,47 @@ def _safe_target(root: str | Path, locale: str, rel_path: str) -> Path | None:
 
 
 def scan_source(
-    root: str | Path, locale: str, include_theme: bool = False
+    root: str | Path,
+    locale: str,
+    include_theme: bool = False,
+    *,
+    theme: str | None = None,
+    targets: tuple[str, ...] | list[str] = (),
+    written: Callable[[str], dict[str, str]] | None = None,
 ) -> SourceScan:
-    """Read every translation file of the source locale for `push`."""
+    """Read every translation file of the source locale for `push`.
+
+    `theme` (`skip`, `missing` or `all`) takes over from the older `include_theme` flag when
+    given. In `missing` mode a theme key is kept if at least one of `targets` (default: the
+    other locale folders under `i18n/`) still has it as a gap (see `theme_key_missing`).
+    `written(locale)` gives the texts an earlier pull wrote for that locale.
+    """
+    if theme is None:
+        theme = "all" if include_theme else "skip"
+    target_locales = [t for t in (targets or discover_locales(root, locale)) if t != locale]
+    source_cats = plural_categories(locale)
     entries: list[SourceEntry] = []
     skipped_theme: list[str] = []
+    sent_theme = 0
+    target_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def target_raw(loc: str, rel_path: str) -> dict[str, Any]:
+        if (loc, rel_path) not in target_cache:
+            path = Path(root) / "i18n" / loc / rel_path
+            try:
+                target_cache[(loc, rel_path)] = _load_raw(path)
+            except ConfigError as e:
+                print(f"warning: {e}; treating it as having no theme.* keys", file=sys.stderr)
+                target_cache[(loc, rel_path)] = {}
+        return target_cache[(loc, rel_path)]
+
+    written_cache: dict[str, dict[str, str]] = {}
+
+    def written_texts(loc: str) -> dict[str, str]:
+        if loc not in written_cache:
+            written_cache[loc] = written(loc) if written is not None else {}
+        return written_cache[loc]
+
     for rel_path in translation_files(root, locale):
         for entry in _read_file_entries(Path(root) / "i18n" / locale / rel_path):
             server_key = make_key(rel_path, entry.key)
@@ -215,11 +419,44 @@ def scan_source(
                     file=sys.stderr,
                 )
                 continue
-            if not include_theme and _is_theme_key(entry.key):
-                skipped_theme.append(server_key)
-                continue
+            if _is_theme_key(entry.key):
+                if theme == "skip" or (
+                    theme == "missing"
+                    and not any(
+                        theme_key_missing(
+                            target_raw(t, rel_path),
+                            entry.key,
+                            entry.source_text,
+                            written_texts(t).get(server_key),
+                        )
+                        for t in target_locales
+                    )
+                ):
+                    skipped_theme.append(server_key)
+                    continue
+                sent_theme += 1
+            if is_plural_key(entry.key, entry.source_text):
+                parts = entry.source_text.split("|")
+                if source_cats is not None and len(parts) == len(source_cats):
+                    forms = dict(zip(source_cats, parts, strict=True))
+                    entry = entry._replace(source_text=forms["other"], forms=forms)
+                else:
+                    expected = (
+                        f"{len(source_cats)} ({', '.join(source_cats)})"
+                        if source_cats is not None
+                        else f"an unknown number for {locale}"
+                    )
+                    print(
+                        f"warning: {server_key!r} looks like a Docusaurus plural but has "
+                        f"{len(parts)} forms and {locale} has {expected}; sent as a plain string",
+                        file=sys.stderr,
+                    )
             entries.append(entry._replace(key=server_key))
-    return SourceScan(entries, skipped_theme)
+    if theme == "missing" and (sent_theme or skipped_theme):
+        for loc in target_locales:
+            if _lacks_theme_keys(target_raw(loc, CODE_JSON)):
+                print(lacks_theme_note(loc), file=sys.stderr)
+    return SourceScan(entries, skipped_theme, sent_theme=sent_theme)
 
 
 def read_source_entries(
@@ -281,7 +518,9 @@ def write_translations(
     translations: dict[str, str],
     include_theme: bool = False,
     approved: bool = True,
-) -> None:
+    plurals: dict[str, dict[str, str]] | None = None,
+    language: str | None = None,
+) -> list[str]:
     """Merge `translations` into the locale's JSON files and write each atomically.
 
     `approved` (False on `pull --preview`) only matters to formats with a fuzzy state.
@@ -293,8 +532,27 @@ def write_translations(
 
     `theme.*` keys are never written unless `include_theme` is set, so a stray
     one from the server cannot overwrite Docusaurus' own translation.
+
+    `plurals` is `{key: {cldr_category: text}}` from the export. Each is written as one
+    pipe-joined message in the locale's category order (see the module docstring). One that
+    lacks a category the locale needs is not written; the keys left alone are returned.
+    `language` is unused: Docusaurus reads plural forms by the locale folder's own name.
     """
     translations, _ = split_theme_keys(translations, include_theme)
+    translations = dict(translations)
+    held: list[str] = []
+    for key, forms in split_theme_keys(plurals or {}, include_theme)[0].items():
+        joined, absent = join_plural(locale, forms)
+        if joined is None:
+            reason = (
+                f"Taia sent no text for {', '.join(absent)}, which {locale} needs"
+                if absent
+                else f"no plural categories known for {locale}"
+            )
+            print(f"warning: {locale}: left {key!r} untouched: {reason}", file=sys.stderr)
+            held.append(key)
+            continue
+        translations[key] = joined
 
     by_file: dict[Path, dict[str, str]] = {}
     unsafe = 0
@@ -348,3 +606,4 @@ def write_translations(
             json.dump(raw, f, indent=2, ensure_ascii=False, sort_keys=True)
             f.write("\n")
         os.replace(tmp_path, path)
+    return held

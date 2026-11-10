@@ -69,7 +69,7 @@ The default `path` is `{locale}.json`.
   values in it and writes it back, so keys Taia doesn't know about (one you haven't pushed
   yet, say) stay. Key order and indentation are kept, new keys go where the source file has
   them, and a file with nothing new in it isn't rewritten at all. A missing file is created.
-- `theme.*` keys are an ordinary key here; `include_theme` is for Docusaurus only.
+- `theme.*` keys are an ordinary key here; `theme` and `include_theme` are for Docusaurus only.
 
 ## Gettext PO files (Django, WordPress, Python, PHP)
 
@@ -243,28 +243,103 @@ name both. Pull never writes the source language.
   may drop a placeholder ("one file" for "%lld files") but never add one.
 - A duplicate key or invalid JSON stops with the file and line.
 
-## Docusaurus' own `theme.*` labels are skipped
+## Docusaurus' own `theme.*` labels
 
-`npm run write-translations` also writes about 80 labels of Docusaurus' own into `code.json`
-("On this page", "Copy code", "Next"), all with keys starting `theme.`. Docusaurus already
-ships translations for those, and pre-fills them in your target locales. So by default this
-tool leaves them out, on push and on pull:
+`npm run write-translations` also writes about 90 labels of Docusaurus' own into `code.json`
+("On this page", "Copy code", "Next"), all with keys starting `theme.`. Docusaurus ships
+translations for most of them and pre-fills them in your target locales. It does not ship all
+of them, though. Measured on the help centre (Docusaurus 3.8.1, 91 theme labels, plus the
+search plugin `@easyops-cn/docusaurus-search-local`), after `write-translations`:
 
-- Push does not send them. You do not pay credits to translate strings that are already
-  translated, and the editor shows your own strings, not 80 labels you never wrote.
-- Pull never writes them, even if Taia holds an approved translation for one. Writing it
-  would overwrite the translation Docusaurus maintains.
+- German still had 23 of the 91 in English, mostly screen-reader labels ("Breadcrumbs",
+  the sidebar's ARIA labels), so a German screen-reader user hears English navigation.
+- Slovenian had 14 in English: the whole search UI, because the search plugin ships no
+  Slovenian ("Search" on the search box).
 
-Push prints how many it left out. If you do want Taia to handle them, set
-`include_theme = true` in `taia-strings.toml`, or pass `--include-theme` to `push` and
-`pull`. Two things to know when you switch it on or off:
+So neither "send them all" nor "send none" is right. The `theme` setting picks one of three
+modes, in `taia-strings.toml` or with `--theme` on `push` and `pull`:
 
-- Turning it on does not make an ordinary `pull` fetch theme translations Taia already had:
-  the stored cursor is past them. Run `pull --full` once.
-- A project that was pushed with an earlier version of this tool still has its theme keys in
-  Taia. They stay there (this tool never deletes), and they are simply ignored on pull. `push
-  --archive-missing` archives them, or you can delete them in the Taia editor. Delete them before you run `translate`: it translates every
-  untranslated string in the project, theme keys included, and charges for them.
+| `theme` | Push | Pull |
+|---|---|---|
+| `"missing"` (default) | Sends a theme key if at least one of your locales still lacks Docusaurus' translation of it | Writes a theme key into a locale only where that locale still lacks it |
+| `"skip"` | Sends none | Writes none |
+| `"all"` | Sends all | Writes all, overwriting what Docusaurus put there |
+
+**Missing** is worked out per locale from the file, every time: a theme key is a gap for a
+locale when `i18n/<locale>/code.json` (or the same file in a plugin folder) holds a message for
+it that is byte-identical to the source locale's. A key that is *absent* is not a gap:
+Docusaurus fills an absent key from the translations it ships, and the file only overrides them.
+So run `npm run write-translations -- --locale <locale>` first, which writes every key into the
+file (English where Docusaurus has nothing). For a locale whose `code.json` is missing, or has
+no `theme.*` keys at all, push and pull print one note saying so and send or write nothing for
+it, and the note says to run `taia-strings pull --full` afterwards (the cursor has already
+moved on, so a delta pull will not fetch the theme keys that were left out). A message with
+nothing to translate (only placeholders and punctuation, like
+`{authorName} - {nPosts}`) is never a gap. On push the locales are `locales` from your TOML,
+or, if you have not set it, the other folders under `i18n/`. Push prints what it did:
+
+```
+note: theme.* keys: sent 14 that Docusaurus leaves untranslated in at least one language, left out 77 it already translates. (set theme = "skip" in taia-strings.toml to send none)
+```
+
+A key that pull has filled in stops equalling English, so the CLI remembers the last text it
+wrote for each theme key (per locale, in `.taia-strings/state.json`, under `theme_written`) and
+counts a file text equal to that as a gap too. That is what keeps push sending the key, and what
+lets pull write an updated translation (or a translation of a changed source) into it, while a
+text someone else put there is left alone. Without `.taia-strings/` (a fresh CI checkout), only
+the English-equal rule applies. Theme keys pull did not write are counted as `skipped_theme` in
+its report. State files from before this setting load as they were. `pull --preview` writes
+theme keys without recording them, and says so.
+
+`include_theme = true` (or `--include-theme`) is the old spelling of `"all"`, and
+`include_theme = false` set explicitly means `"skip"`. Setting both `theme` and `include_theme`
+so that they disagree stops with an error naming `taia-strings.toml`.
+
+Two things to know when you change the mode:
+
+- Turning `all` or `missing` on does not make an ordinary `pull` fetch theme translations
+  Taia already had: the stored cursor is past them. Run `pull --full` once.
+- A project pushed with an earlier version of this tool still has its theme keys in Taia.
+  They stay there (this tool never deletes), and pull ignores any that a locale already has.
+  `push --archive-missing` archives the ones a push leaves out, or you can delete them in the
+  Taia editor. Do that before you run `translate`: it translates every untranslated string in
+  the project, theme keys included, and charges for them.
+
+### Plurals
+
+Docusaurus has its own plural syntax: a key ending in `.plurals` whose message holds the forms
+separated by `|`, for example `theme.SearchPage.documentsFound.plurals` =
+`1 document found|{count} documents found`. The forms are in the order zero, one, two, few,
+many, other, cut down to the categories the locale uses (`Intl.PluralRules`): English has one
+and other, Slovenian one, two, few and other. Sent as a plain string, the whole thing would be
+one translation and Docusaurus would use that form for every count.
+
+So both CLIs treat a key whose last segment is `plurals` and whose message has a `|` as a
+plural key, theme or your own. Push splits the source message on `|`, names the parts by the
+source locale's categories and sends them as plural `forms`, the same way the PO and Android
+formats do. If the number of parts does not match the source locale's categories, it is sent
+as a plain string and push warns, naming the key. Pull takes the plural forms Taia holds for
+the target language and joins them with `|` in that locale's order, so Slovenian gets
+`one|two|few|other`. A plural that lacks a form the locale needs is not written, and pull says
+which key. A key with a `|` that does not end in `.plurals` is ordinary text. Taia cannot
+convert a key between single string and plural, so a `.plurals` key an older push stored as a
+single string is skipped by the server. Push then re-sends it as the plain string it always was
+(not counted as skipped) and prints a note naming it. It stays a single string in Taia; to
+translate it form by form, push it under a new key.
+
+### Do not commit `i18n/<source locale>/`
+
+Docusaurus reads the default locale's folder too. A committed `i18n/en/code.json` overrides the
+labels in your code, so the English site stops following your source and stays frozen at
+whatever was last written there. Keep the source locale's folder out of git, and regenerate
+it before every push:
+
+```
+npm run write-translations -- --locale en
+taia-strings push
+```
+
+(`--locale` is your source locale.) The target locales' folders are the ones to commit.
 
 ## When keys leave your code
 
@@ -301,9 +376,10 @@ network call, a read-only one.
 - **Restore is automatic.** If the key returns to your files, the next `push` restores it with
   its translations, no flag needed.
 - **Archived keys do not count** toward your plan's string limit.
-- The check compares against exactly what that push sent. `theme.*` keys are left out of a
-  default push, so Taia keys of that kind count as missing too, and the message says so. Pass
-  `--include-theme` if you want them kept.
+- The check compares against exactly what that push sent. `theme.*` keys a push leaves out
+  (all of them with `--theme skip`, the ones Docusaurus already translates with the default)
+  count as missing too, and the message says so. Pass `--theme all` (or `--include-theme`) if
+  you want them kept.
 - It archives nothing when the push failed, stopped partway, or the server skipped entries.
   Pointing `--dir` or `--source-locale` at the wrong place looks like "everything left your
   files", so check the list on a first run before you add the flag to a schedule.
@@ -386,7 +462,8 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings`, `xcstrings` for Xcode String Catalogs |
 | `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings`; `xcstrings`: the one catalog file, default `Localizable.xcstrings` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
-| `--include-theme` (push, pull) | none (TOML only) | off | Also handle Docusaurus' `theme.*` labels |
+| `--theme {skip,missing,all}` (push, pull) | none (TOML: `theme`) | `missing` | Docusaurus' `theme.*` labels: none, only the ones Docusaurus leaves untranslated in a locale, or all |
+| `--include-theme` (push, pull) | none (TOML: `include_theme`) | off | Same as `--theme all` |
 | `--include-stale` (push, pull) | none | off | `xcstrings` only: also handle strings Xcode marks stale |
 | `--archive-missing` (push) | none (TOML only) | off | Archive keys that left your files |
 | `--force-archive` (push) | none | off | Archive even past the safety cap (more than half the keys) |
@@ -398,7 +475,7 @@ project_id = "00000000-0000-0000-0000-000000000000"
 base_url = "https://api.taia.io"
 source_locale = "en"
 locales = ["sl", "de"]
-# include_theme = true   # also push/pull Docusaurus' own theme.* labels; see above
+# theme = "missing"      # Docusaurus' own theme.* labels: "skip", "missing" (default) or "all"; see above
 # archive_missing = true # push archives keys that left your files; see "When keys leave your code"
 
 [locale_map]

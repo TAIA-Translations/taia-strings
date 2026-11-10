@@ -3600,3 +3600,287 @@ def test_a_plan_limit_refusal_reports_identically(tmp_path, servers):
     same_result(a, b, [ra, fake], [rb, fake])
     assert a.code == 2
     assert "strings_limit: This push adds 3 new string(s), and the free plan allows 1,000" in a.err
+
+
+# --- #666: theme = "missing", Docusaurus plurals --------------------------------------------
+
+THEME_DE_PLURAL = {"one": "1 Dokument gefunden", "other": "{count} Dokumente gefunden"}
+THEME_SL_PLURAL = {
+    "one": "1 dokument",
+    "two": "2 dokumenta",
+    "few": "{count} dokumenti",
+    "other": "{count} dokumentov",
+}
+
+
+def theme_scene(tmp_path: Path, name: str) -> Path:
+    dest = tmp_path / name
+    shutil.copytree(FIXTURES / "docusaurus-theme", dest)
+    return dest
+
+
+@pytest.mark.parametrize(
+    "extra,toml",
+    [
+        ([], None),
+        ([], 'locales = ["de"]\n'),
+        ([], 'locales = ["sl"]\n'),
+        (["--theme", "missing", "--json"], None),
+        (["--theme", "skip"], None),
+        (["--theme", "all"], None),
+        (["--include-theme"], None),
+        (["--dry-run"], None),
+        ([], 'theme = "skip"\n'),
+        ([], "include_theme = true\n"),
+        ([], "include_theme = false\n"),
+    ],
+    ids=lambda v: " ".join(v) if isinstance(v, list) else str(v).strip(),
+)
+def test_theme_push_sends_identical_requests_notes_and_warnings(
+    extra, toml, tmp_path, servers, recorder
+):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+        s.add_job(PROJECT_ID, "sl")
+    py_root, js_root = theme_scene(tmp_path, "py"), theme_scene(tmp_path, "js")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    if toml is not None:
+        (cwd / "taia-strings.toml").write_text(toml, encoding="utf-8")
+
+    recorder.raw.clear()
+    py = run_cli("py", ["push", "--allow-skipped", *extra], env_for(py_server, py_root), cwd)
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", "--allow-skipped", *extra], env_for(js_server, js_root), cwd)
+    js_bodies = list(recorder.raw)
+
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert py_bodies == js_bodies
+    assert [json.dumps(b) for _, _, b in py_server.request_log] == [
+        json.dumps(b) for _, _, b in js_server.request_log
+    ]
+    if "--dry-run" not in extra:
+        assert py_bodies, "nothing was pushed"
+
+
+@pytest.mark.parametrize(
+    "argv,toml",
+    [
+        (["--theme", "skip", "--include-theme"], None),
+        (["--theme=all", "--include-theme"], None),
+        ([], 'theme = "missing"\ninclude_theme = false\n'),
+        ([], 'theme = "skip"\ninclude_theme = true\n'),
+        ([], 'theme = "everything"\n'),
+        ([], "theme = 5\n"),
+        ([], 'include_theme = "yes"\n'),
+        (["--theme", "all"], 'theme = "skip"\n'),
+    ],
+    ids=lambda v: " ".join(v) if isinstance(v, list) else str(v).strip(),
+)
+@pytest.mark.parametrize("command", ["push", "pull"])
+def test_theme_config_errors_read_the_same(command, argv, toml, tmp_path, servers):
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+    py_root, js_root = theme_scene(tmp_path, "py"), theme_scene(tmp_path, "js")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    if toml is not None:
+        (cwd / "taia-strings.toml").write_text(toml, encoding="utf-8")
+    locale = ["--locale", "de"] if command == "pull" else []
+
+    py, js = both(
+        [command, *locale, *argv],
+        env_for(py_server, py_root),
+        env_for(js_server, js_root),
+        cwd,
+        cwd,
+    )
+
+    same_result(py, js, [py_root, py_server], [js_root, js_server], " ".join(argv))
+
+
+@pytest.mark.parametrize("command", ["push", "pull"])
+def test_an_unknown_theme_mode_is_refused_by_both(command, tmp_path, servers):
+    """The exact wording of argparse's choices error varies by Python version, so only the
+    exit code and the part that does not are compared."""
+    fake = servers()
+    py_root, js_root = theme_scene(tmp_path, "py"), theme_scene(tmp_path, "js")
+    py, js = both(
+        [command, "--theme", "everything"], env_for(fake, py_root), env_for(fake, js_root)
+    )
+    assert py.code == js.code == 2
+    for r in (py, js):
+        assert "argument --theme: invalid choice: 'everything'" in r.err
+        assert f"taia-strings {command}: error:" in r.err
+
+
+def _seed_theme_translations(fake: FakeTaia) -> None:
+    for language, texts in (
+        ("de", {
+            "nav.pricing": "Preise",
+            "theme.docs.breadcrumbs.navAriaLabel": "Brotkrümelnavigation",
+            "theme.tags.tagsPageTitle": "Schlagwörter",
+            "theme.SearchBar.label": "OURS",
+            "theme.common.skipToMainContent": "OURS",
+            "theme.blog.author.pageTitle": "OURS {authorName}",
+        }),
+        ("sl", {
+            "nav.pricing": "Cenik",
+            "theme.SearchBar.label": "Iskanje",
+            "theme.blog.paginator.navAriaLabel": "Krmarjenje po seznamu objav",
+            "theme.tags.tagsPageTitle": "OURS",
+        }),
+    ):
+        for key, text in texts.items():
+            fake.set_translation(PROJECT_ID, key, language, text)
+    fake.set_plural_translation(
+        PROJECT_ID, "theme.SearchPage.documentsFound.plurals", "de", THEME_DE_PLURAL
+    )
+    fake.set_plural_translation(
+        PROJECT_ID, "theme.SearchPage.documentsFound.plurals", "sl", THEME_SL_PLURAL
+    )
+    fake.set_plural_translation(
+        PROJECT_ID,
+        "blog.postCount.plurals",
+        "sl",
+        {"one": "{count} objava", "two": "{count} objavi", "few": "{count} objave",
+         "other": "{count} objav"},
+    )
+
+
+@pytest.mark.parametrize("theme_args", [[], ["--theme", "skip"], ["--theme", "all"]],
+                         ids=["missing", "skip", "all"])
+def test_theme_pull_writes_the_same_files_and_state_then_an_updated_translation(
+    theme_args, tmp_path, servers
+):
+    fake = servers()
+    for language in ("de", "sl"):
+        fake.add_job(PROJECT_ID, language)
+    py_root, js_root = theme_scene(tmp_path, "py"), theme_scene(tmp_path, "js")
+    assert run_cli("py", ["push", "--theme", "all", "--allow-skipped"], env_for(fake, py_root)).code == 0
+    _seed_theme_translations(fake)
+
+    for round_no in (1, 2, 3):
+        for language in ("de", "sl"):
+            py, js = both(
+                ["pull", "--locale", language, *theme_args],
+                env_for(fake, py_root),
+                env_for(fake, js_root),
+            )
+            same_result(py, js, [py_root, fake], [js_root, fake], f"{language} round {round_no}")
+            assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), f"round {round_no}"
+        if round_no == 1:
+            # an updated translation of keys the first pull filled in, and a plural
+            fake.set_translation(
+                PROJECT_ID, "theme.docs.breadcrumbs.navAriaLabel", "de", "Brotkrumen"
+            )
+            fake.set_translation(PROJECT_ID, "theme.SearchBar.label", "sl", "Iskalnik")
+            fake.set_plural_translation(
+                PROJECT_ID,
+                "theme.SearchPage.documentsFound.plurals",
+                "sl",
+                {**THEME_SL_PLURAL, "one": "Ena najdba"},
+            )
+        elif round_no == 2:
+            # a person (or Docusaurus) now owns a key we wrote: it must stay
+            for root in (py_root, js_root):
+                path = root / "i18n" / "de" / "code.json"
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["theme.docs.breadcrumbs.navAriaLabel"]["message"] = "Docusaurus-Text"
+                path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+            fake.set_translation(
+                PROJECT_ID, "theme.docs.breadcrumbs.navAriaLabel", "de", "Brotkrumen 2"
+            )
+
+    de = json.loads((py_root / "i18n" / "de" / "code.json").read_text(encoding="utf-8"))
+    sl = json.loads((py_root / "i18n" / "sl" / "code.json").read_text(encoding="utf-8"))
+    if not theme_args:
+        assert de["theme.docs.breadcrumbs.navAriaLabel"]["message"] == "Docusaurus-Text"
+        assert sl["theme.SearchBar.label"]["message"] == "Iskalnik"
+        assert sl["theme.SearchPage.documentsFound.plurals"]["message"] == (
+            "Ena najdba|2 dokumenta|{count} dokumenti|{count} dokumentov"
+        )
+        assert de["theme.SearchBar.label"]["message"] == "Suche"
+    elif theme_args[-1] == "skip":
+        assert sl["theme.SearchPage.documentsFound.plurals"]["message"] == (
+            "1 document found|{count} documents found"
+        )
+    else:
+        assert de["theme.SearchBar.label"]["message"] == "OURS"
+    assert sl["blog.postCount.plurals"]["message"] == (
+        "{count} objava|{count} objavi|{count} objave|{count} objav"
+    )
+
+
+def test_theme_absent_locale_notes_and_the_push_pull_push_cycle_match(
+    tmp_path, servers, recorder
+):
+    """#666 review: an absent key is no gap (note per locale), and a key pull filled is still
+    pushed, in both CLIs, byte for byte."""
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        for language in ("de", "sl", "fr"):
+            s.add_job(PROJECT_ID, language)
+    py_root, js_root = theme_scene(tmp_path, "py"), theme_scene(tmp_path, "js")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    (cwd / "taia-strings.toml").write_text('locales = ["sl", "fr"]\n', encoding="utf-8")
+    steps = [
+        ["push", "--allow-skipped"],
+        ["pull", "--locale", "sl", "--locale", "fr", "--json"],
+        ["push", "--allow-skipped", "--archive-missing"],
+        ["pull", "--locale", "fr", "--preview"],
+    ]
+    for n, argv in enumerate(steps):
+        if n == 1:
+            for s in (py_server, js_server):
+                s.set_translation(PROJECT_ID, "theme.SearchBar.label", "sl", "Iskanje")
+                s.set_translation(PROJECT_ID, "theme.CodeBlock.copy", "fr", "Copier")
+                s.set_translation(PROJECT_ID, "nav.pricing", "fr", "Tarifs")
+        if n == 3:
+            for s in (py_server, js_server):
+                s.set_translation(PROJECT_ID, "theme.tags.tagsPageTitle", "sl", "Entwurf", status="draft")
+                s.set_translation(PROJECT_ID, "theme.SearchBar.label", "fr", "Recherche", status="draft")
+            argv = ["pull", "--locale", "sl", "--preview"]
+        recorder.raw.clear()
+        py = run_cli("py", argv, env_for(py_server, py_root), cwd)
+        py_bodies = list(recorder.raw)
+        recorder.raw.clear()
+        js = run_cli("js", argv, env_for(js_server, js_root), cwd)
+        same_result(py, js, [py_root, py_server], [js_root, js_server], " ".join(argv))
+        assert py_bodies == recorder.raw, argv
+        assert py.code == 0, py
+        assert tree(py_root) == tree(js_root), argv
+        if n == 0:
+            assert "note: fr: i18n/fr/code.json is missing or has no theme.* keys" in py.err
+        if n == 2:
+            assert "theme.SearchBar.label" in py_bodies[0]
+
+
+def test_theme_plural_held_as_a_single_string_is_resent_plain_identically(
+    tmp_path, servers, recorder
+):
+    """#666 round 2: the server skips the conversion; both CLIs re-send the key as a string,
+    do not count it as skipped, and still archive."""
+    py_server, js_server = servers(), servers()
+    for s in (py_server, js_server):
+        s.add_job(PROJECT_ID, "de")
+        s.set_translation(PROJECT_ID, "theme.SearchPage.documentsFound.plurals", "de", "x")
+        s.set_translation(PROJECT_ID, "old.gone", "de", "weg")
+    py_root, js_root = theme_scene(tmp_path, "py"), theme_scene(tmp_path, "js")
+    recorder.raw.clear()
+    py = run_cli("py", ["push", "--archive-missing"], env_for(py_server, py_root))
+    py_bodies = list(recorder.raw)
+    recorder.raw.clear()
+    js = run_cli("js", ["push", "--archive-missing"], env_for(js_server, js_root))
+
+    same_result(py, js, [py_root, py_server], [js_root, js_server])
+    assert py.code == 0, py
+    assert py_bodies == recorder.raw
+    assert "skipped=0" in py.out and "archived=1" in py.out
+    assert "stay single strings" in py.err

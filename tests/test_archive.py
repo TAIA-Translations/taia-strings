@@ -210,7 +210,7 @@ def test_theme_keys_left_out_of_push_count_as_missing_and_say_so(
     )
     _seed_server(fake_taia, ["theme.CodeBlock.copy", "theme.Other.x", "old.one"])
 
-    result = run_cli(["push"], base_env)
+    result = run_cli(["push", "--theme", "skip"], base_env)
 
     assert "3 keys in Taia are no longer in your files." in result.stdout
     assert "2 of them are theme.* keys this push leaves out" in result.stdout
@@ -238,7 +238,7 @@ def test_archive_missing_archives_theme_keys_a_default_push_leaves_out(
     _write(_en(repo_dir), {**en, "theme.CodeBlock.copy": {"message": "Copy"}})
     _seed_server(fake_taia, ["theme.CodeBlock.copy"])
 
-    result = run_cli(["push", "--archive-missing"], base_env)
+    result = run_cli(["push", "--theme", "skip", "--archive-missing"], base_env)
 
     assert "archived=1" in result.stdout
     assert fake_taia.is_archived(PROJECT_ID, "theme.CodeBlock.copy")

@@ -337,7 +337,7 @@ function themeProject(repo, fake) {
 test('the blocked error mentions --include-theme when theme keys are missing', async (t) => {
   const { repo, fake, run } = await scene(t);
   themeProject(repo, fake);
-  const result = await run(['push', '--archive-missing']);
+  const result = await run(['push', '--theme', 'skip', '--archive-missing']);
   assert.equal(result.exitCode, 2);
   assert.ok(result.stderr.includes('25 of them are theme.* keys this push leaves out'));
   assert.ok(result.stderr.includes('--include-theme'));
@@ -346,7 +346,7 @@ test('the blocked error mentions --include-theme when theme keys are missing', a
 test('the blocked dry run mentions --include-theme', async (t) => {
   const { repo, fake, run } = await scene(t);
   themeProject(repo, fake);
-  const result = await run(['push', '--dry-run', '--archive-missing']);
+  const result = await run(['push', '--theme', 'skip', '--dry-run', '--archive-missing']);
   assert.ok(result.stdout.includes('Would refuse to archive 25'));
   assert.ok(result.stdout.includes('25 of them are theme.* keys this push leaves out'));
 });

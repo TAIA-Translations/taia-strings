@@ -16,6 +16,7 @@ from .api import DEFAULT_BASE_URL
 from .errors import ConfigError
 
 TOML_FILENAME = "taia-strings.toml"
+THEME_MODES = ("skip", "missing", "all")
 
 
 @dataclass(frozen=True)
@@ -27,8 +28,9 @@ class Config:
     source_locale: str
     locales: tuple[str, ...]
     locale_map: dict[str, str] = field(default_factory=dict)
-    # Docusaurus' own `theme.*` labels: skipped on push and pull unless set (#406).
-    include_theme: bool = False
+    # Docusaurus' own `theme.*` labels (#406, #666): "skip", "missing" (only where Docusaurus
+    # leaves a locale untranslated) or "all".
+    theme: str = "missing"
     # `xcstrings` only: strings Xcode marks stale are skipped on push and pull unless set.
     include_stale: bool = False
     # `push` archives keys that left the local files (never deletes them).
@@ -47,6 +49,54 @@ def _load_toml(cwd: Path) -> dict[str, Any]:
         return {}
     with toml_path.open("rb") as f:
         return tomllib.load(f)
+
+
+def _check_theme(value: Any, where: str) -> str:
+    if not isinstance(value, str) or value not in THEME_MODES:
+        raise ConfigError(
+            f"{where} must be one of {', '.join(repr(m) for m in THEME_MODES)}, got {value!r}"
+        )
+    return value
+
+
+def _resolve_theme(args: Any, toml_data: dict[str, Any]) -> str:
+    """`--theme` / `theme` (#666), with `include_theme` kept as the old spelling.
+
+    `include_theme = true` / `--include-theme` mean "all"; `include_theme = false` set
+    explicitly means "skip". A flag beats the TOML file. Saying both spellings at once
+    in a way that disagrees is an error, not a guess.
+    """
+    flag_theme = getattr(args, "theme", None)
+    flag_include = getattr(args, "include_theme", None)
+    if flag_theme is not None:
+        flag_theme = _check_theme(flag_theme, "--theme")
+    if flag_include:
+        if flag_theme is not None and flag_theme != "all":
+            raise ConfigError(
+                f"--theme {flag_theme} conflicts with --include-theme (which means --theme all)"
+            )
+        return "all"
+    if flag_theme is not None:
+        return flag_theme
+
+    toml_theme = toml_data.get("theme")
+    if toml_theme is not None:
+        toml_theme = _check_theme(toml_theme, f"theme in {TOML_FILENAME}")
+    toml_include = toml_data.get("include_theme")
+    if toml_include is not None and not isinstance(toml_include, bool):
+        raise ConfigError(
+            f"include_theme in {TOML_FILENAME} must be true or false, got {toml_include!r}"
+        )
+    if toml_include is None:
+        return toml_theme or "missing"
+    implied = "all" if toml_include else "skip"
+    if toml_theme is not None and toml_theme != implied:
+        raise ConfigError(
+            f"{TOML_FILENAME}: theme = {toml_theme!r} conflicts with "
+            f"include_theme = {'true' if toml_include else 'false'}; "
+            f"drop include_theme and keep theme"
+        )
+    return implied
 
 
 def resolve_config(args: Any, env: dict[str, str]) -> Config:
@@ -102,13 +152,7 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
 
     locale_map = dict(toml_data.get("locale_map") or {})
 
-    toml_include_theme = toml_data.get("include_theme", False)
-    if not isinstance(toml_include_theme, bool):
-        raise ConfigError(
-            f"include_theme in {TOML_FILENAME} must be true or false, "
-            f"got {toml_include_theme!r}"
-        )
-    include_theme = bool(getattr(args, "include_theme", None)) or toml_include_theme
+    theme = _resolve_theme(args, toml_data)
 
     toml_archive_missing = toml_data.get("archive_missing", False)
     if not isinstance(toml_archive_missing, bool):
@@ -142,7 +186,7 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         source_locale=source_locale,
         locales=locales,
         locale_map=locale_map,
-        include_theme=include_theme,
+        theme=theme,
         include_stale=bool(getattr(args, "include_stale", None)),
         archive_missing=archive_missing,
         format=format_,

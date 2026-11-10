@@ -20,7 +20,7 @@ export const TOML_FILENAME = 'taia-strings.toml';
  * @property {string} sourceLocale
  * @property {string[]} locales
  * @property {Map<string, string>} localeMap
- * @property {boolean} includeTheme
+ * @property {'skip' | 'missing' | 'all'} theme
  * @property {boolean} includeStale
  * @property {boolean} archiveMissing
  * @property {string} format
@@ -42,6 +42,48 @@ function loadToml() {
  * @param {Record<string, string | undefined>} env
  * @returns {Config}
  */
+const THEME_MODES = ['skip', 'missing', 'all'];
+
+function checkTheme(value, where) {
+  if (typeof value !== 'string' || !THEME_MODES.includes(value)) {
+    throw new ConfigError(`${where} must be one of ${THEME_MODES.map(pyRepr).join(', ')}, got ${pyRepr(value)}`);
+  }
+  return value;
+}
+
+/**
+ * `--theme` / `theme` (#666), with `include_theme` kept as the old spelling: true means "all",
+ * an explicit false means "skip". A flag beats the TOML file; a disagreement is an error.
+ */
+function resolveTheme(args, toml) {
+  let flagTheme = args.theme ?? null;
+  if (flagTheme !== null) flagTheme = checkTheme(flagTheme, '--theme');
+  if (args.includeTheme) {
+    if (flagTheme !== null && flagTheme !== 'all') {
+      throw new ConfigError(`--theme ${flagTheme} conflicts with --include-theme (which means --theme all)`);
+    }
+    return 'all';
+  }
+  if (flagTheme !== null) return flagTheme;
+
+  const tomlTheme = toml.has('theme') ? checkTheme(toml.get('theme'), `theme in ${TOML_FILENAME}`) : null;
+  const tomlInclude = toml.has('include_theme') ? toml.get('include_theme') : null;
+  if (tomlInclude !== null && typeof tomlInclude !== 'boolean') {
+    throw new ConfigError(
+      `include_theme in ${TOML_FILENAME} must be true or false, got ${pyRepr(tomlInclude)}`,
+    );
+  }
+  if (tomlInclude === null) return tomlTheme ?? 'missing';
+  const implied = tomlInclude ? 'all' : 'skip';
+  if (tomlTheme !== null && tomlTheme !== implied) {
+    throw new ConfigError(
+      `${TOML_FILENAME}: theme = ${pyRepr(tomlTheme)} conflicts with ` +
+        `include_theme = ${tomlInclude ? 'true' : 'false'}; drop include_theme and keep theme`,
+    );
+  }
+  return implied;
+}
+
 export function resolveConfig(args, env) {
   const toml = loadToml();
 
@@ -77,13 +119,7 @@ export function resolveConfig(args, env) {
   }
   const localeMap = new Map(tomlMap ?? []);
 
-  const tomlIncludeTheme = toml.has('include_theme') ? toml.get('include_theme') : false;
-  if (typeof tomlIncludeTheme !== 'boolean') {
-    throw new ConfigError(
-      `include_theme in ${TOML_FILENAME} must be true or false, got ${pyRepr(tomlIncludeTheme)}`,
-    );
-  }
-  const includeTheme = Boolean(args.includeTheme) || tomlIncludeTheme;
+  const theme = resolveTheme(args, toml);
 
   const tomlArchive = toml.has('archive_missing') ? toml.get('archive_missing') : false;
   if (typeof tomlArchive !== 'boolean') {
@@ -116,7 +152,7 @@ export function resolveConfig(args, env) {
     sourceLocale,
     locales,
     localeMap,
-    includeTheme,
+    theme,
     includeStale: Boolean(args.includeStale),
     archiveMissing,
     format,

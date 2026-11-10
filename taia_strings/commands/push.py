@@ -19,6 +19,7 @@ from ..config import Config
 from ..errors import ApiError, ArchiveBlockedError, ConfigError, SkippedError
 from ..formats import Format
 from ..formats.code_json import SourceEntry
+from ..state import StateStore
 
 MAX_CHUNK_SIZE = 1000
 # `push` lists this many missing keys and counts the rest; thousands of lines
@@ -79,10 +80,28 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             f"Source locale file not found: {source_path} "
             f"(checked --source-locale '{source_locale}' under --dir '{config.dir}')"
         )
-    scan = fmt.scan_source(config.dir, source_locale, include_theme=config.include_theme)
+    if fmt.theme_aware:
+        state = StateStore(config.dir)
+        scan = fmt.scan_source(
+            config.dir,
+            source_locale,
+            theme=config.theme,
+            targets=config.locales,
+            written=lambda loc: state.get_theme_written(config.project_id, loc),
+        )
+    else:
+        scan = fmt.scan_source(config.dir, source_locale, include_theme=config.theme == "all")
     entries = scan.entries
-    if scan.skipped_theme:
-        # stderr, so `--json` output stays one object on stdout.
+    if config.theme == "missing" and fmt.theme_aware:
+        if scan.sent_theme or scan.skipped_theme:
+            # stderr, so `--json` output stays one object on stdout.
+            print(
+                f"note: theme.* keys: sent {scan.sent_theme} that Docusaurus leaves "
+                f"untranslated in at least one language, left out {len(scan.skipped_theme)} "
+                f"it already translates. (set theme = \"skip\" in taia-strings.toml to send none)",
+                file=sys.stderr,
+            )
+    elif scan.skipped_theme:
         print(
             f"note: left out {len(scan.skipped_theme)} theme.* key(s): Docusaurus "
             f"translates those itself. Pass --include-theme (or set include_theme = "
@@ -149,6 +168,9 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     updated = 0
     skipped: list[dict[str, Any]] = []
     translation_version: int | None = None
+    # Only Docusaurus' pipe-joined plurals can go back as the plain strings they were.
+    plural_keys = {e.key for e in entries if e.forms} if fmt.theme_aware else set()
+    resent_plain: list[str] = []
     for i, chunk in enumerate(chunks, start=1):
         payload = [_entry_to_segment(e) for e in chunk]
         try:
@@ -169,8 +191,49 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             raise
         created += resp.get("created", 0)
         updated += resp.get("updated", 0)
-        skipped.extend(resp.get("skipped", []))
+        # A key Taia holds as a single string cannot become a plural: the server skips it
+        # per item. Send those as the plain strings they always were (the pre-plural
+        # behaviour) in a follow-up request, and do not count them as skipped.
+        rejected = [
+            item for item in resp.get("skipped", [])
+            if item.get("key") in plural_keys and "this key is singular" in str(item.get("reason"))
+        ]
+        skipped.extend(i for i in resp.get("skipped", []) if not any(i is r for r in rejected))
         translation_version = resp.get("translation_version", translation_version)
+        if rejected:
+            names = list(dict.fromkeys(item["key"] for item in rejected))
+            plain = [
+                e._replace(source_text="|".join(e.forms.values()), forms=None)
+                for e in chunk if e.key in names and e.forms
+            ]
+            try:
+                again = client.push_batch(
+                    config.project_id, [_entry_to_segment(e) for e in plain]
+                )
+            except ApiError:
+                print(
+                    f"push failed re-sending {len(plain)} plural key(s) as plain strings",
+                    file=sys.stderr,
+                )
+                _report(created, updated, skipped, translation_version, as_json=args.json)
+                raise
+            created += again.get("created", 0)
+            updated += again.get("updated", 0)
+            skipped.extend(again.get("skipped", []))
+            translation_version = again.get("translation_version", translation_version)
+            resent_plain.extend(n for n in names if n not in resent_plain)
+
+    if resent_plain:
+        shown = ", ".join(repr(k) for k in resent_plain[:MISSING_KEYS_SHOWN])
+        more = len(resent_plain) - MISSING_KEYS_SHOWN
+        print(
+            f"note: {len(resent_plain)} key(s) are plurals in your files but single strings in "
+            f"Taia, which cannot convert them: {shown}"
+            + (f" and {more} more" if more > 0 else "")
+            + ". They were sent as plain strings and stay single strings; to translate them "
+            "form by form, push them under a new key.",
+            file=sys.stderr,
+        )
 
     # The upload ran to the end without an API failure. Only a *clean* upload
     # is a complete picture of the source: if the server skipped entries, this

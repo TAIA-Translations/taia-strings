@@ -142,7 +142,7 @@ test('theme keys a push leaves out count as missing and say so', async (t) => {
   const { repo, fake, run } = await scene(t);
   writeJson(en(repo), { ...readJson(en(repo)), 'theme.CodeBlock.copy': { message: 'Copy' }, 'theme.Other.x': { message: 'X' } });
   seedServer(fake, ['theme.CodeBlock.copy', 'theme.Other.x', 'old.one']);
-  const result = await run(['push']);
+  const result = await run(['push', '--theme', 'skip']);
   assert.ok(result.stdout.includes('3 keys in Taia are no longer in your files.'));
   assert.ok(result.stdout.includes('2 of them are theme.* keys this push leaves out'));
   assert.ok(result.stdout.includes('--include-theme'));
@@ -162,7 +162,7 @@ test('--archive-missing archives theme keys a default push leaves out', async (t
   const { repo, fake, run } = await scene(t);
   writeJson(en(repo), { ...readJson(en(repo)), 'theme.CodeBlock.copy': { message: 'Copy' } });
   seedServer(fake, ['theme.CodeBlock.copy']);
-  const result = await run(['push', '--archive-missing']);
+  const result = await run(['push', '--theme', 'skip', '--archive-missing']);
   assert.ok(result.stdout.includes('archived=1'));
   assert.ok(fake.isArchived(PROJECT_ID, 'theme.CodeBlock.copy'));
 });

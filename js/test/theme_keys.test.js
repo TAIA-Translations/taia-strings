@@ -1,4 +1,4 @@
-// #406: Docusaurus' own theme.* labels are skipped by default, on push and on pull
+// #406, #666: Docusaurus' own theme.* labels, on push and on pull (`--theme skip` is the #406 behaviour)
 // (port of tests/test_theme_keys.py).
 
 import path from 'node:path';
@@ -22,10 +22,10 @@ async function themedScene(t) {
 
 const pushedKeys = (fake) => new Set(fake.requestLog.filter(([m]) => m === 'POST').flatMap(([, , b]) => b.get('segments').map((s) => s.get('key'))));
 
-test('push skips theme keys by default and says so', async (t) => {
+test('push --theme skip skips theme keys and says so', async (t) => {
   const { fake, run } = await themedScene(t);
   fake.addJob(PROJECT_ID, 'de');
-  const result = await run(['push']);
+  const result = await run(['push', '--theme', 'skip']);
   assert.equal(result.exitCode, 0, result.stderr);
   const keys = pushedKeys(fake);
   assert.ok(keys.has('homepage.title'));
@@ -47,7 +47,7 @@ test('include_theme comes from the TOML', async (t) => {
   const { fake, run } = await themedScene(t);
   fake.addJob(PROJECT_ID, 'de');
   const cwd = cwdWithToml(t, null);
-  await run(['push'], {}, { cwd });
+  await run(['push', '--theme', 'skip'], {}, { cwd });
   assert.ok(!pushedKeys(fake).has('theme.CodeBlock.copy'));
   const withToml = cwdWithToml(t, 'include_theme = true\n');
   const result = await run(['push'], {}, { cwd: withToml });
@@ -66,7 +66,7 @@ test('a file with only theme keys explains itself', async (t) => {
   const { repo, fake, run } = await scene(t);
   writeJson(en(repo), THEME_EN);
   fake.addJob(PROJECT_ID, 'de');
-  const result = await run(['push']);
+  const result = await run(['push', '--theme', 'skip']);
   assert.equal(result.exitCode, 1);
   assert.ok(result.stderr.includes('no translatable entries') && result.stderr.includes('--include-theme'));
 });
@@ -98,7 +98,7 @@ test('pull --dry-run does not count skipped theme keys', async (t) => {
   const { fake, run } = await themedScene(t);
   fake.addJob(PROJECT_ID, 'de');
   fake.setTranslation(PROJECT_ID, 'theme.CodeBlock.copy', 'de', 'Kopieren');
-  const result = await run(['pull', '--locale', 'de', '--dry-run', '--json']);
+  const result = await run(['pull', '--locale', 'de', '--theme', 'skip', '--dry-run', '--json']);
   assert.equal(result.json().de.written, 0);
 });
 
@@ -106,7 +106,7 @@ test('the pull text report shows skipped_theme', async (t) => {
   const { fake, run } = await themedScene(t);
   fake.addJob(PROJECT_ID, 'de');
   fake.setTranslation(PROJECT_ID, 'theme.CodeBlock.copy', 'de', 'Kopieren');
-  const result = await run(['pull', '--locale', 'de']);
+  const result = await run(['pull', '--locale', 'de', '--theme', 'skip']);
   assert.ok(result.stdout.includes('de: written=0 reported_removed=0 not_ready=0 skipped_theme=1\n'));
 });
 
