@@ -11,6 +11,7 @@ from __future__ import annotations
 import json as jsonlib
 import sys
 from argparse import Namespace
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -74,12 +75,21 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     # created=0 updated=0 skipped=0, and exit 0 -- the exact CI failure the
     # exit-code contract exists to prevent.
     source_path = fmt.path_for_locale(config.dir, source_locale)
+    if fmt.pages is not None:
+        # Said before "not found": a docs folder whose only pages were left out must say why.
+        fmt.pages.pages(config.dir)
+        fmt.pages.warn_unusable()
     if not fmt.has_source(config.dir, source_locale):
         raise ConfigError(
             f"Source locale file not found: {source_path} "
             f"(checked --source-locale '{source_locale}' under --dir '{config.dir}')"
         )
-    scan = fmt.scan_source(config.dir, source_locale, include_theme=config.include_theme)
+    client = TaiaClient(config.base_url, config.api_key)
+    if fmt.pages is not None:
+        # Pages are cut into strings by Taia (read-only), so even a dry run asks it.
+        scan = fmt.pages.scan(client, config.project_id, config.dir)
+    else:
+        scan = fmt.scan_source(config.dir, source_locale, include_theme=config.include_theme)
     entries = scan.entries
     if scan.skipped_theme:
         # stderr, so `--json` output stays one object on stdout.
@@ -103,7 +113,6 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     chunk_size = min(args.chunk_size, MAX_CHUNK_SIZE)
     chunks = _chunks(entries, chunk_size)
 
-    client = TaiaClient(config.base_url, config.api_key)
     local_keys = {e.key for e in entries}
     keep_keys = set(scan.skipped_keys)
     left_out_theme = set(scan.skipped_theme)
@@ -118,7 +127,8 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         supported = True
         if config.archive_missing:
             found_dry = _find_missing(
-                client, config.project_id, local_keys, keep=keep_keys, pushed=False
+                client, config.project_id, local_keys, keep=keep_keys, pushed=False,
+                owns=fmt.owns_key,
             )
             supported = found_dry is not None
         missing, active = found_dry or ([], 0)
@@ -143,7 +153,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     active_before: int | None = None
     if config.archive_missing and not args.force_archive:
         # Only the cap needs the size, and --force-archive skips the cap.
-        active_before = _active_before_push(client, config.project_id)
+        active_before = _active_before_push(client, config.project_id, fmt.owns_key)
 
     created = 0
     updated = 0
@@ -184,7 +194,9 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         )
     else:
         try:
-            found = _find_missing(client, config.project_id, local_keys, keep=keep_keys)
+            found = _find_missing(
+                client, config.project_id, local_keys, keep=keep_keys, owns=fmt.owns_key
+            )
         except _UntrustedListing as e:
             found = None
             archive.checked = False
@@ -332,7 +344,9 @@ def _remote_keys(resp: Any) -> set[str]:
     }
 
 
-def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
+def _active_before_push(
+    client: TaiaClient, project_id: str, owns: Callable[[str], bool] = lambda key: True
+) -> int | None:
     """Active keys in Taia before this push added anything; None when unknown.
 
     The archive cap needs this number: after the upload every local key is
@@ -340,7 +354,10 @@ def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
     a bigger site) would look half-healthy and slip under the cap.
     """
     try:
-        return len(_remote_keys(client.list_keys(project_id, state="active")))
+        # Only this format's keys: a site's pages must not let its interface strings make
+        # a mass archive of pages look small, nor the other way round.
+        remote = _remote_keys(client.list_keys(project_id, state="active"))
+        return sum(1 for k in remote if owns(k))
     except ApiError as e:
         # A server without /keys is reported by the listing after the upload. A
         # failing read is not: without this number the cap cannot tell a
@@ -363,6 +380,7 @@ def _find_missing(
     *,
     keep: set[str] = frozenset(),
     pushed: bool = True,
+    owns: Callable[[str], bool] = lambda key: True,
 ) -> tuple[list[str], int] | None:
     """Active keys in Taia that `local_keys` (what push just computed) lacks.
 
@@ -374,6 +392,10 @@ def _find_missing(
     are never candidates, and are not expected in the listing.
 
     `pushed=False` (dry run) skips the sanity check that those keys are active.
+
+    `owns` says which of Taia's keys this format answers for. A project can hold a site's
+    interface strings and its pages side by side; a push of either must never archive the
+    other's keys as "gone from your files".
 
     None means the server predates key archiving (404 on `/keys`). Any other
     API failure propagates. The comparison runs against the exact key set push
@@ -398,7 +420,8 @@ def _find_missing(
         # same key shape as push, or is truncated, or is another project's:
         # "everything else is missing" would then be wrong, so say nothing.
         raise _UntrustedListing(len(absent))
-    return sorted(remote - local_keys - keep), len(remote)
+    missing = sorted(k for k in remote - local_keys - keep if owns(k))
+    return missing, sum(1 for k in remote if owns(k))
 
 
 def _archive(

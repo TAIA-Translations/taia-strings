@@ -21,6 +21,8 @@ export const DEFAULT_TIMEOUT = 60.0;
 // `translate` runs the MT engine inside one request; api.taia.io sits behind nginx
 // with a 300s read timeout, so 290s is the most a request can usefully wait.
 export const TRANSLATE_TIMEOUT = 290.0;
+// A page is converted (and on pull also rebuilt) by the Filters service inside the request.
+export const PAGE_TIMEOUT = 180.0;
 
 // What Python's urllib would put in URLError.reason for the connection failures
 // that matter, so the two CLIs print the same line.
@@ -260,6 +262,16 @@ export class TaiaClient {
     if (status !== null) params.push(['status', status]);
     if (sinceVersion !== null) params.push(['since_version', String(sinceVersion)]);
     return this._request('GET', `/api/v1/strings/${projectId}/export?${urlencode(params)}`);
+  }
+
+  /** POST `.../pages/strings`: the strings Taia cuts one Markdown page into (#683). */
+  pageStrings(projectId, body) {
+    return this._request('POST', `/api/v1/strings/${projectId}/pages/strings`, body, PAGE_TIMEOUT);
+  }
+
+  /** POST `.../pages/build`: the page in one language, or which strings it still lacks. */
+  pageBuild(projectId, body) {
+    return this._request('POST', `/api/v1/strings/${projectId}/pages/build`, body, PAGE_TIMEOUT);
   }
 
   /**

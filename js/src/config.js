@@ -26,6 +26,9 @@ export const TOML_FILENAME = 'taia-strings.toml';
  * @property {string} format
  * @property {string | null} path
  * @property {string | null} sourcePath
+ * @property {string | null} pagesOutput markdown-pages only
+ * @property {string[] | null} frontmatterKeys markdown-pages only
+ * @property {boolean} completeLocalesOnly markdown-pages only
  */
 
 /** The TOML file lives in the working directory, not in `--dir`. */
@@ -116,6 +119,27 @@ export function resolveConfig(args, env) {
     throw new ConfigError(`source_path in ${TOML_FILENAME} must be a string, got ${pyRepr(sourcePath)}`);
   }
 
+  const pagesOutput = toml.has('pages_output') ? toml.get('pages_output') : null;
+  if (pagesOutput !== null && typeof pagesOutput !== 'string') {
+    throw new ConfigError(`pages_output in ${TOML_FILENAME} must be a string, got ${pyRepr(pagesOutput)}`);
+  }
+  const frontmatterKeys = toml.has('frontmatter_keys') ? toml.get('frontmatter_keys') : null;
+  if (
+    frontmatterKeys !== null &&
+    !(Array.isArray(frontmatterKeys) && frontmatterKeys.every((k) => typeof k === 'string'))
+  ) {
+    throw new ConfigError(
+      `frontmatter_keys in ${TOML_FILENAME} must be a list of key names, got ${pyRepr(frontmatterKeys)}`,
+    );
+  }
+  const tomlComplete = toml.has('complete_locales_only') ? toml.get('complete_locales_only') : false;
+  if (typeof tomlComplete !== 'boolean') {
+    throw new ConfigError(
+      `complete_locales_only in ${TOML_FILENAME} must be true or false, got ${pyRepr(tomlComplete)}`,
+    );
+  }
+  const completeLocalesOnly = Boolean(args.completeLocalesOnly) || tomlComplete;
+
   return {
     apiKey,
     projectId,
@@ -130,5 +154,8 @@ export function resolveConfig(args, env) {
     format,
     path,
     sourcePath,
+    pagesOutput,
+    frontmatterKeys: frontmatterKeys === null ? null : [...frontmatterKeys],
+    completeLocalesOnly,
   };
 }

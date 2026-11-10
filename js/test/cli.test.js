@@ -142,5 +142,5 @@ test('an unknown format is a ConfigError', async (t) => {
   assert.equal(r.exitCode, 1);
   assert.equal(r.stderr, `error: Source locale file not found: ${repo}/Localizable.xcstrings (checked --source-locale 'en' under --dir '${repo}')\n`);
   const unknown = await run(['push', '--format', 'yaml']);
-  assert.equal(unknown.stderr, "error: Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings\n");
+  assert.equal(unknown.stderr, "error: Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings, markdown-pages\n");
 });
