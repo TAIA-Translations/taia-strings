@@ -101,13 +101,24 @@ export async function run(args, config, fmt) {
   // silently push nothing: zero HTTP requests and exit 0 is the exact CI failure the
   // exit-code contract exists to prevent.
   const sourcePath = fmt.pathForLocale(config.dir, sourceLocale);
+  if (fmt.pages) {
+    // The layout first: `path = "."` must not walk the whole --dir (node_modules) first.
+    fmt.pages.checkLayout(config.dir);
+    // Said before "not found": a docs folder whose only pages were left out must say why.
+    fmt.pages.pages(config.dir);
+    fmt.pages.warnUnusable();
+  }
   if (!fmt.hasSource(config.dir, sourceLocale)) {
     throw new ConfigError(
       `Source locale file not found: ${sourcePath} ` +
         `(checked --source-locale '${sourceLocale}' under --dir '${config.dir}')`,
     );
   }
-  const scan = fmt.scanSource(config.dir, sourceLocale, config.includeTheme);
+  const client = new TaiaClient(config.baseUrl, config.apiKey);
+  // Pages are cut into strings by Taia (read-only), so even a dry run asks it.
+  const scan = fmt.pages
+    ? await fmt.pages.scan(client, config.projectId, config.dir)
+    : fmt.scanSource(config.dir, sourceLocale, config.includeTheme);
   const entries = scan.entries;
   if (scan.skippedTheme.length) {
     // stderr, so `--json` output stays one object on stdout.
@@ -128,7 +139,6 @@ export async function run(args, config, fmt) {
   const chunkSize = Math.min(args.chunkSize, MAX_CHUNK_SIZE);
   const chunked = chunks(entries, chunkSize);
 
-  const client = new TaiaClient(config.baseUrl, config.apiKey);
   const localKeys = new Set(entries.map((e) => e.key));
   // Keys the format left out on purpose (xcstrings: stale) but which are still in the files.
   const keepKeys = new Set(scan.skippedKeys ?? []);
@@ -140,7 +150,7 @@ export async function run(args, config, fmt) {
     let foundDry = [[], 0];
     let supported = true;
     if (config.archiveMissing) {
-      foundDry = await findMissing(client, config.projectId, localKeys, false, keepKeys);
+      foundDry = await findMissing(client, config.projectId, localKeys, false, keepKeys, fmt.ownsKey);
       supported = foundDry !== null;
     }
     const [missing, active] = foundDry ?? [[], 0];
@@ -158,7 +168,7 @@ export async function run(args, config, fmt) {
   let activeBefore = null;
   if (config.archiveMissing && !args.forceArchive) {
     // Only the cap needs the size, and --force-archive skips the cap.
-    activeBefore = await activeBeforePush(client, config.projectId);
+    activeBefore = await activeBeforePush(client, config.projectId, fmt.ownsKey);
   }
 
   let created = 0;
@@ -200,7 +210,7 @@ export async function run(args, config, fmt) {
   } else {
     let found;
     try {
-      found = await findMissing(client, config.projectId, localKeys, true, keepKeys);
+      found = await findMissing(client, config.projectId, localKeys, true, keepKeys, fmt.ownsKey);
     } catch (e) {
       if (e instanceof UntrustedListing) {
         found = null;
@@ -318,9 +328,10 @@ function remoteKeys(resp) {
  * Active keys in Taia before this push added anything; null when unknown. The archive
  * cap needs this number: after the upload every local key is active too.
  */
-async function activeBeforePush(client, projectId) {
+async function activeBeforePush(client, projectId, owns = () => true) {
   try {
-    return remoteKeys(await client.listKeys(projectId, 'active')).size;
+    // Only this format's keys (see findMissing).
+    return [...remoteKeys(await client.listKeys(projectId, 'active'))].filter((k) => owns(k)).length;
   } catch (e) {
     if (!(e instanceof ApiError)) throw e;
     // A server without /keys is reported by the listing after the upload. A failing
@@ -338,12 +349,14 @@ async function activeBeforePush(client, projectId) {
 /**
  * Active keys in Taia that `localKeys` lacks: [missing keys, number of active keys].
  * `keep` are keys push left out on purpose (stale) but which are still in the files: never
- * candidates. null means the server predates key archiving (404 on `/keys`). Any other API
+ * candidates. `owns` says which of Taia's keys this format answers for: a push of a site's
+ * interface strings never archives its pages' keys, and the other way round. null means the
+ * server predates key archiving (404 on `/keys`). Any other API
  * failure propagates.
  *
  * @returns {Promise<[string[], number] | null>}
  */
-async function findMissing(client, projectId, localKeys, pushed = true, keep = new Set()) {
+async function findMissing(client, projectId, localKeys, pushed = true, keep = new Set(), owns = () => true) {
   let resp;
   try {
     resp = await client.listKeys(projectId, 'active');
@@ -365,7 +378,10 @@ async function findMissing(client, projectId, localKeys, pushed = true, keep = n
     // push, or is truncated, or is another project's.
     throw new UntrustedListing(absent.length);
   }
-  return [sortedCp([...remote].filter((k) => !localKeys.has(k) && !keep.has(k))), remote.size];
+  return [
+    sortedCp([...remote].filter((k) => !localKeys.has(k) && !keep.has(k) && owns(k))),
+    [...remote].filter((k) => owns(k)).length,
+  ];
 }
 
 /** A count from the server; anything else than an int falls back instead of crashing. */

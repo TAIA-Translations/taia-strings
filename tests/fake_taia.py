@@ -19,7 +19,9 @@ through the CLI's own `push`.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -115,6 +117,8 @@ class FakeTaiaState:
         # Entries to answer with verbatim as `languages` (malformed ones included); wins over
         # `summary_counts`.
         self.summary_raw_languages: list | None = None
+        # Every pages/strings and pages/build call, in order: (route, body).
+        self.page_calls: list[tuple[str, dict]] = []
 
     def _project(self, project_id: str) -> Project:
         return self.projects.setdefault(project_id, Project())
@@ -514,6 +518,65 @@ class FakeTaiaState:
                 "translation_version": project.version,
             }
 
+    # -- markdown pages (#683) ---------------------------------------------
+    #
+    # A stand-in for the server's Filters-based cutting, close enough for the CLI: a page is
+    # its paragraphs (blocks between blank lines, a leading frontmatter block skipped), keyed
+    # `<path>#<sha1[:12]>` with `~n` for a repeat, as the server does.
+
+    @staticmethod
+    def page_paragraphs(path: str, content: str) -> list[tuple[str, str]]:
+        body = re.sub(r"\A---\n.*?\n---\n", "", content, flags=re.S)
+        out, seen = [], {}
+        for block in re.split(r"\n\s*\n", body):
+            text = " ".join(block.split())
+            if not text:
+                continue
+            d = hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+            seen[d] = seen.get(d, 0) + 1
+            out.append((f"{path}#{d}" + (f"~{seen[d]}" if seen[d] > 1 else ""), text))
+        return out
+
+    def handle_page_strings(self, project_id: str, body: dict) -> tuple[int, dict]:
+        self.page_calls.append(("strings", body))
+        path, content = body.get("path"), body.get("content")
+        if not isinstance(path, str) or not isinstance(content, str):
+            return 400, {"error": "path and content are required", "code": "bad_body"}
+        if not path.lower().endswith((".md", ".markdown")) or "#" in path or "~" in path:
+            return 400, {"error": "Only Markdown pages", "code": "unsupported_page"}
+        strings = [{"key": k, "text": t, "context": f"Page {path}"}
+                   for k, t in self.page_paragraphs(path, content)]
+        return 200, {"path": path, "namespace": path, "strings": strings,
+                     "words": sum(len(s["text"].split()) for s in strings)}
+
+    def handle_page_build(self, project_id: str, body: dict) -> tuple[int, dict]:
+        self.page_calls.append(("build", body))
+        path, content, language = body.get("path"), body.get("content"), body.get("language")
+        if not isinstance(path, str) or not isinstance(content, str):
+            return 400, {"error": "path and content are required", "code": "bad_body"}
+        with self.lock:
+            project = self._project(project_id)
+            if language not in project.jobs:
+                return 404, {"error": f"No job for target language {language}",
+                             "code": "no_such_language"}
+            paragraphs = self.page_paragraphs(path, content)
+            missing, parts = [], []
+            for key, _text in paragraphs:
+                seg = project.segments.get(key)
+                t = seg.translations.get(language) if seg and not seg.archived else None
+                if seg is None or seg.archived:
+                    missing.append({"key": key, "reason": "not_pushed"})
+                elif t is None or t.status != "approved":
+                    missing.append({"key": key, "reason": "not_approved",
+                                    "status": t.status if t else None})
+                else:
+                    parts.append(t.text)
+        if missing:
+            return 200, {"path": path, "language": language, "complete": False,
+                         "strings": len(paragraphs), "missing": missing}
+        return 200, {"path": path, "language": language, "complete": True,
+                     "strings": len(paragraphs), "content": "\n\n".join(parts) + "\n"}
+
     def handle_summary(self, project_id: str) -> tuple[int, dict]:
         if self.summary_mode == 404:
             return 404, {"error": "not found"}
@@ -714,6 +777,8 @@ class _Handler(BaseHTTPRequestHandler):
             ("translate",): "translate",
             ("keys", "archive"): "archive",
             ("keys", "unarchive"): "unarchive",
+            ("pages", "strings"): "page_strings",
+            ("pages", "build"): "page_build",
         }
         route = routes.get(tuple(tail))
         if route is None:
@@ -738,6 +803,10 @@ class _Handler(BaseHTTPRequestHandler):
             status, payload = state.handle_archive(project_id, body, restore=True)
         elif route == "translate":
             status, payload = state.handle_translate(project_id, body)
+        elif route == "page_strings":
+            status, payload = state.handle_page_strings(project_id, body)
+        elif route == "page_build":
+            status, payload = state.handle_page_build(project_id, body)
         else:
             status, payload = state.handle_push(project_id, body)
         self._send_json(status, payload)

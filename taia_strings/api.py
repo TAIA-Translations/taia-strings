@@ -29,6 +29,8 @@ DEFAULT_TIMEOUT = 60.0
 # read timeout, so 290s is the most a request can usefully wait; `translate`
 # therefore asks for one language per request.
 TRANSLATE_TIMEOUT = 290.0
+# A page is converted (and on pull also rebuilt) by the Filters service inside the request.
+PAGE_TIMEOUT = 180.0
 
 
 class TaiaClient:
@@ -161,6 +163,19 @@ class TaiaClient:
         query = urllib.parse.urlencode(params)
         path = f"/api/v1/strings/{project_id}/export?{query}"
         return self._request("GET", path)
+
+    def page_strings(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST `.../pages/strings`: the strings Taia cuts one Markdown page into (#683).
+
+        Read-only on the server: pushing them is the ordinary `push_batch`.
+        """
+        path = f"/api/v1/strings/{project_id}/pages/strings"
+        return self._request("POST", path, body, timeout=PAGE_TIMEOUT)
+
+    def page_build(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST `.../pages/build`: the page in one language, or which strings it still lacks."""
+        path = f"/api/v1/strings/{project_id}/pages/build"
+        return self._request("POST", path, body, timeout=PAGE_TIMEOUT)
 
     def summary(self, project_id: str) -> dict[str, Any]:
         """GET `.../summary`: per-language counts of strings by review state.

@@ -39,6 +39,12 @@ class Config:
     path: str | None = None
     # `po` only: the source file when it is a POT or otherwise not at `path`.
     source_path: str | None = None
+    # `markdown-pages` only: where translated pages go, with `{locale}`, and which
+    # frontmatter keys are translated (None: the server's defaults).
+    pages_output: str | None = None
+    frontmatter_keys: tuple[str, ...] | None = None
+    # `markdown-pages` only: pull writes a locale's pages only when every page is complete.
+    complete_locales_only: bool = False
 
 
 def _load_toml(cwd: Path) -> dict[str, Any]:
@@ -143,6 +149,27 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
             f"source_path in {TOML_FILENAME} must be a string, got {source_path!r}"
         )
 
+    pages_output = toml_data.get("pages_output")
+    if pages_output is not None and not isinstance(pages_output, str):
+        raise ConfigError(
+            f"pages_output in {TOML_FILENAME} must be a string, got {pages_output!r}"
+        )
+    frontmatter_keys = toml_data.get("frontmatter_keys")
+    if frontmatter_keys is not None and not (
+        isinstance(frontmatter_keys, list) and all(isinstance(k, str) for k in frontmatter_keys)
+    ):
+        raise ConfigError(
+            f"frontmatter_keys in {TOML_FILENAME} must be a list of key names, "
+            f"got {frontmatter_keys!r}"
+        )
+    toml_complete = toml_data.get("complete_locales_only", False)
+    if not isinstance(toml_complete, bool):
+        raise ConfigError(
+            f"complete_locales_only in {TOML_FILENAME} must be true or false, "
+            f"got {toml_complete!r}"
+        )
+    complete_locales_only = bool(getattr(args, "complete_locales_only", None)) or toml_complete
+
     return Config(
         api_key=api_key,
         project_id=project_id,
@@ -157,4 +184,7 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         format=format_,
         path=path,
         source_path=source_path,
+        pages_output=pages_output,
+        frontmatter_keys=tuple(frontmatter_keys) if frontmatter_keys is not None else None,
+        complete_locales_only=complete_locales_only,
     )
