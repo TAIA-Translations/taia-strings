@@ -15,6 +15,7 @@ from argparse import Namespace
 from typing import Any
 
 from ..api import TaiaClient
+from ..approval import approval_note, read_counts
 from ..config import Config
 from ..errors import ApiError, ConfigError
 from ..formats import Format
@@ -81,7 +82,29 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             continue
         reports[locale] = report
 
+    # One summary call for the whole run, a read, so --dry-run and --preview make it
+    # too. Skipped when no locale got as far as a report (nothing worked: the summary
+    # would only add a second complaint). It never changes the exit code or a file.
+    counts: dict[str, Any] = {}
+    if any("error" not in r for r in reports.values()):
+        counts = read_counts(
+            client,
+            config.project_id,
+            list(reports),
+            config.locale_map,
+            as_json=args.json,
+        )
+        for locale, report in reports.items():
+            if "error" not in report:
+                c = counts.get(locale)
+                report["awaiting_approval"] = c["awaiting_approval"] if c else None
+                report["untranslated"] = c["untranslated"] if c else None
+
     _print_reports(reports, as_json=args.json)
+    if not args.json:
+        note = approval_note(counts)
+        if note:
+            print(note)
 
     if had_error:
         raise ApiError(f"{sum(1 for r in reports.values() if 'error' in r)} locale(s) failed")
@@ -262,7 +285,7 @@ def _print_reports(reports: dict[str, dict[str, Any]], *, as_json: bool) -> None
             print(f"{locale}: error: {report['error']}")
             continue
         if report.get("unchanged"):
-            print(f"{locale}: unchanged")
+            print(f"{locale}: unchanged{_counts_suffix(report)}")
             continue
         line = (
             f"{locale}: written={report['written']} "
@@ -270,4 +293,10 @@ def _print_reports(reports: dict[str, dict[str, Any]], *, as_json: bool) -> None
         )
         if report.get("skipped_theme"):
             line += f" skipped_theme={report['skipped_theme']}"
-        print(line)
+        print(line + _counts_suffix(report))
+
+
+def _counts_suffix(report: dict[str, Any]) -> str:
+    if report.get("awaiting_approval") is None or report.get("untranslated") is None:
+        return ""
+    return f" awaiting_approval={report['awaiting_approval']} untranslated={report['untranslated']}"

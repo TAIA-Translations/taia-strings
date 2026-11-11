@@ -312,6 +312,21 @@ def test_a_plural_taia_holds_as_a_single_string_is_resent_plain_and_not_skipped(
     assert "Taia editor" not in result.stderr
 
 
+def test_a_plural_the_server_also_skips_as_a_plain_string_is_not_named_as_sent(
+    env, run_cli, fake_taia
+):
+    # #666 round 3: the re-send is skipped too, so the key was not sent at all.
+    fake_taia.set_translation(PROJECT_ID, KEY_DOCS_FOUND, "de", "x")
+    fake_taia.state.refuse_plain_keys.add(KEY_DOCS_FOUND)
+
+    result = run_cli(["push"], env)
+
+    assert result.exit_code == 3, result.stderr
+    assert "skipped=1" in result.stdout
+    assert f"skipped: {KEY_DOCS_FOUND}" in result.stdout + result.stderr
+    assert "plurals in your files but single strings" not in result.stderr
+
+
 def test_push_skip_and_all_are_what_they_were(env, run_cli, fake_taia):
     result = run_cli(["push", "--theme", "skip"], env)
     assert result.exit_code == 0, result.stderr

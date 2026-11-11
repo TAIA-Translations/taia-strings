@@ -41,6 +41,12 @@ class Config:
     path: str | None = None
     # `po` only: the source file when it is a POT or otherwise not at `path`.
     source_path: str | None = None
+    # `markdown-pages` only: where translated pages go, with `{locale}`, and which
+    # frontmatter keys are translated (None: the server's defaults).
+    pages_output: str | None = None
+    frontmatter_keys: tuple[str, ...] | None = None
+    # `markdown-pages` only: pull writes a locale's pages only when every page is complete.
+    complete_locales_only: bool = False
 
 
 def _load_toml(cwd: Path) -> dict[str, Any]:
@@ -109,11 +115,20 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
     # (which is the repo root holding `i18n/`, a separate concept, per the spec).
     toml_data = _load_toml(Path("."))
 
-    flag_or_env_key = getattr(args, "api_key", None) or env.get("TAIA_API_KEY")
-    api_key = flag_or_env_key or toml_data.get("api_key")
+    # A CI variable often ends in a newline; spaces, tabs and line breaks around the
+    # key are never part of it. Each source is trimmed before they are compared, so a
+    # whitespace-only flag counts as not given.
+    toml_key = toml_data.get("api_key")
+    if toml_key is not None and not isinstance(toml_key, str):
+        raise ConfigError(f"api_key in {TOML_FILENAME} must be a string")
+    flag_key = (getattr(args, "api_key", None) or "").strip(" \t\r\n")
+    env_key = (env.get("TAIA_API_KEY") or "").strip(" \t\r\n")
+    flag_or_env_key = flag_key or env_key
+    toml_key = (toml_key or "").strip(" \t\r\n")
+    api_key = flag_or_env_key or toml_key
     if not api_key:
         raise ConfigError("Missing API key: pass --api-key or set TAIA_API_KEY")
-    if not flag_or_env_key and toml_data.get("api_key"):
+    if not flag_or_env_key and toml_key:
         # Read, but flagged: a key in git is a leak waiting to happen. Only
         # fires when the TOML value is the one actually in use, not just
         # because the file happens to carry one alongside a flag/env override.
@@ -178,6 +193,27 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
             f"source_path in {TOML_FILENAME} must be a string, got {source_path!r}"
         )
 
+    pages_output = toml_data.get("pages_output")
+    if pages_output is not None and not isinstance(pages_output, str):
+        raise ConfigError(
+            f"pages_output in {TOML_FILENAME} must be a string, got {pages_output!r}"
+        )
+    frontmatter_keys = toml_data.get("frontmatter_keys")
+    if frontmatter_keys is not None and not (
+        isinstance(frontmatter_keys, list) and all(isinstance(k, str) for k in frontmatter_keys)
+    ):
+        raise ConfigError(
+            f"frontmatter_keys in {TOML_FILENAME} must be a list of key names, "
+            f"got {frontmatter_keys!r}"
+        )
+    toml_complete = toml_data.get("complete_locales_only", False)
+    if not isinstance(toml_complete, bool):
+        raise ConfigError(
+            f"complete_locales_only in {TOML_FILENAME} must be true or false, "
+            f"got {toml_complete!r}"
+        )
+    complete_locales_only = bool(getattr(args, "complete_locales_only", None)) or toml_complete
+
     return Config(
         api_key=api_key,
         project_id=project_id,
@@ -192,4 +228,7 @@ def resolve_config(args: Any, env: dict[str, str]) -> Config:
         format=format_,
         path=path,
         source_path=source_path,
+        pages_output=pages_output,
+        frontmatter_keys=tuple(frontmatter_keys) if frontmatter_keys is not None else None,
+        complete_locales_only=complete_locales_only,
     )

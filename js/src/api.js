@@ -21,6 +21,8 @@ export const DEFAULT_TIMEOUT = 60.0;
 // `translate` runs the MT engine inside one request; api.taia.io sits behind nginx
 // with a 300s read timeout, so 290s is the most a request can usefully wait.
 export const TRANSLATE_TIMEOUT = 290.0;
+// A page is converted (and on pull also rebuilt) by the Filters service inside the request.
+export const PAGE_TIMEOUT = 180.0;
 
 // What Python's urllib would put in URLError.reason for the connection failures
 // that matter, so the two CLIs print the same line.
@@ -97,7 +99,10 @@ export class TaiaClient {
 
     // Built once, in a try of its own: undici's complaint about a bad header value quotes the
     // value, and the value here is the API key. Never echo it.
+    // Refused up front for the characters Python's http.client refuses, so both CLIs agree
+    // (config resolution has already trimmed the ends).
     try {
+      if (/[\r\n\0]|[^\x00-\xff]/.test(this._apiKey)) throw new Error('bad header');
       new Headers(this._headers());
     } catch {
       throw new ApiError(`${method} ${path} failed: the API key contains characters that cannot be sent in a header`);
@@ -224,6 +229,17 @@ export class TaiaClient {
   }
 
   /**
+   * POST `.../translate`: machine-translate everything still pending. `target_languages` and
+   * `engine` are only sent when set, so the server's own defaults apply otherwise.
+   */
+  translate(projectId, languages = null, engine = null) {
+    const body = {};
+    if (languages && languages.length) body.target_languages = languages;
+    if (engine) body.engine = engine;
+    return this._request('POST', `/api/v1/strings/${projectId}/translate`, body, TRANSLATE_TIMEOUT);
+  }
+
+  /**
    * GET `.../keys?state=active|archived|all`. Throws `ApiError` with status 404 on
    * a server that predates key archiving.
    */
@@ -247,6 +263,24 @@ export class TaiaClient {
     if (sinceVersion !== null) params.push(['since_version', String(sinceVersion)]);
     return this._request('GET', `/api/v1/strings/${projectId}/export?${urlencode(params)}`);
   }
+
+  /** POST `.../pages/strings`: the strings Taia cuts one Markdown page into (#683). */
+  pageStrings(projectId, body) {
+    return this._request('POST', `/api/v1/strings/${projectId}/pages/strings`, body, PAGE_TIMEOUT);
+  }
+
+  /** POST `.../pages/build`: the page in one language, or which strings it still lacks. */
+  pageBuild(projectId, body) {
+    return this._request('POST', `/api/v1/strings/${projectId}/pages/build`, body, PAGE_TIMEOUT);
+  }
+
+  /**
+   * GET `.../summary`: per-language counts of strings by review state. Throws `ApiError`
+   * with status 404 on a server that predates the summary route.
+   */
+  summary(projectId) {
+    return this._request('GET', `/api/v1/strings/${projectId}/summary`);
+  }
 }
 
 /** urllib.parse.urlencode: quote_plus on keys and values. */
@@ -259,6 +293,15 @@ export function urlencode(pairs) {
 }
 
 const PLAN_LIMIT_ERRORS = ['strings_limit', 'languages_limit'];
+
+/** A plan-limit refusal whose sentence is already in the error line. */
+export function isPlanLimit(payload) {
+  if (!(payload instanceof Map) || payload.size === 0) return false;
+  const message = payload.get('message');
+  return (
+    PLAN_LIMIT_ERRORS.includes(payload.get('error')) && typeof message === 'string' && message.trim() !== ''
+  );
+}
 
 /**
  * The server's `error` field (and the whole JSON body) out of an error response.

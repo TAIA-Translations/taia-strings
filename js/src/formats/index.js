@@ -12,6 +12,7 @@ import * as poFiles from './po_files.js';
 import * as androidFiles from './android_files.js';
 import * as iosStrings from './ios_strings.js';
 import * as xcstrings from './xcstrings.js';
+import * as mdPages from './md_pages.js';
 import { isFile } from '../pyutil.js';
 
 /**
@@ -24,12 +25,16 @@ import { isFile } from '../pyutil.js';
  * @property {boolean} themeAware whether scanSource takes `opts.theme` and `opts.targets` (Docusaurus)
  * @property {(root: string, locale: string) => boolean} hasSource
  * @property {boolean} supportsPlurals
+ * @property {import('./md_pages.js').MarkdownPages | null} pages markdown-pages only
+ * @property {(key: string) => boolean} ownsKey which of Taia's keys `--archive-missing` may archive
  */
 
 /** Formats without theme keys: nothing to filter. */
 function noFilterTheme(root, locale, sourceLocale, translations, plurals) {
   return { translations: new Map(translations), plurals: new Map(plurals), dropped: [], texts: new Map() };
 }
+/** Every key-file format answers for every key that is not a page key. */
+const notAPageKey = (key) => !mdPages.isPageKey(key);
 
 /** The generic `json` format for one `path` pattern (see json_files.js). */
 function jsonFormat(pattern, sourceLocale) {
@@ -44,6 +49,8 @@ function jsonFormat(pattern, sourceLocale) {
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
     hasSource: (root, locale) => files.sourcePresent(root, locale),
     supportsPlurals: false,
+    pages: null,
+    ownsKey: notAPageKey,
   };
 }
 
@@ -60,6 +67,8 @@ function poFormat(pattern, sourceLocale, sourcePath) {
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
     hasSource: (root, locale) => files.hasSource(root, locale),
     supportsPlurals: true,
+    pages: null,
+    ownsKey: notAPageKey,
   };
 }
 
@@ -76,6 +85,8 @@ function androidFormat(pattern, sourceLocale) {
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
     hasSource: (root, locale) => files.hasSource(root, locale),
     supportsPlurals: true,
+    pages: null,
+    ownsKey: notAPageKey,
   };
 }
 
@@ -92,6 +103,8 @@ function iosStringsFormat(pattern, sourceLocale) {
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
     hasSource: (root, locale) => files.sourcePresent(root, locale),
     supportsPlurals: false,
+    pages: null,
+    ownsKey: notAPageKey,
   };
 }
 
@@ -108,6 +121,28 @@ function xcstringsFormat(pattern, sourceLocale, includeStale) {
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
     hasSource: (root, locale) => files.sourcePresent(root, locale),
     supportsPlurals: true,
+    pages: null,
+    ownsKey: notAPageKey,
+  };
+}
+
+/** Whole Markdown pages as paragraph strings (see md_pages.js). */
+function markdownPagesFormat(pathOpt, output, frontmatterKeys) {
+  const pages = new mdPages.MarkdownPages(pathOpt, output, frontmatterKeys);
+  const noKeyFiles = () => {
+    throw new Error('markdown-pages is read and written through the server');
+  };
+  return {
+    name: 'markdown-pages',
+    scanSource: noKeyFiles,
+    writeTranslations: noKeyFiles,
+    pathForLocale: (root) => pages.sourceDir(root),
+    filterTheme: noFilterTheme,
+    themeAware: false,
+    hasSource: (root) => pages.sourcePresent(root),
+    supportsPlurals: false,
+    pages,
+    ownsKey: mdPages.isPageKey,
   };
 }
 
@@ -120,11 +155,15 @@ const DOCUSAURUS = {
   themeAware: true,
   hasSource: (root, locale) => isFile(codeJson.codeJsonPath(root, locale)),
   supportsPlurals: true,
+  pages: null,
+  ownsKey: notAPageKey,
 };
 
 /** Every format the Python CLI knows, in its order. */
-export const KNOWN_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android', 'ios-strings', 'xcstrings'];
-export const SUPPORTED_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android', 'ios-strings', 'xcstrings'];
+export const KNOWN_FORMATS = [
+  'docusaurus-code-json', 'json', 'po', 'android', 'ios-strings', 'xcstrings', 'markdown-pages',
+];
+export const SUPPORTED_FORMATS = [...KNOWN_FORMATS];
 
 /**
  * @param {string} name
@@ -132,9 +171,26 @@ export const SUPPORTED_FORMATS = ['docusaurus-code-json', 'json', 'po', 'android
  * @param {string} [sourceLocale]
  * @param {string | null} [sourcePath]
  * @param {boolean} [includeStale] xcstrings only: also handle strings Xcode marks stale
+ * @param {string | null} [pagesOutput] markdown-pages only
+ * @param {string[] | null} [frontmatterKeys] markdown-pages only
  * @returns {Format}
  */
-export function getFormat(name, path = null, sourceLocale = 'en', sourcePath = null, includeStale = false) {
+export function getFormat(
+  name, path = null, sourceLocale = 'en', sourcePath = null, includeStale = false,
+  pagesOutput = null, frontmatterKeys = null,
+) {
+  // pages_output and frontmatter_keys are ignored by every other format, not refused: a site
+  // keeps its interface strings and its pages in one project and one taia-strings.toml.
+  if (name === 'markdown-pages') {
+    if (sourcePath !== null) {
+      throw new ConfigError("source_path is only used by format 'po', not 'markdown-pages'");
+    }
+    return markdownPagesFormat(
+      path === null ? mdPages.DEFAULT_PATH : path,
+      pagesOutput === null ? mdPages.DEFAULT_OUTPUT : pagesOutput,
+      frontmatterKeys,
+    );
+  }
   if (sourcePath !== null && name !== 'po') {
     throw new ConfigError(`source_path is only used by format 'po', not '${name}'`);
   }

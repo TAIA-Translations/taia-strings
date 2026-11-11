@@ -26,6 +26,9 @@ export const TOML_FILENAME = 'taia-strings.toml';
  * @property {string} format
  * @property {string | null} path
  * @property {string | null} sourcePath
+ * @property {string | null} pagesOutput markdown-pages only
+ * @property {string[] | null} frontmatterKeys markdown-pages only
+ * @property {boolean} completeLocalesOnly markdown-pages only
  */
 
 /** The TOML file lives in the working directory, not in `--dir`. */
@@ -87,8 +90,16 @@ function resolveTheme(args, toml) {
 export function resolveConfig(args, env) {
   const toml = loadToml();
 
-  const flagOrEnvKey = args.apiKey || env.TAIA_API_KEY;
-  const tomlKey = toml.get('api_key');
+  // A CI variable often ends in a newline; spaces, tabs and line breaks around the key are
+  // never part of it. Each source is trimmed before they are compared, so a whitespace-only
+  // flag counts as not given.
+  const trimKey = (v) => (v || '').replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '');
+  const rawTomlKey = toml.get('api_key');
+  if (rawTomlKey !== undefined && rawTomlKey !== null && typeof rawTomlKey !== 'string') {
+    throw new ConfigError(`api_key in ${TOML_FILENAME} must be a string`);
+  }
+  const flagOrEnvKey = trimKey(args.apiKey) || trimKey(env.TAIA_API_KEY);
+  const tomlKey = trimKey(rawTomlKey);
   const apiKey = flagOrEnvKey || tomlKey;
   if (!truthy(apiKey)) {
     throw new ConfigError('Missing API key: pass --api-key or set TAIA_API_KEY');
@@ -144,6 +155,27 @@ export function resolveConfig(args, env) {
     throw new ConfigError(`source_path in ${TOML_FILENAME} must be a string, got ${pyRepr(sourcePath)}`);
   }
 
+  const pagesOutput = toml.has('pages_output') ? toml.get('pages_output') : null;
+  if (pagesOutput !== null && typeof pagesOutput !== 'string') {
+    throw new ConfigError(`pages_output in ${TOML_FILENAME} must be a string, got ${pyRepr(pagesOutput)}`);
+  }
+  const frontmatterKeys = toml.has('frontmatter_keys') ? toml.get('frontmatter_keys') : null;
+  if (
+    frontmatterKeys !== null &&
+    !(Array.isArray(frontmatterKeys) && frontmatterKeys.every((k) => typeof k === 'string'))
+  ) {
+    throw new ConfigError(
+      `frontmatter_keys in ${TOML_FILENAME} must be a list of key names, got ${pyRepr(frontmatterKeys)}`,
+    );
+  }
+  const tomlComplete = toml.has('complete_locales_only') ? toml.get('complete_locales_only') : false;
+  if (typeof tomlComplete !== 'boolean') {
+    throw new ConfigError(
+      `complete_locales_only in ${TOML_FILENAME} must be true or false, got ${pyRepr(tomlComplete)}`,
+    );
+  }
+  const completeLocalesOnly = Boolean(args.completeLocalesOnly) || tomlComplete;
+
   return {
     apiKey,
     projectId,
@@ -158,5 +190,8 @@ export function resolveConfig(args, env) {
     format,
     path,
     sourcePath,
+    pagesOutput,
+    frontmatterKeys: frontmatterKeys === null ? null : [...frontmatterKeys],
+    completeLocalesOnly,
   };
 }

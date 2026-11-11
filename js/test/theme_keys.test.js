@@ -107,7 +107,7 @@ test('the pull text report shows skipped_theme', async (t) => {
   fake.addJob(PROJECT_ID, 'de');
   fake.setTranslation(PROJECT_ID, 'theme.CodeBlock.copy', 'de', 'Kopieren');
   const result = await run(['pull', '--locale', 'de', '--theme', 'skip']);
-  assert.ok(result.stdout.includes('de: written=0 reported_removed=0 not_ready=0 skipped_theme=1\n'));
+  assert.ok(result.stdout.includes('de: written=0 reported_removed=0 not_ready=0 skipped_theme=1 awaiting_approval=0 untranslated=0\n'));
 });
 
 test('the writer itself refuses theme keys', (t) => {

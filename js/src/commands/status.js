@@ -1,6 +1,11 @@
 // `taia-strings status`: show the stored cursors and what the next `pull` would do
-// (port of taia_strings/commands/status.py). Reads local state only, no network call.
+// (port of taia_strings/commands/status.py). Reads the local state first, so a customer can
+// check it before deciding whether to run a real `pull`. With an API key it also makes one
+// read-only call to the summary route and shows how many strings wait for approval; that call
+// is optional, and a failure of it changes neither the output's shape nor the exit code.
 
+import { TaiaClient } from '../api.js';
+import { approvalNote, readCounts } from '../approval.js';
 import { ConfigError } from '../errors.js';
 import { print } from '../io.js';
 import { dumps } from '../pyjson.js';
@@ -27,12 +32,31 @@ export async function run(args, config) {
     rows.push({ locale, language, cursor, next_pull: nextPull });
   }
 
+  let counts = new Map(rows.map((row) => [row.locale, null]));
+  if (config.apiKey) {
+    const client = new TaiaClient(config.baseUrl, config.apiKey);
+    counts = await readCounts(client, config.projectId, rows.map((r) => r.locale), config.localeMap, args.json);
+  }
+  for (const row of rows) {
+    const c = counts.get(row.locale) ?? null;
+    row.awaiting_approval = c ? c.awaiting_approval : null;
+    row.untranslated = c ? c.untranslated : null;
+  }
+
   if (args.json) {
     print(dumps({ project_id: config.projectId, locales: rows }));
     return 0;
   }
 
   print(`project ${config.projectId}`);
-  for (const row of rows) print(`  ${row.locale} (${row.language}): ${row.next_pull}`);
+  for (const row of rows) {
+    let line = `  ${row.locale} (${row.language}): ${row.next_pull}`;
+    if (row.awaiting_approval !== null) {
+      line += `, awaiting approval ${row.awaiting_approval}, untranslated ${row.untranslated}`;
+    }
+    print(line);
+  }
+  const note = approvalNote(counts);
+  if (note) print(note);
   return 0;
 }

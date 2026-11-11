@@ -575,7 +575,7 @@ def test_a_state_file_written_by_one_cli_is_read_by_the_other(first, second, tmp
     b = run_cli(second, ["pull", "--locale", "de", "--locale", "sl", "--json"], env)
     assert b.code == 0, b
     assert b.json()["de"]["unchanged"] is True and b.json()["sl"]["unchanged"] is True
-    sent = [p for _, p, _ in fake.request_log[before:]]
+    sent = [p for _, p, _ in fake.request_log[before:] if not p.endswith("/summary")]
     assert all("since_version=" in p for p in sent), sent
     assert (root / ".taia-strings" / "state.json").read_bytes() == state_bytes
     # and `status` agrees
@@ -949,9 +949,188 @@ def test_missing_credentials_report_identically(tmp_path):
         assert py.code == 1
 
 
-def test_translate_is_refused_by_the_js_cli_only(tmp_path):
-    js = run_cli("js", ["translate"], {"TAIA_API_KEY": "k", "TAIA_PROJECT_ID": "p"}, tmp_path)
-    assert js.code == 1 and "use the Python CLI" in js.err and js.out == ""
+def _translate_scene(servers, tmp_path, knobs, languages=("de", "sl")):
+    """One fake server plus one scene per CLI, pushed with Python so both start alike."""
+    out = []
+    for which in ("py", "js"):
+        fake = servers()
+        for lang in languages:
+            fake.add_job(PROJECT_ID, lang)
+        for knob, value in knobs.items():
+            setattr(fake.state, knob, value)
+        root, _ = make_scene("docusaurus", None, None, tmp_path, which)
+        assert run_cli("py", ["push"], env_for(fake, root)).code == 0
+        out.append((which, fake, root))
+    return out
+
+
+def _translate_both(servers, tmp_path, recorder, argv, knobs=None, env_extra=None, cwd_toml=None):
+    """Run `translate argv` with each CLI against its own identical fake; assert identical."""
+    results = []
+    bodies = {}
+    for which, fake, root in _translate_scene(servers, tmp_path, knobs or {}):
+        env = {**env_for(fake, root), **(env_extra or {})}
+        cwd = None
+        if cwd_toml is not None:
+            cwd = tmp_path / f"cwd-{which}"
+            cwd.mkdir()
+            (cwd / "taia-strings.toml").write_text(cwd_toml, encoding="utf-8")
+        before = len(fake.request_log)
+        recorder.raw.clear()
+        res = run_cli(which, argv, env, cwd)
+        bodies[which] = list(recorder.raw)
+        log = [(m, p, b) for m, p, b in fake.request_log[before:] if p.endswith("/translate")]
+        results.append((res, root, fake, log))
+    (py, rp, fp, lp), (js, rj, fj, lj) = results
+    same_result(py, js, [rp, fp], [rj, fj], " ".join(argv))
+    assert lp == lj
+    assert bodies["py"] == bodies["js"]
+    return py, lp
+
+
+@pytest.mark.parametrize(
+    "argv,toml,code,needle",
+    [
+        pytest.param(["translate", "--locale", "de", "--locale", "sl"], None, 0, "de: translated 23", id="two-locales"),
+        pytest.param(
+            ["translate"],
+            'locales = ["pt-BR", "pt-PT", "de"]\n[locale_map]\n"pt-BR" = "pt"\n"pt-PT" = "pt"\n',
+            0,
+            "de: translated 23",
+            id="locale-map-dedupe",
+        ),
+        pytest.param(["translate", "--locale", "de", "--json"], None, 0, '"translated": {"de": 23}', id="json"),
+        pytest.param(["translate", "--locale", "sl", "--engine", "advanced"], None, 0, "sl: translated 23", id="engine"),
+        pytest.param(["translate", "--engine", "bogus", "--locale", "de", "--locale", "sl"], None, 2, "Unknown engine", id="bad-engine-stops"),
+        pytest.param(["translate"], None, 0, "one request", id="no-locales-warning"),
+        pytest.param(["translate", "--locale", "de"], None, 0, "de: translated 23", id="single"),
+        pytest.param(["translate", "--locale", "fr-FR"], None, 0, "nothing came back for fr-FR", id="no-job-warning"),
+    ],
+)
+def test_translate_reports_and_sends_identically(
+    argv, toml, code, needle, tmp_path, servers, recorder
+):
+    py, log = _translate_both(servers, tmp_path, recorder, argv, cwd_toml=toml)
+    assert py.code == code, py
+    assert needle in py.out + py.err
+    assert log, "no translate request was made"
+
+
+@pytest.mark.parametrize(
+    "knobs,argv,needles",
+    [
+        pytest.param(
+            {"engine_fails": {"sl"}},
+            ["translate", "--locale", "de", "--locale", "sl"],
+            ["failed: sl: engine_error", "1 language(s) failed"],
+            id="partial-failure",
+        ),
+        pytest.param(
+            {"out_of_credits": True},
+            ["translate", "--locale", "de", "--locale", "sl"],
+            ["Insufficient credits", "Nothing was translated.", "credits: 0 charged, 0 refunded"],
+            id="402-total-failure",
+        ),
+        pytest.param(
+            {"already_running": {"de"}},
+            ["translate", "--locale", "de", "--locale", "sl"],
+            ["failed (409): translate_in_progress", "failed: de: already_running; another translate is still running for it, wait for it to finish (nothing charged)", "sl: translated 23"],
+            id="409-already-running",
+        ),
+        pytest.param(
+            {"already_running": {"de"}},
+            ["translate", "--locale", "de", "--json"],
+            ['"already_running"'],
+            id="409-only-language-json",
+        ),
+    ],
+)
+def test_translate_failures_report_identically(knobs, argv, needles, tmp_path, servers, recorder):
+    results = []
+    bodies = {}
+    for which, fake, root in _translate_scene(servers, tmp_path, knobs):
+        recorder.raw.clear()
+        res = run_cli(which, argv, env_for(fake, root))
+        bodies[which] = list(recorder.raw)
+        log = [(m, p, b) for m, p, b in fake.request_log if p.endswith("/translate")]
+        results.append((res, root, fake, log))
+    (py, rp, fp, lp), (js, rj, fj, lj) = results
+    same_result(py, js, [rp, fp], [rj, fj])
+    assert lp == lj and bodies["py"] == bodies["js"]
+    assert py.code == 2, py
+    for needle in needles:
+        assert needle in py.out + py.err, (needle, py)
+    # one request per language asked for: a 409 or a failure is never retried
+    assert len(lp) == argv.count("--locale")
+
+
+def test_translate_with_a_wrong_key_reports_identically(tmp_path, servers, recorder):
+    py, log = _translate_both(
+        servers, tmp_path, recorder, ["translate", "--locale", "de", "--locale", "sl"],
+        env_extra={"TAIA_API_KEY": "wrong-key-xyz"},
+    )
+    assert py.code == 2
+    assert "wrong-key-xyz" not in py.out + py.err
+    # the fake rejects the key before logging, and the 401 stops the loop either way
+    assert log == []
+
+
+class _GatewayTimeout(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(504, "Gateway Time-out")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class _EmptyObject(http.server.BaseHTTPRequestHandler):
+    """A 400 whose body is exactly `{}`: a payload, but an empty one."""
+
+    def log_message(self, *a):  # quiet
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(400, "Bad Request")
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+
+def test_an_empty_error_object_reports_identically_without_the_wait_hint(tmp_path):
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _EmptyObject)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        env = {"TAIA_API_KEY": API_KEY, "TAIA_PROJECT_ID": PROJECT_ID, "TAIA_BASE_URL": url}
+        py, js = both(["translate", "--locale", "de", "--locale", "sl"], env, cwd_py=tmp_path, cwd_js=tmp_path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    same_result(py, js, [tmp_path], [tmp_path])
+    assert py.code == 2, py
+    assert "may still be translating" not in py.err
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]], ids=["text", "json"])
+def test_a_504_without_a_body_reports_identically(extra, tmp_path):
+    srv = http.server.HTTPServer(("127.0.0.1", 0), _GatewayTimeout)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{srv.server_address[1]}"
+        env = {"TAIA_API_KEY": API_KEY, "TAIA_PROJECT_ID": PROJECT_ID, "TAIA_BASE_URL": url}
+        py, js = both(["translate", "--locale", "de", "--locale", "sl", *extra], env, cwd_py=tmp_path, cwd_js=tmp_path)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    same_result(py, js, [tmp_path], [tmp_path])
+    assert py.code == 2, py
+    assert "may still be translating" in py.err
+    assert py.err.count("may still be translating") == 2  # 5xx does not stop the loop
 
 
 def test_the_http_error_paths_report_identically(tmp_path, servers):
@@ -3884,3 +4063,137 @@ def test_theme_plural_held_as_a_single_string_is_resent_plain_identically(
     assert py_bodies == recorder.raw
     assert "skipped=0" in py.out and "archived=1" in py.out
     assert "stay single strings" in py.err
+
+
+# --- approval counts from the summary route (taia-ops #665) -------------------------
+
+_G = {"untranslated": 0, "draft": 3, "in_review": 0, "approved": 1}
+SUMMARY_SCENES = [
+    pytest.param(None, {"de": {"draft": 50, "in_review": 5, "approved": 1, "untranslated": 2}}, None, id="counts"),
+    pytest.param(None, {"de": {"approved": 3}}, None, id="nothing-waiting"),
+    pytest.param(None, {"fr": {"draft": 1}}, None, id="no-entry-for-de"),
+    pytest.param(500, None, None, id="http-500"),
+    pytest.param(404, None, None, id="older-server-404"),
+    pytest.param("bad_shape", None, None, id="bad-shape"),
+    pytest.param(None, None, [{"language": "de", **_G, "draft": "5"}], id="string-count"),
+    pytest.param(None, None, [{"language": "de", **_G, "draft": True}], id="bool-count"),
+    pytest.param(None, None, [{"language": "de", **_G, "draft": 5.0}], id="float-count"),
+    pytest.param(None, None, [{"language": "de", **_G, "draft": -1}], id="negative-count"),
+    pytest.param(None, None, [{"language": "de", "untranslated": 0, "draft": 3, "approved": 1}], id="missing-key"),
+    pytest.param(None, None, ["de", 5, None], id="non-dict-entries"),
+    pytest.param(None, None, [{"language": 5, **_G}, {"language": None, **_G}, {"language": "DE", **_G}], id="non-string-language"),
+]
+
+
+@pytest.mark.parametrize("mode,counts,raw", SUMMARY_SCENES)
+def test_pull_and_status_report_approval_counts_identically(mode, counts, raw, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    fake.add_job(PROJECT_ID, "sl")
+    fake.state.summary_mode = mode
+    fake.state.summary_counts = counts
+    fake.state.summary_raw_languages = raw
+    py_root, flags = make_scene("docusaurus", None, None, tmp_path, "py")
+    js_root, _ = make_scene("docusaurus", None, None, tmp_path, "js")
+    assert run_cli("py", ["push", *flags], env_for(fake, py_root)).code == 0
+    seed_translations(fake)
+
+    for argv in (
+        ["pull", "--locale", "de", "--locale", "sl"],
+        ["pull", "--locale", "de", "--locale", "sl", "--json"],
+        ["pull", "--locale", "de", "--dry-run"],
+        ["pull", "--locale", "de", "--preview", "--json"],
+        ["pull", "--locale", "de"],
+        ["status", "--locale", "de", "--locale", "sl"],
+        ["status", "--locale", "de", "--json"],
+    ):
+        py, js = both(argv, env_for(fake, py_root), env_for(fake, js_root))
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert py.code in (0, 2), py
+        assert tree(py_root) == tree(js_root), argv
+    # a request count that matches too: one summary call per run, from each CLI
+    summary_calls = [p for p in fake.request_paths if p.endswith("/summary")]
+    assert len(summary_calls) == 2 * 7
+
+
+@pytest.mark.parametrize("key", ["tk_live_A\nB", "tk_live_A\r\nB", "tk_live_é\u0141"])
+def test_an_api_key_that_cannot_be_a_header_is_refused_alike_and_never_printed(
+    key, tmp_path, servers
+):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, _ = make_scene("docusaurus", None, None, tmp_path, "py")
+    js_root, _ = make_scene("docusaurus", None, None, tmp_path, "js")
+    env_py = {**env_for(fake, py_root), "TAIA_API_KEY": key}
+    env_js = {**env_for(fake, js_root), "TAIA_API_KEY": key}
+    for argv in (
+        ["status", "--locale", "de"],
+        ["status", "--locale", "de", "--json"],
+        ["pull", "--locale", "de"],
+        ["push"],
+    ):
+        py, js = both(argv, env_py, env_js)
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert "tk_live" not in py.out + py.err + js.out + js.err, argv
+        if "--json" not in argv:  # JSON mode prints no note, only nulls
+            assert "cannot be sent in a header" in py.out + py.err, argv
+    assert fake.request_log == []
+
+
+@pytest.mark.parametrize("padding", ["\n", "\r\n", " \t", "\n\n"])
+def test_a_key_with_surrounding_whitespace_works_alike_in_both(padding, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, flags = make_scene("docusaurus", None, None, tmp_path, "py")
+    js_root, _ = make_scene("docusaurus", None, None, tmp_path, "js")
+    env_py = {**env_for(fake, py_root), "TAIA_API_KEY": f"{padding}{API_KEY}{padding}"}
+    env_js = {**env_for(fake, js_root), "TAIA_API_KEY": f"{padding}{API_KEY}{padding}"}
+    assert run_cli("py", ["push"], env_py).code == 0
+    seed_translations(fake)
+    for argv in (["status", "--locale", "de"], ["pull", "--locale", "de"]):
+        py, js = both(argv, env_py, env_js)
+        same_result(py, js, [py_root, fake], [js_root, fake], " ".join(argv))
+        assert py.code == 0, py
+        assert API_KEY not in py.out + py.err
+    py, js = both(["status", "--locale", "de"], {**env_py, "TAIA_API_KEY": " \n"}, {**env_js, "TAIA_API_KEY": " \n"})
+    same_result(py, js, [py_root, fake], [js_root, fake], "blank key")
+    assert py.code == 1 and "Missing API key" in py.err
+
+
+def _toml_dir(tmp_path: Path, name: str, body: str) -> Path:
+    d = tmp_path / name
+    d.mkdir()
+    (d / "taia-strings.toml").write_text(body, encoding="utf-8")
+    return d
+
+
+@pytest.mark.parametrize(
+    "toml,flag,env_key,code,expect",
+    [
+        ("api_key = 12345\n", None, API_KEY, 1, "api_key in taia-strings.toml must be a string"),
+        ("api_key = true\n", None, API_KEY, 1, "api_key in taia-strings.toml must be a string"),
+        (f'api_key = "  {API_KEY}\\n"\n', None, "", 0, "api_key found in taia-strings.toml"),
+        (None, " \n", API_KEY, 0, ""),
+        (None, f"  {API_KEY}\r\n", "wrong-key", 0, ""),
+        ('api_key = "tk_live_\\u0000X"\n', None, "", 0, "cannot be sent in a header"),
+        ('api_key = "  "\n', None, "", 1, "Missing API key"),
+    ],
+    ids=[
+        "toml-int", "toml-bool", "toml-padded", "blank-flag-uses-env", "padded-flag-beats-env",
+        "toml-nul", "toml-blank",
+    ],
+)
+def test_api_key_resolution_matches_in_both(toml, flag, env_key, code, expect, tmp_path, servers):
+    fake = servers()
+    fake.add_job(PROJECT_ID, "de")
+    py_root, _ = make_scene("docusaurus", None, None, tmp_path, "py")
+    js_root, _ = make_scene("docusaurus", None, None, tmp_path, "js")
+    cwd = _toml_dir(tmp_path, "cwd", toml) if toml is not None else tmp_path
+    env_py = {**env_for(fake, py_root), "TAIA_API_KEY": env_key}
+    env_js = {**env_for(fake, js_root), "TAIA_API_KEY": env_key}
+    argv = ["status", "--locale", "de"] + (["--api-key", flag] if flag is not None else [])
+    py, js = both(argv, env_py, env_js, cwd_py=cwd, cwd_js=cwd)
+    same_result(py, js, [py_root, fake], [js_root, fake], "api key resolution")
+    assert py.code == code, py
+    assert expect in py.out + py.err, py
+    assert "tk_live" not in py.out + py.err + js.out + js.err

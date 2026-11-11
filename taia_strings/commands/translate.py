@@ -132,4 +132,12 @@ def _print_report(result: dict[str, Any], *, as_json: bool, show_credits: bool) 
             file=sys.stderr,
         )
     for language, reason in sorted(failed.items()):
-        print(f"  failed: {language}: {reason}; nothing stored, safe to retry", file=sys.stderr)
+        if reason == "already_running":
+            # taia-ops #416: a retry now only meets the same lock; say to wait instead.
+            print(
+                f"  failed: {language}: already_running; another translate is still running "
+                f"for it, wait for it to finish (nothing charged)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"  failed: {language}: {reason}; nothing stored, safe to retry", file=sys.stderr)

@@ -223,6 +223,17 @@ test('a plural Taia holds as a single string is resent plain and not skipped', a
   assert.ok(result.stderr.includes('push them under a new key') && !result.stderr.includes('Taia editor'));
 });
 
+test('a plural the server also skips as a plain string is not named as sent', async (t) => {
+  const { fake, run } = await themeScene(t);
+  fake.setTranslation(PROJECT_ID, KEY_DOCS_FOUND, 'de', 'x');
+  fake.state.refusePlainKeys.add(KEY_DOCS_FOUND);
+  const result = await run(['push']);
+  assert.equal(result.exitCode, 3, result.stderr);
+  assert.ok(result.stdout.includes('skipped=1'));
+  assert.ok((result.stdout + result.stderr).includes(`skipped: ${KEY_DOCS_FOUND}`));
+  assert.ok(!result.stderr.includes('plurals in your files but single strings'));
+});
+
 test('push skip and all are what they were', async (t) => {
   const { fake, run } = await themeScene(t);
   let result = await run(['push', '--theme', 'skip', '--allow-skipped']);

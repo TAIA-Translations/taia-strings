@@ -307,7 +307,7 @@ export function filterTheme(root, locale, sourceLocale, translations, plurals, t
  * then stats the result and raises RuntimeError on ELOOP, which fails the locale before any
  * file of it is written (and ends a push); so does this.
  */
-function resolveNonStrict(p) {
+export function resolveNonStrict(p) {
   const resolved = realpath(p);
   try {
     fs.statSync(resolved);

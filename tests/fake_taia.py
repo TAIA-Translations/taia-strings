@@ -19,7 +19,9 @@ through the CLI's own `push`.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import re
 import threading
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -59,6 +61,7 @@ class Segment:
     plural_translations: dict[str, dict[str, Translation]] = field(default_factory=dict)
 
 
+COUNT_KEYS = ("untranslated", "draft", "in_review", "approved", "rejected")
 CLDR_ORDER = ("zero", "one", "two", "few", "many", "other")
 PLURALITY_CHANGE = (
     "this key is {kind}; converting a key between singular and plural is not supported, "
@@ -89,9 +92,14 @@ class FakeTaiaState:
         self.engine_fails: set[str] = set()  # languages whose engine call raises
         self.unusable: set[str] = set()  # languages whose answers all come back empty
         self.out_of_credits = False
+        # languages another translate run already holds (taia-ops #416): reported as failed
+        # "already_running", and answered 409 when nothing else was translated
+        self.already_running: set[str] = set()
         self.known_engines = {"basic", "standard", "advanced"}
         # False models a server that predates key archiving: its /keys routes 404.
         self.archive_supported = True
+        # Keys whose plain-string (no `forms`) push is skipped, for the #666 re-send path.
+        self.refuse_plain_keys: set[str] = set()
         # Archive calls to answer with a 500, for "archiving failed midway" tests.
         self.fail_archive_calls: set[int] = set()
         self.archive_call_count = 0
@@ -101,6 +109,18 @@ class FakeTaiaState:
         self.archive_also: list[str] = []
         # A plan-limit refusal (taia-ops #629) every push answers with, when set.
         self.push_refusal: tuple[int, dict] | None = None
+        # `GET .../summary`: None answers normally, 500 / 404 make the route fail (404 models
+        # a server that predates it), "bad_shape" answers 200 with a body that has no
+        # `languages` list.
+        self.summary_mode: int | str | None = None
+        # Per-language counts to answer with, {language: {"untranslated": n, "draft": n, ...}};
+        # missing counts are 0 and `total` is their sum. None derives them from the segments.
+        self.summary_counts: dict[str, dict[str, int]] | None = None
+        # Entries to answer with verbatim as `languages` (malformed ones included); wins over
+        # `summary_counts`.
+        self.summary_raw_languages: list | None = None
+        # Every pages/strings and pages/build call, in order: (route, body).
+        self.page_calls: list[tuple[str, dict]] = []
 
     def _project(self, project_id: str) -> Project:
         return self.projects.setdefault(project_id, Project())
@@ -284,6 +304,9 @@ class FakeTaiaState:
                     source_text = forms["other"]
                 else:
                     source_text = (entry.get("source_text") or "").strip()
+                    if key in self.refuse_plain_keys:
+                        skipped.append({"key": key, "reason": "refused by the test"})
+                        continue
                 if not source_text or not key:
                     skipped.append({"key": key, "reason": "source_text and key required"})
                     continue
@@ -443,6 +466,10 @@ class FakeTaiaState:
             failed: dict[str, str] = {}
             deducted = refunded = 0
             for lang in languages:
+                # The server takes the per-job lock before anything else (strings.py ~1467).
+                if lang in self.already_running:
+                    failed[lang] = "already_running"
+                    continue
                 pending = [
                     seg
                     for seg in project.segments.values()
@@ -476,6 +503,14 @@ class FakeTaiaState:
                     "credits_deducted": deducted,
                     "credits_refunded": refunded,
                 }
+                if all(reason == "already_running" for reason in failed.values()):
+                    return 409, {
+                        "error": "translate_in_progress",
+                        "message": "A translation is already running for this project. "
+                        "Wait for it to finish, then run translate again.",
+                        "languages": list(failed),
+                        **payload,
+                    }
                 if self.out_of_credits:
                     return 402, {**payload, "error": "Insufficient credits"}
                 return 500, {**payload, "error": "Translation failed"}
@@ -487,6 +522,105 @@ class FakeTaiaState:
                 "credits_refunded": refunded,
                 "translation_version": project.version,
             }
+
+    # -- markdown pages (#683) ---------------------------------------------
+    #
+    # A stand-in for the server's Filters-based cutting, close enough for the CLI: a page is
+    # its paragraphs (blocks between blank lines, a leading frontmatter block skipped), keyed
+    # `<path>#<sha1[:12]>` with `~n` for a repeat, as the server does.
+
+    @staticmethod
+    def page_paragraphs(path: str, content: str) -> list[tuple[str, str]]:
+        body = re.sub(r"\A---\n.*?\n---\n", "", content, flags=re.S)
+        out, seen = [], {}
+        for block in re.split(r"\n\s*\n", body):
+            text = " ".join(block.split())
+            if not text:
+                continue
+            d = hashlib.sha1(text.encode("utf-8")).hexdigest()[:12]
+            seen[d] = seen.get(d, 0) + 1
+            out.append((f"{path}#{d}" + (f"~{seen[d]}" if seen[d] > 1 else ""), text))
+        return out
+
+    def handle_page_strings(self, project_id: str, body: dict) -> tuple[int, dict]:
+        self.page_calls.append(("strings", body))
+        path, content = body.get("path"), body.get("content")
+        if not isinstance(path, str) or not isinstance(content, str):
+            return 400, {"error": "path and content are required", "code": "bad_body"}
+        if not path.lower().endswith((".md", ".markdown")) or "#" in path or "~" in path:
+            return 400, {"error": "Only Markdown pages", "code": "unsupported_page"}
+        strings = [{"key": k, "text": t, "context": f"Page {path}"}
+                   for k, t in self.page_paragraphs(path, content)]
+        return 200, {"path": path, "namespace": path, "strings": strings,
+                     "words": sum(len(s["text"].split()) for s in strings)}
+
+    def handle_page_build(self, project_id: str, body: dict) -> tuple[int, dict]:
+        self.page_calls.append(("build", body))
+        path, content, language = body.get("path"), body.get("content"), body.get("language")
+        if not isinstance(path, str) or not isinstance(content, str):
+            return 400, {"error": "path and content are required", "code": "bad_body"}
+        with self.lock:
+            project = self._project(project_id)
+            if language not in project.jobs:
+                return 404, {"error": f"No job for target language {language}",
+                             "code": "no_such_language"}
+            paragraphs = self.page_paragraphs(path, content)
+            missing, parts = [], []
+            for key, _text in paragraphs:
+                seg = project.segments.get(key)
+                t = seg.translations.get(language) if seg and not seg.archived else None
+                if seg is None or seg.archived:
+                    missing.append({"key": key, "reason": "not_pushed"})
+                elif t is None or t.status != "approved":
+                    missing.append({"key": key, "reason": "not_approved",
+                                    "status": t.status if t else None})
+                else:
+                    parts.append(t.text)
+        if missing:
+            return 200, {"path": path, "language": language, "complete": False,
+                         "strings": len(paragraphs), "missing": missing}
+        return 200, {"path": path, "language": language, "complete": True,
+                     "strings": len(paragraphs), "content": "\n\n".join(parts) + "\n"}
+
+    def handle_summary(self, project_id: str) -> tuple[int, dict]:
+        if self.summary_mode == 404:
+            return 404, {"error": "not found"}
+        if self.summary_mode == 500:
+            return 500, {"error": "summary failed"}
+        if self.summary_mode == "bad_shape":
+            return 200, {"languages": "nope"}
+        if self.summary_raw_languages is not None:
+            return 200, {"project_id": project_id, "languages": self.summary_raw_languages}
+        with self.lock:
+            project = self._project(project_id)
+            if self.summary_counts is not None:
+                counts = {lang: dict(c) for lang, c in self.summary_counts.items()}
+            else:
+                counts = {}
+                for language in sorted(project.jobs):
+                    c = dict.fromkeys(COUNT_KEYS, 0)
+                    for seg in project.segments.values():
+                        if seg.archived:
+                            continue
+                        t = seg.translations.get(language)
+                        if t is None:
+                            c["untranslated"] += 1
+                        elif t.status == "approved":
+                            c["approved"] += 1
+                        else:
+                            c["draft"] += 1
+                    counts[language] = c
+            languages = []
+            for language, c in counts.items():
+                entry = {"language": language, "job_id": f"job-{language}"}
+                full = dict.fromkeys(COUNT_KEYS, 0)
+                full.update(c)
+                entry["total"] = (
+                    full["untranslated"] + full["draft"] + full["in_review"] + full["approved"]
+                )
+                entry.update(full)
+                languages.append(entry)
+            return 200, {"project_id": project_id, "languages": languages}
 
     def handle_export(self, project_id: str, query: dict) -> tuple[int, dict]:
         if "language" not in query:
@@ -648,6 +782,8 @@ class _Handler(BaseHTTPRequestHandler):
             ("translate",): "translate",
             ("keys", "archive"): "archive",
             ("keys", "unarchive"): "unarchive",
+            ("pages", "strings"): "page_strings",
+            ("pages", "build"): "page_build",
         }
         route = routes.get(tuple(tail))
         if route is None:
@@ -672,6 +808,10 @@ class _Handler(BaseHTTPRequestHandler):
             status, payload = state.handle_archive(project_id, body, restore=True)
         elif route == "translate":
             status, payload = state.handle_translate(project_id, body)
+        elif route == "page_strings":
+            status, payload = state.handle_page_strings(project_id, body)
+        elif route == "page_build":
+            status, payload = state.handle_page_build(project_id, body)
         else:
             status, payload = state.handle_push(project_id, body)
         self._send_json(status, payload)
@@ -683,6 +823,7 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) != 5 or parts[:3] != ["api", "v1", "strings"] or parts[4] not in (
             "export",
             "keys",
+            "summary",
         ):
             self._send_json(404, {"error": "not found"})
             return
@@ -692,7 +833,9 @@ class _Handler(BaseHTTPRequestHandler):
         project_id = parts[3]
         query = parse_qs(parsed.query)
         self.server.request_log.append(("GET", self.path, None))
-        if parts[4] == "keys":
+        if parts[4] == "summary":
+            status, payload = self.server.state.handle_summary(project_id)
+        elif parts[4] == "keys":
             status, payload = self.server.state.handle_keys(project_id, query)
         else:
             status, payload = self.server.state.handle_export(project_id, query)

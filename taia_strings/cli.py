@@ -8,6 +8,7 @@ import sys
 
 from . import __version__
 from .commands import pull as pull_cmd
+from .commands import pull_pages as pull_pages_cmd
 from .commands import push as push_cmd
 from .commands import status as status_cmd
 from .commands import translate as translate_cmd
@@ -71,8 +72,8 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
         "--format",
         default=None,
         help=(
-            "File format: docusaurus-code-json (default), json, po, android, ios-strings or "
-            "xcstrings "
+            "File format: docusaurus-code-json (default), json, po, android, ios-strings, "
+            "xcstrings or markdown-pages "
             "(config: format)"
         ),
     )
@@ -85,8 +86,10 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
             "'locale/{locale}/LC_MESSAGES/django.po'; android format: with {qualifier}, "
             "e.g. 'app/src/main/res/values{qualifier}/strings.xml'; ios-strings format: with "
             "{locale}, e.g. '{locale}.lproj/Localizable.strings'; xcstrings format: the one "
-            "catalog file, e.g. 'App/Localizable.xcstrings' "
-            "(config: path, default '{locale}.json', '{locale}.po' or that android/iOS/Xcode path)"
+            "catalog file, e.g. 'App/Localizable.xcstrings'; markdown-pages format: the folder "
+            "of source pages, e.g. 'docs' "
+            "(config: path, default '{locale}.json', '{locale}.po', 'docs' or that "
+            "android/iOS/Xcode path)"
         ),
     )
 
@@ -195,6 +198,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=INCLUDE_STALE_HELP,
     )
+    pull_parser.add_argument(
+        "--complete-locales-only",
+        action="store_true",
+        default=None,
+        help=(
+            "markdown-pages format: write a locale's pages only when every page in it is "
+            "translated and approved, so a site never publishes a language part way "
+            "(config: complete_locales_only)"
+        ),
+    )
     pull_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
     translate_parser = subparsers.add_parser(
@@ -241,9 +254,16 @@ def main(argv: list[str] | None = None) -> int:
                 source_locale,
                 config.source_path,
                 include_stale=config.include_stale,
+                pages_output=config.pages_output,
+                frontmatter_keys=(
+                    list(config.frontmatter_keys)
+                    if config.frontmatter_keys is not None else None
+                ),
             )
             if args.command == "push":
                 return push_cmd.run(args, config, fmt)
+            if fmt.pages is not None:
+                return pull_pages_cmd.run(args, config, fmt)
             return pull_cmd.run(args, config, fmt)
         if args.command == "translate":
             return translate_cmd.run(args, config)

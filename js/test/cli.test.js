@@ -45,12 +45,7 @@ test('a malformed TOML is a ConfigError naming the file and line', async (t) => 
   assert.equal(result.stderr, 'error: taia-strings.toml: line 2: expected a value\n');
 });
 
-test('translate is refused with a clear error and a nonzero exit', async () => {
-  const result = await runCli(['translate', '--locale', 'sl'], bare);
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.stderr, 'error: translate is not supported by the JavaScript CLI yet; use the Python CLI (taia-strings translate)\n');
-  assert.equal(result.stdout, '');
-  // its options are still parsed, so a typo is a usage error, as before
+test('translate parses its options, so a typo is a usage error', async () => {
   assert.equal((await runCli(['translate', '--bogus'], bare)).exitCode, 2);
 });
 
@@ -147,5 +142,5 @@ test('an unknown format is a ConfigError', async (t) => {
   assert.equal(r.exitCode, 1);
   assert.equal(r.stderr, `error: Source locale file not found: ${repo}/Localizable.xcstrings (checked --source-locale 'en' under --dir '${repo}')\n`);
   const unknown = await run(['push', '--format', 'yaml']);
-  assert.equal(unknown.stderr, "error: Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings\n");
+  assert.equal(unknown.stderr, "error: Unknown format 'yaml'; known formats: docusaurus-code-json, json, po, android, ios-strings, xcstrings, markdown-pages\n");
 });
