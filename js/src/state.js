@@ -4,6 +4,9 @@
 // Schema version 2, keyed by locale (the directory name), not by Taia language code:
 //   {"version": 2, "projects": {"<project_id>": {"<locale>": {"cursor": 412}}}}
 //
+// `theme_written` (optional, #666) is, per Docusaurus `theme.*` key, the last text a pull wrote
+// into that locale's file; see taia_strings/state.py.
+//
 // A bad file never crashes the run: "no cursors" is always a safe state, it just
 // costs the next pull a full download.
 
@@ -79,7 +82,13 @@ export class StateStore {
           );
           cursor = null;
         }
-        cleanLocales.set(locale, { cursor });
+        const cleanEntry = { cursor };
+        const themeWritten = entry.get('theme_written');
+        if (themeWritten instanceof Map) {
+          const good = new Map([...themeWritten].filter(([k, v]) => typeof k === 'string' && typeof v === 'string'));
+          if (good.size) cleanEntry.themeWritten = good;
+        }
+        cleanLocales.set(locale, cleanEntry);
       }
       clean.set(projectId, cleanLocales);
     }
@@ -103,6 +112,18 @@ export class StateStore {
     this._entry(projectId, locale).cursor = version;
   }
 
+  /** @returns {Map<string, string>} */
+  getThemeWritten(projectId, locale) {
+    return new Map(this._projects.get(String(projectId))?.get(locale)?.themeWritten ?? []);
+  }
+
+  /** @param {Map<string, string>} texts */
+  setThemeWritten(projectId, locale, texts) {
+    if (!texts.size) return;
+    const entry = this._entry(projectId, locale);
+    entry.themeWritten = new Map([...(entry.themeWritten ?? []), ...texts]);
+  }
+
   /** Write the state file atomically (temp file + rename). */
   save() {
     fs.mkdirSync(this.stateDir, { recursive: true });
@@ -122,7 +143,11 @@ function toDumpable(payload) {
   const projects = new Map();
   for (const [pid, locales] of payload.get('projects')) {
     const l = new Map();
-    for (const [loc, entry] of locales) l.set(loc, new Map([['cursor', entry.cursor]]));
+    for (const [loc, entry] of locales) {
+      const m = new Map([['cursor', entry.cursor]]);
+      if (entry.themeWritten && entry.themeWritten.size) m.set('theme_written', entry.themeWritten);
+      l.set(loc, m);
+    }
     projects.set(pid, l);
   }
   return new Map([

@@ -98,6 +98,8 @@ class FakeTaiaState:
         self.known_engines = {"basic", "standard", "advanced"}
         # False models a server that predates key archiving: its /keys routes 404.
         self.archive_supported = True
+        # Keys whose plain-string (no `forms`) push is skipped, for the #666 re-send path.
+        self.refuse_plain_keys: set[str] = set()
         # Archive calls to answer with a 500, for "archiving failed midway" tests.
         self.fail_archive_calls: set[int] = set()
         self.archive_call_count = 0
@@ -302,6 +304,9 @@ class FakeTaiaState:
                     source_text = forms["other"]
                 else:
                     source_text = (entry.get("source_text") or "").strip()
+                    if key in self.refuse_plain_keys:
+                        skipped.append({"key": key, "reason": "refused by the test"})
+                        continue
                 if not source_text or not key:
                     skipped.append({"key": key, "reason": "source_text and key required"})
                     continue

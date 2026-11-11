@@ -41,9 +41,11 @@ Things worth knowing before you rely on this:
 """
 
 
-INCLUDE_THEME_HELP = (
-    "Also handle Docusaurus' own theme.* labels, which are skipped by default "
-    "(config: include_theme = true)"
+INCLUDE_THEME_HELP = "Same as --theme all (config: include_theme = true)"
+
+THEME_HELP = (
+    "Docusaurus' own theme.* labels: skip them, handle only the ones Docusaurus leaves "
+    "untranslated in a locale (missing, the default), or handle all of them (config: theme)"
 )
 
 INCLUDE_STALE_HELP = (
@@ -120,6 +122,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-skipped", action="store_true", help="Do not exit 3 when the server skips entries"
     )
     push_parser.add_argument(
+        "--theme", choices=("skip", "missing", "all"), default=None, help=THEME_HELP
+    )
+    push_parser.add_argument(
         "--include-theme",
         action="store_true",
         default=None,
@@ -177,6 +182,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     pull_parser.add_argument(
         "--dry-run", action="store_true", help="Print what would change; write nothing"
+    )
+    pull_parser.add_argument(
+        "--theme", choices=("skip", "missing", "all"), default=None, help=THEME_HELP
     )
     pull_parser.add_argument(
         "--include-theme",

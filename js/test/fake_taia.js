@@ -7,7 +7,8 @@
 // source-text-clears-translations rule, and the delta / removed / not_ready /
 // unchanged semantics of `GET .../export`.
 //
-// Left out because the two JavaScript formats never reach them: plural keys.
+// Plural keys are only modelled as far as a push goes (a plural cannot become singular and
+// back, as on the real server); there are no plural translations or exports.
 
 import http from 'node:http';
 
@@ -50,6 +51,8 @@ export class FakeTaiaState {
     this.knownEngines = new Set(['basic', 'standard', 'advanced']);
     // False models a server that predates key archiving: its /keys routes 404.
     this.archiveSupported = true;
+    // Keys whose plain-string (no `forms`) push is skipped, for the #666 re-send path.
+    this.refusePlainKeys = new Set();
     // Archive calls (1-based) to answer with a 500.
     this.failArchiveCalls = new Set();
     this.archiveCallCount = 0;
@@ -164,8 +167,13 @@ export class FakeTaiaState {
         continue;
       }
       const key = entry.has('key') ? entry.get('key') : null;
-      const raw = entry.get('source_text');
+      const forms = entry.get('forms');
+      const raw = forms instanceof Map ? forms.get('other') : entry.get('source_text');
       const sourceText = truthy(raw) ? pyStrip(raw) : '';
+      if (!(forms instanceof Map) && this.refusePlainKeys.has(key)) {
+        skipped.push({ key, reason: 'refused by the test' });
+        continue;
+      }
       if (!sourceText || !truthy(key)) {
         skipped.push({ key, reason: 'source_text and key required' });
         continue;
@@ -174,9 +182,20 @@ export class FakeTaiaState {
       const requested = entry.get('target_languages');
       const targetLanguages = new Set(truthy(requested) ? requested : project.jobs);
       const existing = project.segments.get(key);
+      const isPlural = forms instanceof Map;
+      if (existing !== undefined && Boolean(existing.plural) !== isPlural) {
+        skipped.push({
+          key,
+          reason:
+            `this key is ${existing.plural ? 'plural' : 'singular'}; converting a key between ` +
+            `singular and plural is not supported, so push it under a new key`,
+        });
+        continue;
+      }
 
       if (existing === undefined) {
         project.segments.set(key, {
+          plural: isPlural,
           key,
           sourceText,
           context,

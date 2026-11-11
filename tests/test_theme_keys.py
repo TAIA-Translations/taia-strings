@@ -49,10 +49,10 @@ def _pushed_keys(fake_taia):
     }
 
 
-def test_push_skips_theme_keys_by_default_and_says_so(themed_repo, base_env, run_cli, fake_taia):
+def test_push_theme_skip_skips_theme_keys_and_says_so(themed_repo, base_env, run_cli, fake_taia):
     fake_taia.add_job(PROJECT_ID, "de")
 
-    result = run_cli(["push"], base_env)
+    result = run_cli(["push", "--theme", "skip"], base_env)
 
     assert result.exit_code == 0, result.stderr
     keys = _pushed_keys(fake_taia)
@@ -77,7 +77,7 @@ def test_push_include_theme_from_toml(themed_repo, base_env, run_cli, fake_taia,
     cwd = tmp_path / "cwd"
     cwd.mkdir()
 
-    run_cli(["push"], base_env, cwd=cwd)
+    run_cli(["push", "--theme", "skip"], base_env, cwd=cwd)
     assert "theme.CodeBlock.copy" not in _pushed_keys(fake_taia)
 
     (cwd / "taia-strings.toml").write_text("include_theme = true\n", encoding="utf-8")
@@ -104,7 +104,7 @@ def test_push_of_a_file_with_only_theme_keys_explains_itself(
     _write(repo_dir / "i18n" / "en" / "code.json", THEME_EN)
     fake_taia.add_job(PROJECT_ID, "de")
 
-    result = run_cli(["push"], base_env)
+    result = run_cli(["push", "--theme", "skip"], base_env)
 
     assert result.exit_code == 1
     assert "no translatable entries" in result.stderr
@@ -144,7 +144,7 @@ def test_pull_dry_run_does_not_count_skipped_theme_keys(
     fake_taia.add_job(PROJECT_ID, "de")
     fake_taia.set_translation(PROJECT_ID, "theme.CodeBlock.copy", "de", "Kopieren")
 
-    result = run_cli(["pull", "--locale", "de", "--dry-run", "--json"], base_env)
+    result = run_cli(["pull", "--locale", "de", "--theme", "skip", "--dry-run", "--json"], base_env)
 
     assert result.json()["de"]["written"] == 0
 

@@ -18,16 +18,21 @@ import { isFile } from '../pyutil.js';
 /**
  * @typedef {object} Format
  * @property {string} name
- * @property {(root: string, locale: string, includeTheme?: boolean) => {entries: import('./code_json.js').SourceEntry[], skippedTheme: string[]}} scanSource
+ * @property {(root: string, locale: string, includeTheme?: boolean, opts?: {theme?: string, targets?: string[]}) => {entries: import('./code_json.js').SourceEntry[], skippedTheme: string[], sentTheme?: number}} scanSource
  * @property {(root: string, locale: string, translations: Map<string, any>, opts: {includeTheme?: boolean, approved?: boolean}) => string[] | void} writeTranslations (returns the plural keys it left untouched)
  * @property {(root: string, locale: string) => string} pathForLocale
- * @property {(translations: Map<string, any>, includeTheme: boolean) => [Map<string, any>, string[]]} splitThemeKeys
+ * @property {(root: string, locale: string, sourceLocale: string, translations: Map<string, any>, plurals: Map<string, any>, theme: string, written: Map<string, string>) => {translations: Map<string, any>, plurals: Map<string, any>, dropped: string[], texts: Map<string, string>}} filterTheme pull side of the `theme` setting
+ * @property {boolean} themeAware whether scanSource takes `opts.theme` and `opts.targets` (Docusaurus)
  * @property {(root: string, locale: string) => boolean} hasSource
  * @property {boolean} supportsPlurals
  * @property {import('./md_pages.js').MarkdownPages | null} pages markdown-pages only
  * @property {(key: string) => boolean} ownsKey which of Taia's keys `--archive-missing` may archive
  */
 
+/** Formats without theme keys: nothing to filter. */
+function noFilterTheme(root, locale, sourceLocale, translations, plurals) {
+  return { translations: new Map(translations), plurals: new Map(plurals), dropped: [], texts: new Map() };
+}
 /** Every key-file format answers for every key that is not a page key. */
 const notAPageKey = (key) => !mdPages.isPageKey(key);
 
@@ -36,11 +41,12 @@ function jsonFormat(pattern, sourceLocale) {
   const files = new jsonFiles.JsonFiles(pattern);
   return {
     name: 'json',
+    filterTheme: noFilterTheme,
+    themeAware: false,
     scanSource: (root, locale) => files.scanSource(root, locale),
     writeTranslations: (root, locale, translations) =>
       files.writeTranslations(root, locale, translations, { sourceLocale }),
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
-    splitThemeKeys: (translations) => [new Map(translations), []],
     hasSource: (root, locale) => files.sourcePresent(root, locale),
     supportsPlurals: false,
     pages: null,
@@ -53,11 +59,12 @@ function poFormat(pattern, sourceLocale, sourcePath) {
   const files = new poFiles.PoFiles(pattern, sourcePath, sourceLocale);
   return {
     name: 'po',
+    filterTheme: noFilterTheme,
+    themeAware: false,
     scanSource: (root, locale) => files.scanSource(root, locale),
     writeTranslations: (root, locale, translations, opts) =>
       files.writeTranslations(root, locale, translations, { ...opts, sourceLocale }),
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
-    splitThemeKeys: (translations) => [new Map(translations), []],
     hasSource: (root, locale) => files.hasSource(root, locale),
     supportsPlurals: true,
     pages: null,
@@ -70,11 +77,12 @@ function androidFormat(pattern, sourceLocale) {
   const files = new androidFiles.AndroidFiles(pattern, sourceLocale);
   return {
     name: 'android',
+    filterTheme: noFilterTheme,
+    themeAware: false,
     scanSource: (root, locale) => files.scanSource(root, locale),
     writeTranslations: (root, locale, translations, opts) =>
       files.writeTranslations(root, locale, translations, { ...opts, sourceLocale }),
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
-    splitThemeKeys: (translations) => [new Map(translations), []],
     hasSource: (root, locale) => files.hasSource(root, locale),
     supportsPlurals: true,
     pages: null,
@@ -87,11 +95,12 @@ function iosStringsFormat(pattern, sourceLocale) {
   const files = new iosStrings.IosStrings(pattern, sourceLocale);
   return {
     name: 'ios-strings',
+    filterTheme: noFilterTheme,
+    themeAware: false,
     scanSource: (root, locale) => files.scanSource(root, locale),
     writeTranslations: (root, locale, translations, opts) =>
       files.writeTranslations(root, locale, translations, { ...opts, sourceLocale }),
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
-    splitThemeKeys: (translations) => [new Map(translations), []],
     hasSource: (root, locale) => files.sourcePresent(root, locale),
     supportsPlurals: false,
     pages: null,
@@ -104,11 +113,12 @@ function xcstringsFormat(pattern, sourceLocale, includeStale) {
   const files = new xcstrings.XcStrings(pattern, sourceLocale, includeStale);
   return {
     name: 'xcstrings',
+    filterTheme: noFilterTheme,
+    themeAware: false,
     scanSource: (root, locale) => files.scanSource(root, locale),
     writeTranslations: (root, locale, translations, opts) =>
       files.writeTranslations(root, locale, translations, { ...opts, sourceLocale }),
     pathForLocale: (root, locale) => files.pathForLocale(root, locale),
-    splitThemeKeys: (translations) => [new Map(translations), []],
     hasSource: (root, locale) => files.sourcePresent(root, locale),
     supportsPlurals: true,
     pages: null,
@@ -127,7 +137,8 @@ function markdownPagesFormat(pathOpt, output, frontmatterKeys) {
     scanSource: noKeyFiles,
     writeTranslations: noKeyFiles,
     pathForLocale: (root) => pages.sourceDir(root),
-    splitThemeKeys: (translations) => [new Map(translations), []],
+    filterTheme: noFilterTheme,
+    themeAware: false,
     hasSource: (root) => pages.sourcePresent(root),
     supportsPlurals: false,
     pages,
@@ -140,9 +151,10 @@ const DOCUSAURUS = {
   scanSource: codeJson.scanSource,
   writeTranslations: codeJson.writeTranslations,
   pathForLocale: codeJson.codeJsonPath,
-  splitThemeKeys: codeJson.splitThemeKeys,
+  filterTheme: codeJson.filterTheme,
+  themeAware: true,
   hasSource: (root, locale) => isFile(codeJson.codeJsonPath(root, locale)),
-  supportsPlurals: false,
+  supportsPlurals: true,
   pages: null,
   ownsKey: notAPageKey,
 };

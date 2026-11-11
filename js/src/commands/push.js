@@ -10,7 +10,8 @@ import { TaiaClient } from '../api.js';
 import { ApiError, ArchiveBlockedError, ConfigError, SkippedError } from '../errors.js';
 import { eprint, print } from '../io.js';
 import { dumps } from '../pyjson.js';
-import { pyStr, sortedCp, truthy } from '../pyutil.js';
+import { StateStore } from '../state.js';
+import { pyRepr, pyStr, sortedCp, truthy } from '../pyutil.js';
 
 export const MAX_CHUNK_SIZE = 1000;
 // `push` lists this many missing keys and counts the rest.
@@ -115,13 +116,28 @@ export async function run(args, config, fmt) {
     );
   }
   const client = new TaiaClient(config.baseUrl, config.apiKey);
+  const state = fmt.themeAware ? new StateStore(config.dir) : null;
   // Pages are cut into strings by Taia (read-only), so even a dry run asks it.
   const scan = fmt.pages
     ? await fmt.pages.scan(client, config.projectId, config.dir)
-    : fmt.scanSource(config.dir, sourceLocale, config.includeTheme);
+    : fmt.themeAware
+      ? fmt.scanSource(config.dir, sourceLocale, false, {
+          theme: config.theme,
+          targets: config.locales,
+          written: (loc) => state.getThemeWritten(config.projectId, loc),
+        })
+      : fmt.scanSource(config.dir, sourceLocale, config.theme === 'all');
   const entries = scan.entries;
-  if (scan.skippedTheme.length) {
-    // stderr, so `--json` output stays one object on stdout.
+  if (config.theme === 'missing' && fmt.themeAware) {
+    if (scan.sentTheme || scan.skippedTheme.length) {
+      // stderr, so `--json` output stays one object on stdout.
+      eprint(
+        `note: theme.* keys: sent ${scan.sentTheme} that Docusaurus leaves ` +
+          `untranslated in at least one language, left out ${scan.skippedTheme.length} ` +
+          `it already translates. (set theme = "skip" in taia-strings.toml to send none)`,
+      );
+    }
+  } else if (scan.skippedTheme.length) {
     eprint(
       `note: left out ${scan.skippedTheme.length} theme.* key(s): Docusaurus ` +
         `translates those itself. Pass --include-theme (or set include_theme = ` +
@@ -175,6 +191,10 @@ export async function run(args, config, fmt) {
   let updated = 0;
   const skipped = [];
   let translationVersion = null;
+  const resentPlain = [];
+  // Only Docusaurus' pipe-joined plurals can go back as the plain strings they were.
+  const pluralKeys = new Set(
+    (fmt.themeAware ? entries : []).filter((e) => e.forms && Object.keys(e.forms).length).map((e) => e.key));
   for (const [index, chunk] of chunked.entries()) {
     const payload = chunk.map(entryToSegment);
     let resp;
@@ -194,8 +214,51 @@ export async function run(args, config, fmt) {
     }
     created += resp.has('created') ? resp.get('created') : 0;
     updated += resp.has('updated') ? resp.get('updated') : 0;
-    skipped.push(...(resp.has('skipped') ? resp.get('skipped') : []));
+    // A key Taia holds as a single string cannot become a plural: the server skips it per
+    // item. Send those as the plain strings they always were in a follow-up request, and
+    // do not count them as skipped.
+    const chunkSkipped = resp.has('skipped') ? resp.get('skipped') : [];
+    const rejected = chunkSkipped.filter(
+      (item) => item instanceof Map && pluralKeys.has(item.get('key')) && String(item.get('reason')).includes('this key is singular'),
+    );
+    skipped.push(...chunkSkipped.filter((i) => !rejected.includes(i)));
     translationVersion = resp.has('translation_version') ? resp.get('translation_version') : translationVersion;
+    if (rejected.length) {
+      const names = [...new Set(rejected.map((item) => item.get('key')))];
+      const plain = chunk
+        .filter((e) => names.includes(e.key) && e.forms && Object.keys(e.forms).length)
+        .map((e) => ({ ...e, sourceText: Object.values(e.forms).join('|'), forms: null }));
+      let again;
+      try {
+        again = await client.pushBatch(config.projectId, plain.map(entryToSegment));
+      } catch (e) {
+        if (e instanceof ApiError) {
+          eprint(`push failed re-sending ${plain.length} plural key(s) as plain strings`);
+          report(created, updated, skipped, translationVersion, { asJson: args.json });
+        }
+        throw e;
+      }
+      created += again.has('created') ? again.get('created') : 0;
+      updated += again.has('updated') ? again.get('updated') : 0;
+      const againSkipped = again.has('skipped') ? again.get('skipped') : [];
+      skipped.push(...againSkipped);
+      translationVersion = again.has('translation_version') ? again.get('translation_version') : translationVersion;
+      // A key the server skipped on the re-send too was not sent: its `skipped:` line says so.
+      const notSent = new Set(againSkipped.filter((i) => i instanceof Map).map((i) => i.get('key')));
+      for (const n of names) if (!notSent.has(n) && !resentPlain.includes(n)) resentPlain.push(n);
+    }
+  }
+
+  if (resentPlain.length) {
+    const shown = resentPlain.slice(0, MISSING_KEYS_SHOWN).map(pyRepr).join(', ');
+    const more = resentPlain.length - MISSING_KEYS_SHOWN;
+    eprint(
+      `note: ${resentPlain.length} key(s) are plurals in your files but single strings in ` +
+        `Taia, which cannot convert them: ${shown}` +
+        (more > 0 ? ` and ${more} more` : '') +
+        '. They were sent as plain strings and stay single strings; to translate them ' +
+        'form by form, push them under a new key.',
+    );
   }
 
   // The upload ran to the end without an API failure. Only a *clean* upload is a

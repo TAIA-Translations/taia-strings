@@ -94,7 +94,7 @@ test('defaults', (t) => {
   assert.equal(c.format, 'docusaurus-code-json');
   assert.equal(c.path, null);
   assert.equal(c.sourcePath, null);
-  assert.equal(c.includeTheme, false);
+  assert.equal(c.theme, 'missing');
   assert.equal(c.archiveMissing, false);
 });
 
@@ -111,7 +111,7 @@ test('flags override: --include-theme, --archive-missing, --no-archive-missing',
   const base = 'project_id = "p"\narchive_missing = true\n';
   assert.equal(cfg(t, base, args({ apiKey: 'k' })).archiveMissing, true);
   assert.equal(cfg(t, base, args({ apiKey: 'k', noArchiveMissing: true })).archiveMissing, false);
-  assert.equal(cfg(t, 'project_id = "p"\n', args({ apiKey: 'k', includeTheme: true })).includeTheme, true);
+  assert.equal(cfg(t, 'project_id = "p"\n', args({ apiKey: 'k', includeTheme: true })).theme, 'all');
 });
 
 test('the path flag beats the TOML path, an empty flag path is kept', (t) => {

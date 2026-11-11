@@ -465,7 +465,7 @@ def test_blocked_error_mentions_include_theme_when_theme_keys_are_missing(
 ):
     _theme_project(repo_dir, fake_taia)
 
-    result = run_cli(["push", "--archive-missing"], base_env)
+    result = run_cli(["push", "--theme", "skip", "--archive-missing"], base_env)
 
     assert result.exit_code == 2
     assert "25 of them are theme.* keys this push leaves out" in result.stderr
@@ -475,7 +475,7 @@ def test_blocked_error_mentions_include_theme_when_theme_keys_are_missing(
 def test_blocked_dry_run_mentions_include_theme(repo_dir, base_env, run_cli, fake_taia):
     _theme_project(repo_dir, fake_taia)
 
-    result = run_cli(["push", "--dry-run", "--archive-missing"], base_env)
+    result = run_cli(["push", "--theme", "skip", "--dry-run", "--archive-missing"], base_env)
 
     assert "Would refuse to archive 25" in result.stdout
     assert "25 of them are theme.* keys this push leaves out" in result.stdout

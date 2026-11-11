@@ -17,6 +17,18 @@ from . import android_files, code_json, ios_strings, json_files, md_pages, po_fi
 from .code_json import SourceEntry, SourceScan
 
 
+def _no_filter_theme(
+    root: str | Path,
+    locale: str,
+    source_locale: str,
+    translations: dict[str, str],
+    plurals: dict[str, dict[str, str]],
+    theme: str,
+    written: dict[str, str],
+) -> tuple[dict[str, str], dict[str, dict[str, str]], list[str], dict[str, str]]:
+    return dict(translations), dict(plurals), [], {}
+
+
 @dataclass(frozen=True)
 class Format:
     name: str
@@ -26,10 +38,15 @@ class Format:
     # Like read_source_entries, but also says which keys it left out as theme
     # labels, so push can tell the user instead of silently sending fewer keys.
     scan_source: Callable[..., SourceScan] = code_json.scan_source
-    # (translations, include_theme) -> (kept, dropped keys)
-    split_theme_keys: Callable[..., tuple[dict[str, str], list[str]]] = (
-        code_json.split_theme_keys
+    # Pull side of the `theme` setting: (root, locale, source_locale, translations, plurals,
+    # theme, written) -> (translations, plurals, dropped keys, theme texts). Only Docusaurus
+    # has theme keys.
+    filter_theme: Callable[..., tuple[dict, dict, list[str], dict]] = (
+        _no_filter_theme
     )
+    # Whether `scan_source` takes `theme=` and `targets=` (Docusaurus) instead of
+    # `include_theme=`.
+    theme_aware: bool = False
     # (root, locale) -> whether the source locale has anything to read. None:
     # `path_for_locale(...)` is a file that must exist.
     source_present: Callable[[str | Path, str], bool] | None = None
@@ -49,12 +66,6 @@ class Format:
         return self.path_for_locale(root, locale).is_file()
 
 
-def _no_theme_keys(
-    translations: dict[str, str], include_theme: bool
-) -> tuple[dict[str, str], list[str]]:
-    return dict(translations), []
-
-
 def json_format(path: str, source_locale: str) -> Format:
     """The generic `json` format for one `path` pattern (see `json_files`)."""
     files = json_files.JsonFiles(path)
@@ -64,7 +75,6 @@ def json_format(path: str, source_locale: str) -> Format:
         write_translations=partial(files.write_translations, source_locale=source_locale),
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
-        split_theme_keys=_no_theme_keys,
         source_present=files.source_present,
     )
 
@@ -78,7 +88,6 @@ def po_format(path: str, source_locale: str, source_path: str | None = None) -> 
         write_translations=partial(files.write_translations, source_locale=source_locale),
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
-        split_theme_keys=_no_theme_keys,
         supports_plurals=True,
     )
 
@@ -92,7 +101,6 @@ def android_format(path: str, source_locale: str) -> Format:
         write_translations=partial(files.write_translations, source_locale=source_locale),
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
-        split_theme_keys=_no_theme_keys,
         supports_plurals=True,
     )
 
@@ -106,7 +114,6 @@ def ios_strings_format(path: str, source_locale: str) -> Format:
         write_translations=partial(files.write_translations, source_locale=source_locale),
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
-        split_theme_keys=_no_theme_keys,
         source_present=files.source_present,
     )
 
@@ -120,7 +127,6 @@ def xcstrings_format(path: str, source_locale: str, include_stale: bool = False)
         write_translations=partial(files.write_translations, source_locale=source_locale),
         path_for_locale=files.path_for_locale,
         scan_source=files.scan_source,
-        split_theme_keys=_no_theme_keys,
         source_present=files.source_present,
         supports_plurals=True,
     )
@@ -141,7 +147,6 @@ def markdown_pages_format(
         write_translations=_no_key_files,
         path_for_locale=lambda root, locale: pages.source_dir(root),
         scan_source=_no_key_files,
-        split_theme_keys=_no_theme_keys,
         source_present=pages.source_present,
         pages=pages,
         owns_key=md_pages.is_page_key,
@@ -154,6 +159,9 @@ FORMATS: dict[str, Format] = {
         read_source_entries=code_json.read_source_entries,
         write_translations=code_json.write_translations,
         path_for_locale=code_json.code_json_path,
+        filter_theme=code_json.filter_theme,
+        theme_aware=True,
+        supports_plurals=True,
     ),
 }
 

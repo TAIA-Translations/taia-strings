@@ -1,0 +1,32 @@
+{
+  "homepage.title": {
+    "message": "Alles übersetzen"
+  },
+  "theme.common.skipToMainContent": {
+    "message": "Zum Hauptinhalt springen"
+  },
+  "theme.CodeBlock.copy": {
+    "message": "Kopieren"
+  },
+  "theme.docs.breadcrumbs.navAriaLabel": {
+    "message": "Breadcrumbs"
+  },
+  "theme.SearchBar.label": {
+    "message": "Suche"
+  },
+  "theme.tags.tagsPageTitle": {
+    "message": "Tags"
+  },
+  "theme.blog.paginator.navAriaLabel": {
+    "message": "Navigation der Blog-Liste"
+  },
+  "theme.blog.author.pageTitle": {
+    "message": "{authorName} - {nPosts}"
+  },
+  "theme.SearchPage.documentsFound.plurals": {
+    "message": "1 document found|{count} documents found"
+  },
+  "theme.blog.post.plurals": {
+    "message": "Ein Beitrag|{count} Beiträge"
+  }
+}

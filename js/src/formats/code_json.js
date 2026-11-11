@@ -5,14 +5,20 @@
 // a plugin or theme folder. Keys from `code.json` stay bare; keys from any other
 // file are sent as `<path relative to i18n/<locale>/>#<key>`.
 //
-// Keys starting `theme.` are Docusaurus' own labels and are skipped on push and on
-// pull unless `include_theme` is set.
+// Keys starting `theme.` are Docusaurus' own labels. It translates some of them, not all
+// (#666), so the `theme` setting has three modes: `skip`, `missing` (the default: only the
+// keys Docusaurus leaves untranslated in a locale) and `all`.
+//
+// Docusaurus plurals (#666): a key whose last segment is `plurals` and whose message is
+// pipe-joined is one plural key, its forms in the order zero, one, two, few, many, other
+// cut down to the locale's `Intl.PluralRules` categories.
 
 import fs from 'node:fs';
 import path from 'node:path';
 
 import { ConfigError } from '../errors.js';
 import { eprint } from '../io.js';
+import { CLDR_CATEGORIES } from './po_files.js';
 import { JSONDecodeError, Raw, dumps, loads } from '../pyjson.js';
 import {
   encodeUtf8,
@@ -139,7 +145,7 @@ function isThemeKey(key) {
 }
 
 /**
- * Drop `theme.*` keys unless asked to keep them.
+ * Drop `theme.*` keys unless asked to keep them (the writer's last line of defence).
  * @param {Map<string, any>} translations
  * @returns {[Map<string, any>, string[]]} kept, dropped keys
  */
@@ -152,6 +158,142 @@ export function splitThemeKeys(translations, includeTheme) {
     else kept.set(serverKey, text);
   }
   return [kept, dropped];
+}
+
+const CANONICAL_CATEGORIES = ['zero', 'one', 'two', 'few', 'many', 'other'];
+const PLACEHOLDER = /\{[^{}]*\}/g;
+
+/**
+ * The locale's plural categories in Docusaurus' order, or null if the table lacks it.
+ * @param {string} locale
+ * @returns {string[] | null}
+ */
+export function pluralCategories(locale) {
+  const tag = locale.replace(/^[\s\x1c-\x1f\x85]+|[\s\x1c-\x1f\x85]+$/g, '').toLowerCase().replace(/_/g, '-');
+  const cats = CLDR_CATEGORIES.get(tag) ?? CLDR_CATEGORIES.get(tag.split(/[-_]/)[0]);
+  if (!cats) return null;
+  return CANONICAL_CATEGORIES.filter((c) => cats.includes(c));
+}
+
+/**
+ * The pipe-joined message and no missing categories, or null and the categories the export
+ * lacks (an empty list for a locale the table does not know).
+ * @param {string} locale
+ * @param {Map<string, any>} forms
+ * @returns {[string | null, string[]]}
+ */
+export function joinPlural(locale, forms) {
+  const cats = pluralCategories(locale);
+  if (cats === null) return [null, []];
+  const absent = cats.filter((c) => typeof forms.get(c) !== 'string' || !forms.get(c));
+  if (absent.length) return [null, absent];
+  return [cats.map((c) => forms.get(c)).join('|'), []];
+}
+
+/** A Docusaurus plural: the key's last segment is `plurals` and the message has a `|`. */
+export function isPluralKey(key, message) {
+  return key.split('.').pop() === 'plurals' && message.includes('|');
+}
+
+/** False for a message that is only placeholders and punctuation: nothing to translate. */
+function hasLetters(message) {
+  return /\p{L}/u.test(message.replace(PLACEHOLDER, ''));
+}
+
+function messageOf(value) {
+  if (value instanceof Map) value = value.has('message') ? value.get('message') : null;
+  return typeof value === 'string' ? value : null;
+}
+
+/**
+ * Is this theme key still a gap in the locale's file? Only a key that is PRESENT can be: an
+ * absent key (or a locale with no file) is filled in by Docusaurus from the translations it
+ * ships, and the file only overrides them. A present message is a gap when it is
+ * byte-identical to the source's, or equals the text this tool wrote into it last time
+ * (`written`, from the state file). A message with no letters is never a gap.
+ * @param {string | null} sourceMessage
+ * @param {string | null} [written]
+ */
+export function themeKeyMissing(targetRaw, key, sourceMessage, written = null) {
+  if (sourceMessage !== null && !hasLetters(sourceMessage)) return false;
+  const current = messageOf(targetRaw.has(key) ? targetRaw.get(key) : null);
+  if (!current) return false;
+  return current === sourceMessage || (written !== null && current === written);
+}
+
+/** The note for a locale whose file has no theme.* keys to judge Docusaurus by. */
+export function lacksThemeNote(locale) {
+  return (
+    `note: ${locale}: i18n/${locale}/code.json is missing or has no theme.* keys, so what ` +
+    `Docusaurus already translates cannot be told; no theme.* keys are sent or written ` +
+    `for it. Run \`npm run write-translations -- --locale ${locale}\`, then ` +
+    `\`taia-strings pull --full\` (a delta pull will not fetch the keys left out now).`
+  );
+}
+
+function lacksThemeKeys(raw) {
+  return ![...raw.keys()].some(isThemeKey);
+}
+
+/** Locale folders under `i18n/` other than the source, for a project with no `locales`. */
+export function discoverLocales(root, sourceLocale) {
+  const base = joinPath(root, 'i18n');
+  if (!isDir(base)) return [];
+  return sortedCp(
+    fs.readdirSync(base).filter((n) => !n.startsWith('.') && n !== sourceLocale && isDir(path.join(base, n))),
+  );
+}
+
+/**
+ * Pull side of the `theme` setting: which theme keys may be written into this locale.
+ *
+ * `all` keeps everything, `skip` drops every theme key, `missing` keeps a theme key only if
+ * the locale still lacks Docusaurus' translation of it, or if the text in the file is the one
+ * an earlier pull wrote (`written`, from the state file).
+ *
+ * @param {Map<string, string>} written server key -> last text written
+ * @returns {{translations: Map<string, any>, plurals: Map<string, any>, dropped: string[], texts: Map<string, string>}}
+ */
+export function filterTheme(root, locale, sourceLocale, translations, plurals, theme, written) {
+  const cache = new Map();
+  const rawOf = (loc, rel) => {
+    const ck = `${loc}\0${rel}`;
+    if (!cache.has(ck)) {
+      const target = safeTarget(root, loc, rel);
+      cache.set(ck, target === null ? new Map() : loadRaw(target));
+    }
+    return cache.get(ck);
+  };
+  const keep = (serverKey) => {
+    const [rel, key] = splitKey(serverKey);
+    if (!isThemeKey(key)) return true;
+    if (theme === 'skip') return false;
+    if (theme === 'all' || safeTarget(root, locale, rel) === null) return true;
+    const targetRaw = rawOf(locale, rel);
+    const sourceRaw = rawOf(sourceLocale, rel);
+    const source = messageOf(sourceRaw.has(key) ? sourceRaw.get(key) : null);
+    return themeKeyMissing(targetRaw, key, source, written.has(serverKey) ? written.get(serverKey) : null);
+  };
+  if (theme === 'missing' && [...translations.keys(), ...plurals.keys()].some((k) => isThemeKey(splitKey(k)[1]))) {
+    const code = safeTarget(root, locale, CODE_JSON);
+    if (code !== null && lacksThemeKeys(loadRaw(code))) eprint(lacksThemeNote(locale));
+  }
+  const dropped = [...translations.keys(), ...plurals.keys()].filter((k) => !keep(k));
+  const drop = new Set(dropped);
+  const keptT = new Map([...translations].filter(([k]) => !drop.has(k)));
+  const keptP = new Map([...plurals].filter(([k]) => !drop.has(k)));
+  const texts = new Map();
+  if (theme !== 'skip') {
+    for (const [k, v] of keptT) {
+      if (isThemeKey(splitKey(k)[1]) && typeof v === 'string' && v) texts.set(k, v);
+    }
+    for (const [k, forms] of keptP) {
+      if (!isThemeKey(splitKey(k)[1])) continue;
+      const [joined] = joinPlural(locale, forms);
+      if (joined) texts.set(k, joined);
+    }
+  }
+  return { translations: keptT, plurals: keptP, dropped, texts };
 }
 
 /**
@@ -287,13 +429,45 @@ export function safeTarget(root, locale, relPath) {
 
 /**
  * Read every translation file of the source locale for `push`.
- * @returns {{entries: SourceEntry[], skippedTheme: string[]}}
+ *
+ * `opts.theme` (`skip`, `missing` or `all`) takes over from `includeTheme` when given. In
+ * `missing` mode a theme key is kept if at least one of `opts.targets` (default: the other
+ * locale folders under `i18n/`) still has it as a gap (see `themeKeyMissing`);
+ * `opts.written(locale)` gives the texts an earlier pull wrote for that locale.
+ *
+ * @returns {{entries: SourceEntry[], skippedTheme: string[], sentTheme: number}}
  */
-export function scanSource(root, locale, includeTheme = false) {
+export function scanSource(root, locale, includeTheme = false, opts = {}) {
+  const theme = opts.theme ?? (includeTheme ? 'all' : 'skip');
+  const given = opts.targets ?? [];
+  const targetLocales = (given.length ? given : discoverLocales(root, locale)).filter((t) => t !== locale);
+  const sourceCats = pluralCategories(locale);
   const entries = [];
   const skippedTheme = [];
+  let sentTheme = 0;
+  const targetCache = new Map();
+  const writtenCache = new Map();
+  const writtenTexts = (loc) => {
+    if (!writtenCache.has(loc)) writtenCache.set(loc, opts.written ? opts.written(loc) : new Map());
+    return writtenCache.get(loc);
+  };
+  const targetRaw = (loc, relPath) => {
+    const ck = `${loc}\0${relPath}`;
+    if (!targetCache.has(ck)) {
+      let raw;
+      try {
+        raw = loadRaw(joinPath(root, 'i18n', loc, relPath));
+      } catch (e) {
+        if (!(e instanceof ConfigError)) throw e;
+        eprint(`warning: ${e.message}; treating it as having no theme.* keys`);
+        raw = new Map();
+      }
+      targetCache.set(ck, raw);
+    }
+    return targetCache.get(ck);
+  };
   for (const relPath of translationFiles(root, locale)) {
-    for (const entry of readFileEntries(joinPath(root, 'i18n', locale, relPath))) {
+    for (let entry of readFileEntries(joinPath(root, 'i18n', locale, relPath))) {
       const serverKey = makeKey(relPath, entry.key);
       if (relPath === CODE_JSON && PATHED_KEY.test(entry.key)) {
         // Bare keys and path keys share one namespace; this one would be read back
@@ -305,14 +479,52 @@ export function scanSource(root, locale, includeTheme = false) {
         );
         continue;
       }
-      if (!includeTheme && isThemeKey(entry.key)) {
-        skippedTheme.push(serverKey);
-        continue;
+      if (isThemeKey(entry.key)) {
+        if (
+          theme === 'skip' ||
+          (theme === 'missing' &&
+            !targetLocales.some((t) =>
+              themeKeyMissing(
+                targetRaw(t, relPath),
+                entry.key,
+                entry.sourceText,
+                writtenTexts(t).has(serverKey) ? writtenTexts(t).get(serverKey) : null,
+              ),
+            ))
+        ) {
+          skippedTheme.push(serverKey);
+          continue;
+        }
+        sentTheme++;
+      }
+      if (isPluralKey(entry.key, entry.sourceText)) {
+        const parts = entry.sourceText.split('|');
+        if (sourceCats !== null && parts.length === sourceCats.length) {
+          const forms = {};
+          sourceCats.forEach((c, i) => {
+            forms[c] = parts[i];
+          });
+          entry = { ...entry, sourceText: forms.other, forms };
+        } else {
+          const expected =
+            sourceCats !== null
+              ? `${sourceCats.length} (${sourceCats.join(', ')})`
+              : `an unknown number for ${locale}`;
+          eprint(
+            `warning: ${pyRepr(serverKey)} looks like a Docusaurus plural but has ` +
+              `${parts.length} forms and ${locale} has ${expected}; sent as a plain string`,
+          );
+        }
       }
       entries.push({ ...entry, key: serverKey });
     }
   }
-  return { entries, skippedTheme };
+  if (theme === 'missing' && (sentTheme || skippedTheme.length)) {
+    for (const loc of targetLocales) {
+      if (lacksThemeKeys(targetRaw(loc, CODE_JSON))) eprint(lacksThemeNote(loc));
+    }
+  }
+  return { entries, skippedTheme, sentTheme };
 }
 
 /**
@@ -359,11 +571,30 @@ function readFileEntries(file) {
  * @param {string} root
  * @param {string} locale
  * @param {Map<string, any>} translations
- * @param {{includeTheme?: boolean, approved?: boolean}} [opts]
+ * `opts.plurals` is `{key: {cldr_category: text}}` from the export. Each is written as one
+ * pipe-joined message in the locale's category order; one that lacks a category the locale
+ * needs is not written, and the keys left alone are returned.
+ *
+ * @param {{includeTheme?: boolean, approved?: boolean, plurals?: Map<string, any>, language?: string}} [opts]
+ * @returns {string[]}
  */
 export function writeTranslations(root, locale, translations, opts = {}) {
   const includeTheme = opts.includeTheme ?? false;
   [translations] = splitThemeKeys(translations, includeTheme);
+  translations = new Map(translations);
+  const held = [];
+  for (const [key, forms] of splitThemeKeys(opts.plurals ?? new Map(), includeTheme)[0]) {
+    const [joined, absent] = joinPlural(locale, forms);
+    if (joined === null) {
+      const reason = absent.length
+        ? `Taia sent no text for ${absent.join(', ')}, which ${locale} needs`
+        : `no plural categories known for ${locale}`;
+      eprint(`warning: ${locale}: left ${pyRepr(key)} untouched: ${reason}`);
+      held.push(key);
+      continue;
+    }
+    translations.set(key, joined);
+  }
 
   /** @type {Map<string, Map<string, any>>} */
   const byFile = new Map();
@@ -418,4 +649,5 @@ export function writeTranslations(root, locale, translations, opts = {}) {
     fs.writeFileSync(tmp, encodeUtf8(body));
     fs.renameSync(tmp, file);
   }
+  return held;
 }

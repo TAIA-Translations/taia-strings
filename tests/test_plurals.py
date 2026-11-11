@@ -1294,10 +1294,16 @@ def _apply(root, fmt_name, locale, language, plurals, cursor_log):
         def set_cursor(self, project, loc, version):
             cursor_log.append((loc, version))
 
+        def get_theme_written(self, project, loc):
+            return {}
+
+        def set_theme_written(self, project, loc, texts):
+            pass
+
         def save(self):
             pass
 
-    config = SimpleNamespace(dir=root, include_theme=False, project_id="p")
+    config = SimpleNamespace(dir=root, theme="missing", source_locale="en", project_id="p")
     fmt = get_format(fmt_name, "{locale}.po" if fmt_name == "po" else None, "en")
     args = Namespace(dry_run=False, preview=False)
     payload = {"translation_version": 7, "translations": {}, "plurals": plurals}
@@ -1427,6 +1433,12 @@ def test_pull_writes_the_accepted_key_beside_a_held_one(tmp_path, capsys):
         def set_cursor(self, project, loc, version):
             log.append((loc, version))
 
+        def get_theme_written(self, project, loc):
+            return {}
+
+        def set_theme_written(self, project, loc, texts):
+            pass
+
         def save(self):
             pass
 
@@ -1436,7 +1448,8 @@ def test_pull_writes_the_accepted_key_beside_a_held_one(tmp_path, capsys):
         "plurals": {"cart_items": {"one": "%d a", "other": "%d b"}},
     }
     report = pull._apply_payload(
-        SimpleNamespace(dir=root, include_theme=False, project_id="p"), _and_fmt(), _State(),
+        SimpleNamespace(dir=root, theme="missing", source_locale="en", project_id="p"),
+        _and_fmt(), _State(),
         "pl", "pl", payload, Namespace(dry_run=False, preview=False),
     )
     assert report["written"] == 1 and log == [("pl", 3)]
@@ -1455,12 +1468,19 @@ def test_pull_preview_does_not_list_a_held_plural_as_written(tmp_path, capsys):
         def set_cursor(self, *a):
             raise AssertionError("preview must not move the cursor")
 
+        def get_theme_written(self, project, loc):
+            return {}
+
+        def set_theme_written(self, project, loc, texts):
+            pass
+
         def save(self):
             pass
 
     payload = {"translations": {}, "plurals": {"cart_items": {"one": "%d a", "other": "%d b"}}}
     pull._apply_payload(
-        SimpleNamespace(dir=root, include_theme=False, project_id="p"), _and_fmt(), _State(),
+        SimpleNamespace(dir=root, theme="missing", source_locale="en", project_id="p"),
+        _and_fmt(), _State(),
         "pl", "pl", payload, Namespace(dry_run=False, preview=True),
     )
     err = capsys.readouterr().err

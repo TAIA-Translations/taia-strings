@@ -139,12 +139,6 @@ def _apply_payload(
             "delta": False,
         }
 
-    # Docusaurus' own theme.* labels are never written (#406) unless the user
-    # opted in: an old project may still hold them on the server, and an
-    # approved one must not overwrite the translation Docusaurus maintains.
-    translations, skipped_theme = fmt.split_theme_keys(
-        payload.get("translations") or {}, config.include_theme
-    )
     # Plural keys come in their own object, {key: {cldr_category: text}}; `translations`
     # is singular-only. A malformed value for one key is ignored, not the whole export.
     raw_plurals = payload.get("plurals")
@@ -152,6 +146,18 @@ def _apply_payload(
         {k: v for k, v in raw_plurals.items() if isinstance(k, str) and isinstance(v, dict)}
         if isinstance(raw_plurals, dict)
         else {}
+    )
+    # Docusaurus' own theme.* labels (#406, #666): never written in `skip`; in `missing`
+    # only where this locale still lacks Docusaurus' translation (or holds what an earlier
+    # pull wrote), so a translation Docusaurus maintains is never overwritten.
+    translations, plurals, skipped_theme, theme_texts = fmt.filter_theme(
+        config.dir,
+        locale,
+        config.source_locale,
+        payload.get("translations") or {},
+        plurals,
+        config.theme,
+        state.get_theme_written(config.project_id, locale),
     )
     is_delta = bool(payload.get("delta"))
     removed = payload.get("removed") or [] if is_delta else []
@@ -210,7 +216,7 @@ def _apply_payload(
             config.dir,
             locale,
             translations,
-            include_theme=config.include_theme,
+            include_theme=True,  # filter_theme already applied the `theme` setting
             approved=not args.preview,
             **extra,
         )
@@ -242,12 +248,23 @@ def _apply_payload(
                 f"warning: {locale}: --preview wrote {len(written)} key(s) at every "
                 f"review status, approved or not: {shown}. A later pull will not "
                 f"remove them; discard this checkout or revert the file before "
-                f"publishing.",
+                f"publishing."
+                + (
+                    " Theme keys it wrote will not be updated by later pulls in this "
+                    "checkout."
+                    if any(k in theme_texts for k in written)
+                    else ""
+                ),
                 file=sys.stderr,
             )
-    elif translation_version is not None:
-        state.set_cursor(config.project_id, locale, translation_version)
-        state.save()
+    else:
+        if translation_version is not None:
+            state.set_cursor(config.project_id, locale, translation_version)
+        # What this pull put into theme keys, so a later pull still updates them (#666).
+        texts = {k: v for k, v in theme_texts.items() if k not in held}
+        state.set_theme_written(config.project_id, locale, texts)
+        if translation_version is not None or texts:
+            state.save()
 
     return {
         "unchanged": False,

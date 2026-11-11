@@ -1,0 +1,29 @@
+{
+  "homepage.title": {
+    "message": "Prevedi karkoli"
+  },
+  "theme.common.skipToMainContent": {
+    "message": "Preskoči na glavno vsebino"
+  },
+  "theme.CodeBlock.copy": {
+    "message": "Kopiraj"
+  },
+  "theme.docs.breadcrumbs.navAriaLabel": {
+    "message": "Drobtine"
+  },
+  "theme.SearchBar.label": {
+    "message": "Search"
+  },
+  "theme.tags.tagsPageTitle": {
+    "message": "Oznake"
+  },
+  "theme.blog.author.pageTitle": {
+    "message": "{authorName} - {nPosts}"
+  },
+  "theme.blog.post.plurals": {
+    "message": "Ena objava|Dve objavi|{count} objave|{count} objav"
+  },
+  "theme.SearchPage.documentsFound.plurals": {
+    "message": "1 document found|{count} documents found"
+  }
+}

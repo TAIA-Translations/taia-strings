@@ -141,7 +141,7 @@ export function pluralRules(language) {
 // taia-cat pins): `Locale.parse(tag).plural_form` keys plus `other`. This is what Android's ICU
 // uses at runtime, unlike the gettext rows above (which fold `many` into `other`). The same table
 // is in taia_strings/formats/po_files.py; keep them identical. A language not listed has none.
-const CLDR_CATEGORIES = new Map([
+export const CLDR_CATEGORIES = new Map([
   ...['id', 'ja', 'km', 'ko', 'lo', 'ms', 'my', 'th', 'vi', 'zh'].map((t) => [t, ['other']]),
   ...['af', 'am', 'az', 'bg', 'bn', 'da', 'de', 'el', 'en', 'et', 'eu', 'fa', 'fi', 'fil', 'gl', 'gu', 'hi', 'hu', 'hy', 'is', 'ka', 'kk', 'kn', 'lb', 'mk', 'ml', 'mn', 'mr', 'nb', 'ne', 'nl', 'nn', 'no', 'si', 'sq', 'sv', 'sw', 'ta', 'te', 'tr', 'ur', 'uz', 'zu'].map((t) => [t, ['one', 'other']]),
   ...['ca', 'es', 'fr', 'it', 'pt', 'pt-br', 'pt-pt'].map((t) => [t, ['one', 'many', 'other']]),

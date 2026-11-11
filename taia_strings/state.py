@@ -13,11 +13,17 @@ how many of them share a Taia language.
   "version": 2,
   "projects": {
     "<project_id>": {
-      "<locale>": {"cursor": 412}
+      "<locale>": {"cursor": 412, "theme_written": {"theme.SearchBar.label": "Iskanje"}}
     }
   }
 }
 ```
+
+`theme_written` (optional, #666) is, per Docusaurus `theme.*` key, the last text this CLI
+wrote into that locale's file. A pull in `theme = "missing"` mode overwrites a theme key
+only while the file still holds the English source or exactly that text, so Docusaurus' own
+translations are never touched but an updated translation of a key we filled in still lands.
+A file without the field loads as before.
 
 Only plain pulls write a cursor; `--preview` never touches state (see
 `commands/pull.py`). A version-1 file, or any version this code does not
@@ -103,7 +109,16 @@ class StateStore:
                         file=sys.stderr,
                     )
                     cursor = None
-                clean_locales[locale] = {"cursor": cursor}
+                clean_entry: dict = {"cursor": cursor}
+                theme_written = entry.get("theme_written")
+                if isinstance(theme_written, dict):
+                    good = {
+                        k: v for k, v in theme_written.items()
+                        if isinstance(k, str) and isinstance(v, str)
+                    }
+                    if good:
+                        clean_entry["theme_written"] = good
+                clean_locales[locale] = clean_entry
             clean[project_id] = clean_locales
         return clean
 
@@ -117,6 +132,13 @@ class StateStore:
 
     def set_cursor(self, project_id: str, locale: str, version: int) -> None:
         self._entry(project_id, locale)["cursor"] = version
+
+    def get_theme_written(self, project_id: str, locale: str) -> dict[str, str]:
+        return dict(self._projects.get(project_id, {}).get(locale, {}).get("theme_written", {}))
+
+    def set_theme_written(self, project_id: str, locale: str, texts: dict[str, str]) -> None:
+        if texts:
+            self._entry(project_id, locale).setdefault("theme_written", {}).update(texts)
 
     def save(self) -> None:
         """Write the state file atomically (temp file + `os.replace`)."""
