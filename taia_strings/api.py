@@ -152,8 +152,9 @@ class TaiaClient:
         Never sends `format`: the server only supports `format=json` and the
         spec is explicit that the CLI must not send the parameter at all.
         `status` / `since_version` are only included when set, so an unset
-        `status` gets the server's own default (`all`) rather than the CLI
-        silently picking one for it.
+        `status` gets the server's own default rather than the CLI silently
+        picking one for it. That default is `approved` since taia-ops#733
+        (it was `all` before); `pull` always sends a status explicitly.
         """
         params = {"language": language}
         if status is not None:
