@@ -4,25 +4,92 @@ A command-line tool for pushing UI strings to Taia and pulling translations back
 in your own repo or CI. It talks to the public Taia API with your own API key and holds none
 of Taia's own secrets; it isn't a Taia service, it's a client of one.
 
-It understands five formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
-default, the ones `npm run write-translations` produces), plain JSON locale files of the
-kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below),
-gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
-see "Gettext PO files" below), and Android `strings.xml` (`format = "android"`, see
-"Android strings.xml" below), Apple `.strings` files (`format = "ios-strings"`, see
-"iOS and macOS .strings" below), and Xcode String Catalogs (`format = "xcstrings"`, see
-"Xcode String Catalogs" below).
-Push reads your
-source-locale files (English by default) and sends them to Taia. Translate asks Taia to
-machine-translate what is still untranslated. Pull writes approved translations back into
-each target locale's files.
+Push reads your source-locale files (English by default) and sends them to Taia. Translate
+asks Taia to machine-translate what is still untranslated. Pull writes approved translations
+back into each target locale's files.
 
-Which files: `code.json`, plus every `*.json` directly inside a plugin or theme folder,
+## Quick start
+
+1. **Install it.**
+
+   ```
+   pip install taia-strings
+   # or
+   npm install -g taia-strings
+   ```
+
+   It isn't published to PyPI or npm yet, so those two commands won't work today. See
+   "Install" and "Install with npm" below for the route that does.
+
+2. **Create a Strings project and an API key** in the Taia app, and note the project id.
+   The key goes in an environment variable, never in a file you commit:
+
+   ```
+   export TAIA_API_KEY="..."
+   ```
+
+3. **Add `taia-strings.toml`** at the root of your repo:
+
+   ```toml
+   project_id = "00000000-0000-0000-0000-000000000000"
+   source_locale = "en"
+   locales = ["sl", "de"]
+
+   [locale_map]
+   # your locale folder name -> the Taia language code, where they differ
+   "sl" = "sl-SI"
+   "de" = "de-DE"
+   ```
+
+   Taia's language codes usually carry a region (`de-DE`), so `locale_map` says which of your
+   folders is which. The project page in Taia shows a ready-made `taia-strings.toml` for your
+   project under **Connect your code**; copying that one is the easiest start. The default
+   format is Docusaurus. For anything else, add `format = "json"` (or another value from
+   "Supported formats"), and a `path` if your files aren't where that format's default expects.
+
+4. **Run it.**
+
+   ```
+   taia-strings push        # send your source strings to Taia
+   taia-strings translate   # machine-translate what is still untranslated (spends credits)
+   taia-strings pull        # write approved translations into your locale files
+   taia-strings status      # show what the next pull would do
+   ```
+
+5. **Run it on a schedule** if you want pulls to arrive as merge requests. A GitLab CI
+   template is included; see "Running it on a schedule" below. There is no GitHub Action yet.
+
+**Contents:** [Supported formats](#supported-formats) | [Install](#install) |
+[Install with npm](#install-with-npm) | [Configure](#configure) |
+[The four commands](#the-four-commands) | [Running it on a schedule](#running-it-on-a-schedule) |
+[Exit codes](#exit-codes) | [Things that will bite you](#things-that-will-bite-you) |
+[License](#license)
+
+## Supported formats
+
+Set the format with `format` in `taia-strings.toml` or `--format` on `push` and `pull`.
+
+| `format` | What it is | Default path |
+|---|---|---|
+| `docusaurus-code-json` (default) | The JSON files Docusaurus keeps under `i18n/<locale>/`, as `npm run write-translations` produces them. See [Which files](#which-files) | `i18n/<locale>/code.json` and the plugin and theme folders beside it |
+| [`json`](#plain-json-files-i18next-react-intl-vue-i18n) | Plain JSON locale files (i18next, react-intl, vue-i18n) | `{locale}.json` |
+| [`po`](#gettext-po-files-django-wordpress-python-php) | Gettext PO files (Django, WordPress, most Python and PHP apps) | `{locale}.po` |
+| [`android`](#android-stringsxml) | Android `strings.xml` | `app/src/main/res/values{qualifier}/strings.xml` |
+| [`ios-strings`](#ios-and-macos-strings) | Apple `.strings` files | `{locale}.lproj/Localizable.strings` |
+| [`xcstrings`](#xcode-string-catalogs) | Xcode String Catalogs | `Localizable.xcstrings` |
+| [`markdown-pages`](#markdown-pages) | Whole Markdown pages, such as a Docusaurus docs folder | `docs` |
+
+Paths are relative to `--dir`. Plurals are handled in `docusaurus-code-json`, `po`, `android`
+and `xcstrings`.
+
+### Which files
+
+For `docusaurus-code-json`: `code.json`, plus every `*.json` directly inside a plugin or theme folder,
 for example `docusaurus-theme-classic/navbar.json`, `docusaurus-theme-classic/footer.json`
 and `docusaurus-plugin-content-docs/current.json`. So the "About us" menu item gets
 translated too, not only the strings in your own React code. Anything deeper is left alone,
 including the docs plugin's markdown and the `_category_.json` files beside it: those are
-content, not UI strings, and the CLI does not handle markdown.
+content, not UI strings. To translate those pages, use the `markdown-pages` format below.
 
 **How keys are named in Taia.** Keys from `code.json` are sent exactly as they are in the
 file, so a project pushed with an earlier version of this tool keeps its keys. Keys from any
@@ -243,6 +310,41 @@ name both. Pull never writes the source language.
   may drop a placeholder ("one file" for "%lld files") but never add one.
 - A duplicate key or invalid JSON stops with the file and line.
 
+## Markdown pages
+
+Set `format = "markdown-pages"` to translate whole Markdown pages, such as a Docusaurus docs
+folder. `path` is the folder of source pages, relative to `--dir` (default `docs`). `push`
+sends each page to Taia, which cuts it into paragraphs, headings, list items, table cells and
+image alt text, plus the frontmatter values named in `frontmatter_keys`. Editing one paragraph
+changes one string.
+
+`pull` asks Taia to build each page in each language and writes it under `pages_output` (default
+`i18n/{locale}/docusaurus-plugin-content-docs/current`). A page is written only when every one
+of its strings is approved in that language. Until then a page that was never translated keeps
+showing the source page, and a page that was translated before keeps its older translation
+and gets a warning, so nobody reads a half-translated one. Add `complete_locales_only = true`
+(or pass `--complete-locales-only`) to write a language only when all of its pages are
+complete; the run then exits `3` if any language was held back.
+
+Only `.md` and `.markdown` files are read; `.mdx` is skipped. Folders and files starting with
+`_` are skipped, as Docusaurus does. `pull` overwrites files that already exist in
+`pages_output`, so commit any hand-translated docs there before your first pull.
+
+```toml
+format = "markdown-pages"
+path = "docs"
+# pages_output = "i18n/{locale}/docusaurus-plugin-content-docs/current"
+# frontmatter_keys = ["title", "description"]   # only to change the server's default list
+```
+
+Without `frontmatter_keys`, Taia translates the frontmatter values `title`, `description`,
+`sidebar_label`, `howtoSteps` and `keywords`; the rest (slug, id, dates, image paths) stays
+as it is.
+
+A site usually keeps its interface strings and its pages in one project: run `push` as usual,
+then `push --format markdown-pages` and `pull --format markdown-pages` beside it. `pages_output` and `frontmatter_keys` are
+ignored by every other format.
+
 ## Docusaurus' own `theme.*` labels
 
 `npm run write-translations` also writes about 90 labels of Docusaurus' own into `code.json`
@@ -332,14 +434,17 @@ translate it form by form, push it under a new key.
 Docusaurus reads the default locale's folder too. A committed `i18n/en/code.json` overrides the
 labels in your code, so the English site stops following your source and stays frozen at
 whatever was last written there. Keep the source locale's folder out of git, and regenerate
-it before every push:
+it from scratch before every push:
 
 ```
-npm run write-translations -- --locale en
+rm -rf i18n/en && npm run write-translations -- --locale en
 taia-strings push
 ```
 
-(`--locale` is your source locale.) The target locales' folders are the ones to commit.
+(`en` is your source locale.) `write-translations` merges into an existing file: it keeps the
+messages already there unless you pass `--override` and never deletes a key, so on a checkout
+that has an old file, an edited string is pushed with its old English and a deleted key never
+leaves. The target locales' folders are the ones to commit.
 
 ## When keys leave your code
 
@@ -437,9 +542,10 @@ What it does today:
   two can be used on the same project, even alternately: a key pushed by one is the same key to
   the other, and a cursor stored by one is read by the other. Tests run both CLIs against the
   same fake server and compare the requests they send and the bytes they write.
-- All six formats: `docusaurus-code-json` (the default), `json`, `po` (gettext, plurals
-  included), `android` (`strings.xml`, plurals included), `ios-strings` (Apple `.strings`) and
-  `xcstrings` (Xcode string catalogs, plurals included). `push`, `pull`, `translate` and `status`
+- All seven formats: `docusaurus-code-json` (the default), `json`, `po` (gettext, plurals
+  included), `android` (`strings.xml`, plurals included), `ios-strings` (Apple `.strings`),
+  `xcstrings` (Xcode string catalogs, plurals included) and `markdown-pages` (whole Markdown
+  pages, with `push` and `pull`). `push`, `pull`, `translate` and `status`
   all work, with the same output and exit codes as the Python CLI.
 - Node's `fetch` does not read `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY`, which Python's does.
   Behind a proxy, use the Python CLI for now.
@@ -459,7 +565,7 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
-| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings`, `xcstrings` for Xcode String Catalogs |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings`, `xcstrings` for Xcode String Catalogs, `markdown-pages` for whole Markdown pages |
 | `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings`; `xcstrings`: the one catalog file, default `Localizable.xcstrings` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--theme {skip,missing,all}` (push, pull) | none (TOML: `theme`) | `missing` | Docusaurus' `theme.*` labels: none, only the ones Docusaurus leaves untranslated in a locale, or all |
@@ -605,7 +711,6 @@ between push and pull, and it spends credits.
 ```
 taia-strings translate
 taia-strings translate --locale sl --locale de
-taia-strings translate --engine advanced
 ```
 
 With `--locale` (or `locales` in your TOML) it translates only those, one request per
@@ -633,7 +738,9 @@ translation_version=7
   still untranslated. That is a warning, not a failure: run `translate` again for them.
 
 The new translations are drafts. Someone still has to approve them in the Taia editor before
-`pull` will write them. `--json` prints the server's answer as one JSON object.
+`pull` will write them. `--json` prints the server's answer as one JSON object. The language
+codes printed are the ones Taia uses, so with a `locale_map` you see the mapped code (`de-DE`, not
+`de`).
 
 The full loop in CI is just `taia-strings push && taia-strings translate`.
 
@@ -698,7 +805,7 @@ above. Schedule it for the corrupt-cursor recovery, not because it's secretly a 
 | `0` | Ok. |
 | `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local translation file. Fix the invocation or the file, don't retry as-is. |
 | `2` | `push --archive-missing` refused to archive more than half of the project (the safety cap): not worth retrying, check `--dir` and `--source-locale` or pass `--force-archive`. Otherwise: the Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again, and a language reported `already_running`: another translate holds it, so wait for that one to finish. |
-| `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. |
+| `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. Also `pull` in the `markdown-pages` format with `--complete-locales-only`, when at least one locale was held back because some of its pages are incomplete. |
 | `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report -- without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
 
 ## Things that will bite you
@@ -742,3 +849,7 @@ directory name, not by the Taia language code it maps to. That's not the same di
 with `locale_map = {"pt-BR": "pt", "pt-PT": "pt"}`, both locales resolve to the language `pt`,
 and keying by language alone would let `pt-BR` advance a cursor that `pt-PT` then reads as its
 own, permanently telling `pt-PT` "unchanged" for a language it never actually pulled.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
