@@ -411,7 +411,7 @@ export class FakeTaiaState {
   handleExport(projectId, query) {
     if (!query.has('language')) return [400, { error: 'language is required' }];
     const language = query.get('language')[0];
-    const status = query.get('status')?.[0] ?? 'all';
+    const status = query.get('status')?.[0] ?? 'approved'; // the server default since taia-ops#733
     const sinceRaw = query.get('since_version');
     let sinceVersion = null;
     if (sinceRaw && sinceRaw.length) {
