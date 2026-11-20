@@ -27,6 +27,10 @@ default:
 test:
   stage: test
   script:
+    # git for tests/test_github_action.py, which runs the GitHub Action's steps and
+    # the example workflow's pull-request step against a local repository.
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git
     - pip install --quiet -e '.[dev]'
     - ruff check .
     - pytest -q
@@ -55,7 +59,7 @@ test_cross:
     TAIA_STRINGS_REQUIRE_NODE: "1"
   script:
     - apt-get update -qq
-    - apt-get install -y -qq --no-install-recommends python3 python3-venv python3-pip
+    - apt-get install -y -qq --no-install-recommends python3 python3-venv python3-pip git
     - python3 -m venv /tmp/venv
     - /tmp/venv/bin/pip install --quiet -e '.[dev]'
     - /tmp/venv/bin/pytest -q
