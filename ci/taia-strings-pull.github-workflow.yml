@@ -31,7 +31,7 @@
 # error rather than pulling nothing.
 #
 # A delta pull does not see a key that was hard-deleted in Taia. Add a second, weekly workflow
-# (or a second schedule here) that passes `args: --full` to repair a bad cursor; it does not
+# that passes `args: --full` to repair a bad cursor; it does not
 # remove deleted keys either (see README > "Things that will bite you").
 
 name: Pull translations from Taia
