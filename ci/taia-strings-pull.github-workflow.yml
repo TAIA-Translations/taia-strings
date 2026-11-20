@@ -1,0 +1,97 @@
+# Pull approved translations from Taia on a schedule and open a pull request when anything
+# changed. The GitHub counterpart of ci/taia-strings-pull.gitlab-ci.yml.
+#
+# Copy this file into your repository as `.github/workflows/taia-strings-pull.yml`, and copy
+# the action (`action.yml` at the root of taia-strings) to
+# `.github/actions/taia-strings/action.yml`: taia-strings is not on GitHub yet, so the action
+# can't be referenced as `taia-team/taia-strings@...`.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   TAIA_API_KEY                - your Taia API key
+#   TAIA_PROJECT_ID             - your Taia Strings project id
+#   TAIA_STRINGS_INSTALL_TOKEN  - read access to taia-team/taia-strings on gitlab.com, so pip
+#                                 can install the CLI. Ask Taia for one. Not needed once the
+#                                 package is published to PyPI.
+# Optional repository variable:
+#   TAIA_STRINGS_INSTALL_USER   - the username for a GitLab deploy token
+#                                 (`gitlab+deploy-token-<N>`); leave unset for a personal token.
+#
+# Repository setting this workflow needs: Settings > Actions > General > Workflow permissions >
+# "Allow GitHub Actions to create and approve pull requests". Without it the last step fails
+# with a 403 instead of opening the pull request.
+#
+# A pull request opened with the built-in GITHUB_TOKEN does not start your other workflows
+# (GitHub's rule, to stop loops). If your checks must run on it, use a fine-grained personal
+# access token or a GitHub App token for GH_TOKEN and for the push instead.
+#
+# Merge or close the pull request before the next scheduled run: until then each run opens
+# another one with the same changes, because the cursor on your default branch hasn't moved.
+#
+# `pull` relies on `locales` in your taia-strings.toml. Without it, the job fails with a config
+# error rather than pulling nothing.
+#
+# A delta pull does not see a key that was hard-deleted in Taia. Add a second, weekly workflow
+# (or a second schedule here) that passes `args: --full` to repair a bad cursor; it does not
+# remove deleted keys either (see README > "Things that will bite you").
+
+name: Pull translations from Taia
+
+on:
+  schedule:
+    - cron: "17 5 * * *" # every day at 05:17 UTC; pick your own time
+  workflow_dispatch: {} # and on demand, from the Actions tab
+
+permissions:
+  contents: write # push the branch with the pulled translations
+  pull-requests: write # open the pull request
+
+concurrency:
+  group: taia-strings-pull
+  cancel-in-progress: false
+
+jobs:
+  pull:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pull approved translations
+        id: taia
+        uses: ./.github/actions/taia-strings
+        with:
+          command: pull
+          api-key: ${{ secrets.TAIA_API_KEY }}
+          project-id: ${{ secrets.TAIA_PROJECT_ID }}
+          install-token: ${{ secrets.TAIA_STRINGS_INSTALL_TOKEN }}
+          install-user: ${{ vars.TAIA_STRINGS_INSTALL_USER || 'oauth2' }}
+
+      - name: Open a pull request with the pulled translations
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          WRITTEN: ${{ steps.taia.outputs.written }}
+        run: |
+          set -euo pipefail
+          # Gate on the translation files alone, never on the .taia-strings/ cursor: the cursor
+          # moves on almost every run, even when nothing in the languages you pull changed, so
+          # gating on it would open a pull request most days with nothing in it but a number.
+          if [ -z "$(git status --porcelain -- . ':(glob,exclude)**/.taia-strings/**')" ]; then
+            echo "Nothing changed."
+            exit 0
+          fi
+          git config user.name "taia-strings-bot"
+          git config user.email "ci@taia.io"
+          # Run id plus attempt, so re-running a failed job never collides with the branch
+          # (and its open pull request) the first attempt already pushed.
+          BRANCH="taia-strings-pull-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git checkout -b "${BRANCH}"
+          # The cursor rides along with a real change, so the next run starts from it.
+          git add -A -- .
+          git commit -m "chore(i18n): pull translations from Taia"
+          git push origin "${BRANCH}"
+          gh pr create \
+            --base "${BASE_BRANCH}" \
+            --head "${BRANCH}" \
+            --title "chore(i18n): pull translations from Taia" \
+            --body "Approved translations pulled from Taia (${WRITTEN:-0} strings written)."

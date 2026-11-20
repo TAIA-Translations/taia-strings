@@ -691,6 +691,44 @@ re-downloads everything and repairs a cursor that's gone bad. It does **not** re
 that was deleted in Taia -- see "Deleting a key that was deleted in Taia is not supported yet"
 above. Schedule it for the corrupt-cursor recovery, not because it's secretly a cleanup pass.
 
+### On GitHub Actions
+
+`action.yml` at the root of this repo is a GitHub Action that installs the CLI and runs `push` or
+`pull`, and `ci/taia-strings-pull.github-workflow.yml` is an example workflow built on it: on a
+schedule (and on demand from the Actions tab) it pulls approved translations and, if anything
+changed, pushes a branch and opens a pull request.
+
+This repo isn't on GitHub yet, so `uses: taia-team/taia-strings@...` won't resolve. Copy
+`action.yml` into your repo as `.github/actions/taia-strings/action.yml` and the workflow as
+`.github/workflows/taia-strings-pull.yml`; the workflow already points at the local copy.
+
+```yaml
+- uses: actions/checkout@v4
+- id: taia
+  uses: ./.github/actions/taia-strings
+  with:
+    command: pull            # or push
+    api-key: ${{ secrets.TAIA_API_KEY }}
+    project-id: ${{ secrets.TAIA_PROJECT_ID }}
+    install-token: ${{ secrets.TAIA_STRINGS_INSTALL_TOKEN }}
+    # config-path: site      # the directory holding taia-strings.toml
+    # args: --full           # extra arguments, e.g. for a weekly full pull
+```
+
+Its outputs are `written` (strings written by `pull`, summed over locales), `pushed` (strings
+created or updated by `push`) and `report` (the path of the `--json` report). A missing or wrong
+API key fails the step with the CLI's own message and exit code. The workflow opens a pull
+request only when something other than the `.taia-strings/` cursor changed: a run that moved
+nothing but the cursor ends with "Nothing changed.". Until you merge or close that pull request,
+each scheduled run opens another one with the same changes, because the cursor on your default
+branch hasn't moved yet.
+
+It needs the repository setting "Allow GitHub Actions to create and approve pull requests"
+(Settings > Actions > General). A pull request opened with the built-in `GITHUB_TOKEN` doesn't
+start your other workflows; the comment at the top of the workflow file says what to use if your
+checks must run on it. The same two schedules apply as on GitLab: add a weekly run with
+`args: --full`.
+
 ## Exit codes
 
 | Code | Meaning |
