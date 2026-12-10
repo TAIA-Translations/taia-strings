@@ -1,9 +1,8 @@
 // Format registry (port of taia_strings/formats/__init__.py).
 //
 // A format bundles the read (for `push`) and write (for `pull`) sides for one
-// on-disk shape. The JavaScript CLI has the same six as the Python CLI: `docusaurus-code-json`,
-// `json`, `po`, `android`, `ios-strings` and `xcstrings`. Only the `translate` command is still
-// Python-only.
+// on-disk shape. The JavaScript CLI has the same seven as the Python CLI: `docusaurus-code-json`,
+// `json`, `po`, `android`, `ios-strings`, `xcstrings` and `markdown-pages`.
 
 import { ConfigError } from '../errors.js';
 import * as codeJson from './code_json.js';

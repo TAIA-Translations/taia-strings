@@ -1,28 +1,159 @@
 # taia-strings
 
-A command-line tool for pushing UI strings to Taia and pulling translations back. You run it
-in your own repo or CI. It talks to the public Taia API with your own API key and holds none
-of Taia's own secrets; it isn't a Taia service, it's a client of one.
+Push your app's source strings to Taia, and pull approved translations back into your repo.
+Taia's AI translates the new strings as drafts, someone on your team reviews and approves
+them, and `pull` writes only the approved ones into your locale files.
 
-It understands five formats: the JSON files Docusaurus keeps under `i18n/<locale>/` (the
-default, the ones `npm run write-translations` produces), plain JSON locale files of the
-kind i18next, react-intl and vue-i18n use (`format = "json"`, see "Plain JSON files" below),
-gettext PO files from Django, WordPress and most Python and PHP apps (`format = "po"`,
-see "Gettext PO files" below), and Android `strings.xml` (`format = "android"`, see
-"Android strings.xml" below), Apple `.strings` files (`format = "ios-strings"`, see
-"iOS and macOS .strings" below), and Xcode String Catalogs (`format = "xcstrings"`, see
-"Xcode String Catalogs" below).
-Push reads your
-source-locale files (English by default) and sends them to Taia. Translate asks Taia to
-machine-translate what is still untranslated. Pull writes approved translations back into
-each target locale's files.
+Taia Strings is invite-only while we finish it. Want in? Email support@taia.io and we'll
+switch it on for your account.
 
-Which files: `code.json`, plus every `*.json` directly inside a plugin or theme folder,
+```
+pip install taia-strings          # Python 3.11+
+npm install -g taia-strings       # or Node 20+
+```
+
+Both give you the same `taia-strings` command, with the same flags and the same behavior.
+The tool runs in your repo or your CI and talks to the Taia API with your own API key.
+
+Help center: [CLI reference](https://help.taia.io/reference/strings-cli/) and
+[getting started with Strings](https://help.taia.io/how-to/strings/get-started/).
+
+## Quick start
+
+1. **Create a Strings project and an API key** in Taia, and note the project id. Keep the key
+   in an environment variable, never in a file you commit:
+
+   ```
+   export TAIA_API_KEY="..."
+   ```
+
+2. **Add `taia-strings.toml`** at the root of your repo:
+
+   ```toml
+   project_id = "00000000-0000-0000-0000-000000000000"
+   source_locale = "en"
+   locales = ["sl", "de"]
+
+   [locale_map]
+   # your locale folder name -> the Taia language code, where they differ
+   "sl" = "sl-SI"
+   "de" = "de-DE"
+   ```
+
+   Taia's language codes usually carry a region (`de-DE`), so `locale_map` says which of your
+   folders is which. The project page in Taia shows a ready-made file under **Connect your
+   code**. The default format is Docusaurus; for anything else add `format = "json"` (or
+   another value from the table below), and a `path` if your files aren't where that format
+   expects them.
+
+3. **Run it.**
+
+   ```
+   npm run write-translations -- --locale en   # Docusaurus only: writes i18n/en/code.json
+   taia-strings push        # send your source strings to Taia
+   taia-strings translate   # AI-translate what is still untranslated (spends credits)
+   taia-strings pull        # write approved translations into your locale files
+   taia-strings status      # what is waiting for approval, and what the next pull will fetch
+   ```
+
+   `translate` produces drafts. Someone approves them in Taia, and a plain `pull` writes only
+   approved strings. On a new project, an empty first pull is expected.
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `push` | Sends your source-locale strings to Taia. New and changed strings are created or updated by key. |
+| `translate` | Has Taia's AI translate every string that has no translation yet. Spends credits. |
+| `pull` | Writes approved translations into each target locale's files. |
+| `status` | Shows each locale's stored cursor and how many strings are waiting for approval. Needs your API key and project id, because it asks Taia for the counts. |
+
+`translate --engine` takes `standard`, `advanced` or `premium` (1, 2 or 4 credits per word).
+Default: `standard`.
+
+## Supported formats
+
+Set the format with `format` in `taia-strings.toml` or `--format` on `push` and `pull`.
+
+| `format` | Files | Plurals |
+|---|---|---|
+| `docusaurus-code-json` (default) | Docusaurus `code.json` and plugin or theme JSON under `i18n/<locale>/` | Yes |
+| `json` | Plain JSON locale files (i18next, react-intl, vue-i18n) | No |
+| `po` | Gettext PO files (Django, WordPress, most Python and PHP apps) | Yes |
+| `android` | Android `strings.xml` | Yes |
+| `ios-strings` | Apple `.strings` files | No |
+| `xcstrings` | Xcode String Catalogs | Yes |
+| `markdown-pages` | Whole Markdown pages, such as a Docusaurus docs folder | No |
+
+Details for each format are in [Format notes](#format-notes) below. Paths are relative to
+`--dir`.
+
+## Run it in CI
+
+**GitHub Actions.** The repo is also a GitHub Action:
+
+```yaml
+- uses: actions/checkout@v4
+- id: taia
+  uses: TAIA-Translations/taia-strings@v0.1.0
+  with:
+    command: pull            # or push
+    api-key: ${{ secrets.TAIA_API_KEY }}
+    project-id: ${{ secrets.TAIA_PROJECT_ID }}
+    # config-path: site      # the directory holding taia-strings.toml
+    # args: --full           # extra arguments, e.g. for a weekly full pull
+```
+
+Its outputs are `written` (strings written by `pull`), `pushed` (strings created or updated
+by `push`) and `report` (the path of the `--json` report).
+[`ci/taia-strings-pull.github-workflow.yml`](ci/taia-strings-pull.github-workflow.yml) is a
+complete example: it pulls on a schedule and opens a pull request when something changed.
+
+**GitLab CI.** Copy [`ci/taia-strings-pull.gitlab-ci.yml`](ci/taia-strings-pull.gitlab-ci.yml)
+into your repo and extend the job from your `.gitlab-ci.yml`:
+
+```yaml
+include:
+  - local: 'ci/taia-strings-pull.gitlab-ci.yml'
+
+pull-strings:
+  extends: .taia-strings-pull
+```
+
+It runs on a scheduled pipeline, pulls, and opens a merge request if anything changed. It
+needs `TAIA_API_KEY`, `TAIA_PROJECT_ID` and `TAIA_STRINGS_PUSH_TOKEN` (a token that can push
+to your repo and open merge requests) as masked CI/CD variables. The comment at the top of
+the file has the details.
+
+Schedule two pulls: a frequent one for the ordinary delta pull, and a weekly one with
+`--full`, which repairs a stale cursor. A full pull does not remove keys deleted in Taia
+(see [Things that will bite you](#things-that-will-bite-you)).
+
+## Contributing
+
+Issues and pull requests are welcome at https://github.com/TAIA-Translations/taia-strings. The source of truth is Taia's own repository,
+and this repo is a mirror of it: we bring accepted changes across from there.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
+
+---
+
+# Reference
+
+## Format notes
+
+### Docusaurus (`docusaurus-code-json`)
+
+#### Which files
+
+For `docusaurus-code-json`: `code.json`, plus every `*.json` directly inside a plugin or theme folder,
 for example `docusaurus-theme-classic/navbar.json`, `docusaurus-theme-classic/footer.json`
 and `docusaurus-plugin-content-docs/current.json`. So the "About us" menu item gets
 translated too, not only the strings in your own React code. Anything deeper is left alone,
 including the docs plugin's markdown and the `_category_.json` files beside it: those are
-content, not UI strings, and the CLI does not handle markdown.
+content, not UI strings. To translate those pages, use the `markdown-pages` format below.
 
 **How keys are named in Taia.** Keys from `code.json` are sent exactly as they are in the
 file, so a project pushed with an earlier version of this tool keeps its keys. Keys from any
@@ -37,218 +168,12 @@ You will see those longer names in the Taia editor. Pull uses the same name to p
 translation back in the right file, and creates the file (and its folder) if the locale
 does not have it yet.
 
-## Plain JSON files (i18next, react-intl, vue-i18n)
-
-Set `format = "json"` in `taia-strings.toml` (or pass `--format json` to `push` and `pull`)
-and say where the files are with `path`, relative to `--dir`. It must contain `{locale}`:
-
-```toml
-format = "json"
-path = "locales/{locale}.json"        # one file per locale
-# path = "locales/{locale}/*.json"    # a folder per locale, one file per namespace
-```
-
-The default `path` is `{locale}.json`.
-
-- **Nested objects are fine.** `{"nav": {"home": "Home"}}` reaches Taia as the key
-  `nav.home`, and pull writes it back nested.
-- **A dot inside a key is escaped**, so it can't be mistaken for nesting: `{"v1.2": "..."}` is
-  sent as `v1\.2`, and a backslash in a key as `\\`. A flat file (`{"nav.home": "Home"}`,
-  i18next with `keySeparator: false`) therefore shows `nav\.home` in the Taia editor, and
-  pull writes it back flat, exactly as it was.
-- **With a `*` in `path`**, each key starts with what the `*` matched, so two namespaces can
-  both have a `title`: `common#title` for `locales/en/common.json`, `auth#title` for
-  `auth.json`. One `*` at most, and only in the file name.
-- **Only text is translated.** Arrays, numbers, `true`/`false`/`null` and empty objects are
-  listed on push and left alone. Pull never removes or changes them, and writes numbers back
-  exactly as your file had them.
-- **i18next plurals are just keys.** `items_one` and `items_other` are two strings, each
-  translated on its own. Taia only sees the forms your source file has, so a language with
-  more forms than English (Slovenian has four) doesn't get its extra ones yet.
-- **Pull only adds and overwrites.** It reads the locale's existing file, sets the translated
-  values in it and writes it back, so keys Taia doesn't know about (one you haven't pushed
-  yet, say) stay. Key order and indentation are kept, new keys go where the source file has
-  them, and a file with nothing new in it isn't rewritten at all. A missing file is created.
-- `theme.*` keys are an ordinary key here; `theme` and `include_theme` are for Docusaurus only.
-
-## Gettext PO files (Django, WordPress, Python, PHP)
-
-Set `format = "po"` and say where each locale's file is with `path`, relative to `--dir`:
-
-```toml
-format = "po"
-path = "locale/{locale}/LC_MESSAGES/django.po"     # Django
-# path = "languages/my-plugin-{locale}.po"         # WordPress
-# source_path = "languages/my-plugin.pot"          # when the source is a POT template
-```
-
-The default `path` is `{locale}.po`. Push reads the source locale's file at `path`, or
-`source_path` when you set one, which is how a WordPress plugin with only a `.pot` template
-works. If your file names use other locale codes than Taia (`de_DE`), map them with
-`locale_map`.
-
-- **The source text is `msgid`.** That's gettext's own rule, so a source-locale PO whose
-  `msgstr` lines are all empty (what `makemessages` writes) is exactly right.
-- **Keys are the `msgid`**, or `msgctxt` + U+0004 + `msgid` when the entry has a context, the
-  same convention gettext uses inside a compiled `.mo`. Two entries that differ only in
-  `msgctxt` stay two strings.
-- **Translator comments go to Taia.** `#.` lines (Django's and WordPress's
-  `Translators:` notes) and the `msgctxt` are shown to the translator as context.
-- **Pull only sets `msgstr`.** Comments, references, flags, wrapping and order stay as they
-  were, and every entry pull didn't change is byte-identical. A file with nothing new isn't
-  rewritten. A key the file lacks is added after the entry that precedes it in the source. A
-  missing file is created from the source file with `Language:` set in its header.
-- **Leading and trailing whitespace follows the `msgid`.** Taia trims source text, so a
-  `msgid` ending in `\n` gets a `msgstr` ending in `\n` too, which is what `msgfmt` insists on.
-- **`#, fuzzy` entries** are overwritten only by an approved translation, and then lose the
-  fuzzy flag, as msgmerge would. `pull --preview` leaves them alone.
-- **Plurals.** An entry with `msgid_plural` is pushed as one key with a `one` and an `other`
-  form. On pull, Taia sends a text per plural form of the target language and pull writes
-  `msgstr[0]` to `msgstr[N-1]` using the `nplurals` in the file's `Plural-Forms:` header (taia-strings
-  knows the gettext rule of the common languages and checks the header against it; a new file gets
-  the rule). If the header is missing or disagrees, the entry is left untouched and named in a
-  warning that says which header to set. A plural that isn't fully approved yet is simply not
-  exported, so its existing forms are never blanked.
-- **Left alone as well:** the header (other than `Language:` in a file pull creates) and
-  obsolete `#~` entries. Files must be UTF-8; convert others with `msgconv --to-code=UTF-8`.
-- Compiling `.mo` files stays your build's job (`compilemessages`, `msgfmt`).
-
-## Android strings.xml
-
-Set `format = "android"`. The default `path` is the standard Gradle layout, with
-`{qualifier}` where Android puts the locale:
-
-```toml
-format = "android"
-path = "app/src/main/res/values{qualifier}/strings.xml"   # the default
-```
-
-The source locale is the unqualified `values/`. Every target maps to Android's resource
-qualifier, and the short form is used only where Android has one:
-
-| Taia locale | Directory |
-|---|---|
-| `de` | `values-de` |
-| `pt-BR` | `values-pt-rBR` |
-| `sr-Latn` | `values-b+sr+Latn` |
-| `es-419` | `values-b+es+419` |
-| `fil` | `values-b+fil` |
-
-If the project still has the old codes Android Studio creates (`values-iw`, `values-in`,
-`values-ji`) and the new one (`he`, `id`, `yi`) has no file yet, pull uses the old directory.
-
-- **Keys are the `name`** of each `<string>`. A `<!-- ... -->` comment directly above it goes
-  to Taia as context for the translator.
-- **`<plurals>`** are pushed as one key with a form per `<item quantity="...">` (an `other`
-  item is required). On pull the items are replaced with one per form Taia sends, in CLDR order,
-  and the `<plurals>` start tag is left as it is. If the file has a form Taia doesn't send and
-  the language uses it (Russian `many` against `one`/`other`), the key is left untouched and a
-  warning names it and the extra forms; remove the item if you don't need it, then run
-  `pull --full`. A form the language never uses (`zero` in Russian) is replaced. A translation may leave a placeholder out of
-  every form but `other` ("one file" for "%d file"), and may not add one.
-- **Left alone, and named in a note on push and pull:** `translatable="false"`, a `<plurals>`
-  with no `other` item, an unknown quantity, an empty item or a resource reference,
-  `<string-array>`, resource references (`@string/app_name`) and every other resource
-  (`<integer>`, `<color>`, ...). Arrays are not translated yet.
-- **Android's escaping round-trips.** `\'` `\"` `\n` `\@` `\?` `\uXXXX`, quoted runs, CDATA
-  and inline markup (`<b>`, `<i>`, `<u>`, `<xliff:g id="n">%1$s</xliff:g>`) all survive. The
-  markup stays in the text Taia shows, as tags. An apostrophe is always written back as `\'`,
-  which aapt needs.
-- **A translation that drops or adds a placeholder or tag is refused.** If it loses a `%1$s`
-  or an `xliff:g`, pull names the key in a warning and writes nothing for it; the other keys
-  in the file are still written. Strings marked `formatted="false"` skip the placeholder check.
-- **Pull only edits the text of the `<string>` elements it has a translation for.** Comments,
-  attribute order, indentation, `tools:` attributes and every other element stay
-  byte-identical, and a file with nothing new isn't rewritten. A key the file lacks is added
-  after the nearest preceding source key. A missing file is created from the source file,
-  with the untranslated strings left out.
-- Files must be UTF-8. A `<!DOCTYPE` or `<!ENTITY` is refused: a real `strings.xml` has none.
-
-## iOS and macOS .strings
-
-Set `format = "ios-strings"`. The default `path` is Xcode's layout, with `{locale}` where the
-`.lproj` folder name goes:
-
-```toml
-format = "ios-strings"
-path = "{locale}.lproj/Localizable.strings"   # the default
-```
-
-The folder is the Taia locale as you write it (`de`, `pt-BR`, `zh-Hans`, `sr-Latn`). The source
-is the source locale's file, or `Base.lproj` if that is where your source strings live. Pull
-never writes into `Base.lproj` or the source locale's file.
-
-- **Keys are the left-hand side** of `"key" = "value";`. The comment(s) directly above an
-  entry (`/* ... */` or `//`, no blank line between) go to Taia as context. A comment
-  separated from the entry by a blank line is treated as a file header.
-- **Escapes round-trip.** `\"` `\\` `\n` `\t` `\r` `\0` `\'` and `\Uxxxx` (a surrogate pair
-  such as `\UD83D\UDE00` is one character). Unquoted keys and values (`key = value;`) are read
-  too. A syntax error stops with the file and line.
-- **A key that appears twice** sends its last value, as iOS uses it, and a note on stderr
-  names it.
-- **Encoding is kept.** UTF-8 (with or without BOM) and UTF-16 with a BOM, the way Xcode
-  exports it, are read and written back the same way, with the same line endings. A file pull
-  creates copies the source's. UTF-16 without a BOM is refused.
-- **Pull only replaces the value** of the entries Taia has a translation for. Comments, spacing
-  and every other entry stay byte-identical, and a file with nothing new isn't rewritten. Non-ASCII
-  text is written as it is; only `\`, `"`, newlines, tabs and control characters are escaped. A
-  key the file lacks is added after the nearest preceding source key, with the source's comment
-  above it. A missing file is created from the source file, with the untranslated entries (and their
-  comments) left out. Keys the target has and the source no longer does are left alone.
-- **A translation that drops or adds a placeholder is refused.** `%@`, `%1$@`, `%d`, `%lld`,
-  `%.2f` and friends are compared as a set with the source's (`%%` doesn't count). The key is
-  named in a warning and nothing is written for it; the other keys are still written.
-- Not handled yet: `.stringsdict` (plurals) files.
-
-## Xcode String Catalogs
-
-Set `format = "xcstrings"`. A catalog holds every language in one JSON file, so `path` names that
-file and has no `{locale}`:
-
-```toml
-format = "xcstrings"
-path = "Localizable.xcstrings"   # the default
-```
-
-The catalog's `sourceLanguage` must be your source locale; if it isn't, push and pull stop and
-name both. Pull never writes the source language.
-
-- **Keys are the keys of `strings`.** The source text is the `en` (source) `stringUnit` value, or
-  the key itself when the catalog has no source localization, which is how Xcode stores it. A
-  `comment` goes to Taia as context. A `variations.plural` in the source is pushed as one plural
-  key with a form per category.
-- **Left alone, and counted in one note:** strings with `shouldTranslate: false`, device
-  variations, substitutions (`%#@name@`) and a plural with no `other` form. They are neither
-  pushed nor written on pull.
-- **Stale strings are skipped too, with a warning.** Xcode marks a string `extractionState:
-  "stale"` when it can't find the key in your code any more. Push leaves those out and says how
-  many, naming up to five. But a key your code builds at run time looks stale to Xcode as well,
-  and would never reach Taia, so if you still use any of them pass `--include-stale` to `push`
-  and `pull`: stale strings are then treated like any other. Without the flag, pull doesn't
-  write them either, and its cursor moves on: if you already pulled without the flag, run
-  `pull --full --include-stale` once.
-- **Pull only touches `strings.<key>.localizations.<locale>`.** Every other language, including
-  ones Taia doesn't pull, stays as it is. An approved translation gets `state: "translated"`,
-  `pull --preview` gets `"needs_review"` (and never downgrades a translated string that already
-  holds the same text). A plural becomes exactly the categories Taia sends, sorted, unless the entry already has a form Taia doesn't send: then it is left untouched
-  and a warning names the key and the form. A key the catalog lacks isn't added; a note
-  counts them.
-- **The file is written in Xcode's own layout** (2-space indent, `"key" : value`, `/` escaped
-  only if the file already escaped it, trailing newline and BOM kept), so a pull changes the
-  lines it has to and nothing else. A pull with nothing new doesn't touch the file. If your
-  catalog isn't in that layout (a merge tool or another formatter rewrote it), the first pull
-  that changes something reformats it and says so; Xcode does the same on its next save.
-- **A translation that drops or adds a placeholder is refused** (`%@`, `%1$@`, `%d`, `%lld`,
-  `%.2f` and friends, compared as a set; `%%` doesn't count). A plural form other than `other`
-  may drop a placeholder ("one file" for "%lld files") but never add one.
-- A duplicate key or invalid JSON stops with the file and line.
-
-## Docusaurus' own `theme.*` labels
+### Docusaurus' own `theme.*` labels
 
 `npm run write-translations` also writes about 90 labels of Docusaurus' own into `code.json`
 ("On this page", "Copy code", "Next"), all with keys starting `theme.`. Docusaurus ships
 translations for most of them and pre-fills them in your target locales. It does not ship all
-of them, though. Measured on the help centre (Docusaurus 3.8.1, 91 theme labels, plus the
+of them, though. Measured on the Taia help center (Docusaurus 3.8.1, 91 theme labels, plus the
 search plugin `@easyops-cn/docusaurus-search-local`), after `write-translations`:
 
 - German still had 23 of the 91 in English, mostly screen-reader labels ("Breadcrumbs",
@@ -305,7 +230,7 @@ Two things to know when you change the mode:
   Taia editor. Do that before you run `translate`: it translates every untranslated string in
   the project, theme keys included, and charges for them.
 
-### Plurals
+#### Plurals
 
 Docusaurus has its own plural syntax: a key ending in `.plurals` whose message holds the forms
 separated by `|`, for example `theme.SearchPage.documentsFound.plurals` =
@@ -327,21 +252,264 @@ single string is skipped by the server. Push then re-sends it as the plain strin
 (not counted as skipped) and prints a note naming it. It stays a single string in Taia; to
 translate it form by form, push it under a new key.
 
-### Do not commit `i18n/<source locale>/`
+#### Do not commit `i18n/<source locale>/`
 
 Docusaurus reads the default locale's folder too. A committed `i18n/en/code.json` overrides the
 labels in your code, so the English site stops following your source and stays frozen at
 whatever was last written there. Keep the source locale's folder out of git, and regenerate
-it before every push:
+it from scratch before every push:
 
 ```
-npm run write-translations -- --locale en
+rm -rf i18n/en && npm run write-translations -- --locale en
 taia-strings push
 ```
 
-(`--locale` is your source locale.) The target locales' folders are the ones to commit.
+(`en` is your source locale.) `write-translations` merges into an existing file: it keeps the
+messages already there unless you pass `--override` and never deletes a key, so on a checkout
+that has an old file, an edited string is pushed with its old English and a deleted key never
+leaves. The target locales' folders are the ones to commit.
+### Plain JSON files (i18next, react-intl, vue-i18n)
 
-## When keys leave your code
+Set `format = "json"` in `taia-strings.toml` (or pass `--format json` to `push` and `pull`)
+and say where the files are with `path`, relative to `--dir`. It must contain `{locale}`:
+
+```toml
+format = "json"
+path = "locales/{locale}.json"        # one file per locale
+# path = "locales/{locale}/*.json"    # a folder per locale, one file per namespace
+```
+
+The default `path` is `{locale}.json`.
+
+- **Nested objects are fine.** `{"nav": {"home": "Home"}}` reaches Taia as the key
+  `nav.home`, and pull writes it back nested.
+- **A dot inside a key is escaped**, so it can't be mistaken for nesting: `{"v1.2": "..."}` is
+  sent as `v1\.2`, and a backslash in a key as `\\`. A flat file (`{"nav.home": "Home"}`,
+  i18next with `keySeparator: false`) therefore shows `nav\.home` in the Taia editor, and
+  pull writes it back flat, exactly as it was.
+- **With a `*` in `path`**, each key starts with what the `*` matched, so two namespaces can
+  both have a `title`: `common#title` for `locales/en/common.json`, `auth#title` for
+  `auth.json`. One `*` at most, and only in the file name.
+- **Only text is translated.** Arrays, numbers, `true`/`false`/`null` and empty objects are
+  listed on push and left alone. Pull never removes or changes them, and writes numbers back
+  exactly as your file had them.
+- **i18next plurals are just keys.** `items_one` and `items_other` are two strings, each
+  translated on its own. Taia only sees the forms your source file has, so a language with
+  more forms than English (Slovenian has four) doesn't get its extra ones yet.
+- **Pull only adds and overwrites.** It reads the locale's existing file, sets the translated
+  values in it and writes it back, so keys Taia doesn't know about (one you haven't pushed
+  yet, say) stay. Key order and indentation are kept, new keys go where the source file has
+  them, and a file with nothing new in it isn't rewritten at all. A missing file is created.
+- `theme.*` keys are an ordinary key here; `theme` and `include_theme` are for Docusaurus only.
+
+### Gettext PO files (Django, WordPress, Python, PHP)
+
+Set `format = "po"` and say where each locale's file is with `path`, relative to `--dir`:
+
+```toml
+format = "po"
+path = "locale/{locale}/LC_MESSAGES/django.po"     # Django
+# path = "languages/my-plugin-{locale}.po"         # WordPress
+# source_path = "languages/my-plugin.pot"          # when the source is a POT template
+```
+
+The default `path` is `{locale}.po`. Push reads the source locale's file at `path`, or
+`source_path` when you set one, which is how a WordPress plugin with only a `.pot` template
+works. If your file names use other locale codes than Taia (`de_DE`), map them with
+`locale_map`.
+
+- **The source text is `msgid`.** That's gettext's own rule, so a source-locale PO whose
+  `msgstr` lines are all empty (what `makemessages` writes) is exactly right.
+- **Keys are the `msgid`**, or `msgctxt` + U+0004 + `msgid` when the entry has a context, the
+  same convention gettext uses inside a compiled `.mo`. Two entries that differ only in
+  `msgctxt` stay two strings.
+- **Translator comments go to Taia.** `#.` lines (Django's and WordPress's
+  `Translators:` notes) and the `msgctxt` are shown to the translator as context.
+- **Pull only sets `msgstr`.** Comments, references, flags, wrapping and order stay as they
+  were, and every entry pull didn't change is byte-identical. A file with nothing new isn't
+  rewritten. A key the file lacks is added after the entry that precedes it in the source. A
+  missing file is created from the source file with `Language:` set in its header.
+- **Leading and trailing whitespace follows the `msgid`.** Taia trims source text, so a
+  `msgid` ending in `\n` gets a `msgstr` ending in `\n` too, which is what `msgfmt` insists on.
+- **`#, fuzzy` entries** are overwritten only by an approved translation, and then lose the
+  fuzzy flag, as msgmerge would. `pull --preview` leaves them alone.
+- **Plurals.** An entry with `msgid_plural` is pushed as one key with a `one` and an `other`
+  form. On pull, Taia sends a text per plural form of the target language and pull writes
+  `msgstr[0]` to `msgstr[N-1]` using the `nplurals` in the file's `Plural-Forms:` header (taia-strings
+  knows the gettext rule of the common languages and checks the header against it; a new file gets
+  the rule). If the header is missing or disagrees, the entry is left untouched and named in a
+  warning that says which header to set. A plural that isn't fully approved yet is simply not
+  exported, so its existing forms are never blanked.
+- **Left alone as well:** the header (other than `Language:` in a file pull creates) and
+  obsolete `#~` entries. Files must be UTF-8; convert others with `msgconv --to-code=UTF-8`.
+- Compiling `.mo` files stays your build's job (`compilemessages`, `msgfmt`).
+
+### Android strings.xml
+
+Set `format = "android"`. The default `path` is the standard Gradle layout, with
+`{qualifier}` where Android puts the locale:
+
+```toml
+format = "android"
+path = "app/src/main/res/values{qualifier}/strings.xml"   # the default
+```
+
+The source locale is the unqualified `values/`. Every target maps to Android's resource
+qualifier, and the short form is used only where Android has one:
+
+| Taia locale | Directory |
+|---|---|
+| `de` | `values-de` |
+| `pt-BR` | `values-pt-rBR` |
+| `sr-Latn` | `values-b+sr+Latn` |
+| `es-419` | `values-b+es+419` |
+| `fil` | `values-b+fil` |
+
+If the project still has the old codes Android Studio creates (`values-iw`, `values-in`,
+`values-ji`) and the new one (`he`, `id`, `yi`) has no file yet, pull uses the old directory.
+
+- **Keys are the `name`** of each `<string>`. A `<!-- ... -->` comment directly above it goes
+  to Taia as context for the translator.
+- **`<plurals>`** are pushed as one key with a form per `<item quantity="...">` (an `other`
+  item is required). On pull the items are replaced with one per form Taia sends, in CLDR order,
+  and the `<plurals>` start tag is left as it is. If the file has a form Taia doesn't send and
+  the language uses it (Russian `many` against `one`/`other`), the key is left untouched and a
+  warning names it and the extra forms; remove the item if you don't need it, then run
+  `pull --full`. A form the language never uses (`zero` in Russian) is replaced. A translation may leave a placeholder out of
+  every form but `other` ("one file" for "%d file"), and may not add one.
+- **Left alone, and named in a note on push and pull:** `translatable="false"`, a `<plurals>`
+  with no `other` item, an unknown quantity, an empty item or a resource reference,
+  `<string-array>`, resource references (`@string/app_name`) and every other resource
+  (`<integer>`, `<color>`, ...). Arrays are not translated yet.
+- **Android's escaping round-trips.** `\'` `\"` `\n` `\@` `\?` `\uXXXX`, quoted runs, CDATA
+  and inline markup (`<b>`, `<i>`, `<u>`, and placeholder wrappers) all survive. The
+  markup stays in the text Taia shows, as tags. An apostrophe is always written back as `\'`,
+  which aapt needs.
+- **A translation that drops or adds a placeholder or tag is refused.** If it loses a `%1$s`
+  or a placeholder wrapper, pull names the key in a warning and writes nothing for it; the other keys
+  in the file are still written. Strings marked `formatted="false"` skip the placeholder check.
+- **Pull only edits the text of the `<string>` elements it has a translation for.** Comments,
+  attribute order, indentation, `tools:` attributes and every other element stay
+  byte-identical, and a file with nothing new isn't rewritten. A key the file lacks is added
+  after the nearest preceding source key. A missing file is created from the source file,
+  with the untranslated strings left out.
+- Files must be UTF-8. A `<!DOCTYPE` or `<!ENTITY` is refused: a real `strings.xml` has none.
+
+### iOS and macOS .strings
+
+Set `format = "ios-strings"`. The default `path` is Xcode's layout, with `{locale}` where the
+`.lproj` folder name goes:
+
+```toml
+format = "ios-strings"
+path = "{locale}.lproj/Localizable.strings"   # the default
+```
+
+The folder is the Taia locale as you write it (`de`, `pt-BR`, `zh-Hans`, `sr-Latn`). The source
+is the source locale's file, or `Base.lproj` if that is where your source strings live. Pull
+never writes into `Base.lproj` or the source locale's file.
+
+- **Keys are the left-hand side** of `"key" = "value";`. The comment(s) directly above an
+  entry (`/* ... */` or `//`, no blank line between) go to Taia as context. A comment
+  separated from the entry by a blank line is treated as a file header.
+- **Escapes round-trip.** `\"` `\\` `\n` `\t` `\r` `\0` `\'` and `\Uxxxx` (a surrogate pair
+  such as `\UD83D\UDE00` is one character). Unquoted keys and values (`key = value;`) are read
+  too. A syntax error stops with the file and line.
+- **A key that appears twice** sends its last value, as iOS uses it, and a note on stderr
+  names it.
+- **Encoding is kept.** UTF-8 (with or without BOM) and UTF-16 with a BOM, the way Xcode
+  exports it, are read and written back the same way, with the same line endings. A file pull
+  creates copies the source's. UTF-16 without a BOM is refused.
+- **Pull only replaces the value** of the entries Taia has a translation for. Comments, spacing
+  and every other entry stay byte-identical, and a file with nothing new isn't rewritten. Non-ASCII
+  text is written as it is; only `\`, `"`, newlines, tabs and control characters are escaped. A
+  key the file lacks is added after the nearest preceding source key, with the source's comment
+  above it. A missing file is created from the source file, with the untranslated entries (and their
+  comments) left out. Keys the target has and the source no longer does are left alone.
+- **A translation that drops or adds a placeholder is refused.** `%@`, `%1$@`, `%d`, `%lld`,
+  `%.2f` and friends are compared as a set with the source's (`%%` doesn't count). The key is
+  named in a warning and nothing is written for it; the other keys are still written.
+- Not handled yet: `.stringsdict` (plurals) files.
+
+### Xcode String Catalogs
+
+Set `format = "xcstrings"`. A catalog holds every language in one JSON file, so `path` names that
+file and has no `{locale}`:
+
+```toml
+format = "xcstrings"
+path = "Localizable.xcstrings"   # the default
+```
+
+The catalog's `sourceLanguage` must be your source locale; if it isn't, push and pull stop and
+name both. Pull never writes the source language.
+
+- **Keys are the keys of `strings`.** The source text is the `en` (source) `stringUnit` value, or
+  the key itself when the catalog has no source localization, which is how Xcode stores it. A
+  `comment` goes to Taia as context. A `variations.plural` in the source is pushed as one plural
+  key with a form per category.
+- **Left alone, and counted in one note:** strings with `shouldTranslate: false`, device
+  variations, substitutions (`%#@name@`) and a plural with no `other` form. They are neither
+  pushed nor written on pull.
+- **Stale strings are skipped too, with a warning.** Xcode marks a string `extractionState:
+  "stale"` when it can't find the key in your code any more. Push leaves those out and says how
+  many, naming up to five. But a key your code builds at run time looks stale to Xcode as well,
+  and would never reach Taia, so if you still use any of them pass `--include-stale` to `push`
+  and `pull`: stale strings are then treated like any other. Without the flag, pull doesn't
+  write them either, and its cursor moves on: if you already pulled without the flag, run
+  `pull --full --include-stale` once.
+- **Pull only touches `strings.<key>.localizations.<locale>`.** Every other language, including
+  ones Taia doesn't pull, stays as it is. An approved translation gets `state: "translated"`,
+  `pull --preview` gets `"needs_review"` (and never downgrades a translated string that already
+  holds the same text). A plural becomes exactly the categories Taia sends, sorted, unless the entry already has a form Taia doesn't send: then it is left untouched
+  and a warning names the key and the form. A key the catalog lacks isn't added; a note
+  counts them.
+- **The file is written in Xcode's own layout** (2-space indent, `"key" : value`, `/` escaped
+  only if the file already escaped it, trailing newline and BOM kept), so a pull changes the
+  lines it has to and nothing else. A pull with nothing new doesn't touch the file. If your
+  catalog isn't in that layout (a merge tool or another formatter rewrote it), the first pull
+  that changes something reformats it and says so; Xcode does the same on its next save.
+- **A translation that drops or adds a placeholder is refused** (`%@`, `%1$@`, `%d`, `%lld`,
+  `%.2f` and friends, compared as a set; `%%` doesn't count). A plural form other than `other`
+  may drop a placeholder ("one file" for "%lld files") but never add one.
+- A duplicate key or invalid JSON stops with the file and line.
+
+### Markdown pages
+
+Set `format = "markdown-pages"` to translate whole Markdown pages, such as a Docusaurus docs
+folder. `path` is the folder of source pages, relative to `--dir` (default `docs`). `push`
+sends each page to Taia, which cuts it into paragraphs, headings, list items, table cells and
+image alt text, plus the frontmatter values named in `frontmatter_keys`. Editing one paragraph
+changes one string.
+
+`pull` asks Taia to build each page in each language and writes it under `pages_output` (default
+`i18n/{locale}/docusaurus-plugin-content-docs/current`). A page is written only when every one
+of its strings is approved in that language. Until then a page that was never translated keeps
+showing the source page, and a page that was translated before keeps its older translation
+and gets a warning, so nobody reads a half-translated one. Add `complete_locales_only = true`
+(or pass `--complete-locales-only`) to write a language only when all of its pages are
+complete; the run then exits `3` if any language was held back.
+
+Only `.md` and `.markdown` files are read; `.mdx` is skipped. Folders and files starting with
+`_` are skipped, as Docusaurus does. `pull` overwrites files that already exist in
+`pages_output`, so commit any hand-translated docs there before your first pull.
+
+```toml
+format = "markdown-pages"
+path = "docs"
+# pages_output = "i18n/{locale}/docusaurus-plugin-content-docs/current"
+# frontmatter_keys = ["title", "description"]   # only to change the server's default list
+```
+
+Without `frontmatter_keys`, Taia translates the frontmatter values `title`, `description`,
+`sidebar_label`, `howtoSteps` and `keywords`; the rest (slug, id, dates, image paths) stays
+as it is.
+
+A site usually keeps its interface strings and its pages in one project: run `push` as usual,
+then `push --format markdown-pages` and `pull --format markdown-pages` beside it. `pages_output` and `frontmatter_keys` are
+ignored by every other format.
+
+### When keys leave your code
 
 Delete a string from your files and Taia keeps it. The CLI never deletes anything in Taia.
 What it does instead is **archive** the key: the key, its source text and every translation
@@ -361,8 +529,7 @@ you:
 
 Nothing is archived until you ask. Add `--archive-missing` to `push` (or `archive_missing =
 true` to `taia-strings.toml`) and the same run archives them and prints `archived=12`. With
-`--dry-run` it only lists what it would archive; that is the one case where a dry run makes a
-network call, a read-only one.
+`--dry-run` it only lists what it would archive. That makes one read-only call to Taia.
 
 - **Safety cap.** If `--archive-missing` would archive more than half of the project's active
   keys (and more than 20), `push` archives nothing and exits `2`: that pattern almost always
@@ -388,66 +555,6 @@ network call, a read-only one.
   itself still succeeds and exits `0`.
 - `pull` treats a key archived in Taia like any other key the server stops reporting: it
   mentions it and keeps whatever you have in your files.
-
-## Install
-
-```
-pip install "git+https://<user>:<token>@gitlab.com/taia-team/taia-strings.git@master"
-```
-
-This repo is private right now, so a plain `git+https://gitlab.com/...` URL 401s: you need a
-token with read access to it in the URL. With a **deploy token** from Taia, `<user>` is the
-token's own username, `gitlab+deploy-token-<N>` by default (it comes with the token); any
-other username gets a 401. With a **personal access token**, use `oauth2`. `master` is the
-latest release; replace it with a commit SHA (or a release tag, once there are any) to pin a
-version. It isn't on PyPI yet either. Both problems go away once the package is published: the install becomes `pip install taia-strings`, no token
-needed.
-
-In CI, don't `include:` this repo's own `ci/taia-strings-pull.gitlab-ci.yml` -- your project
-has no access to a private repo it doesn't own, so the `include:` itself would fail the same
-way an unauthenticated install does. Copy the file into your own repo instead; see "Running
-it on a schedule" below.
-
-Needs Python 3.11 or newer. No runtime dependencies: it only uses the standard library, so it
-drops into any CI image, including one that has nothing else Python in it.
-
-You can also run it without installing the console script:
-
-```
-python -m taia_strings --help
-```
-
-## Install with npm
-
-The same CLI is also available as a JavaScript package, for projects that already have Node
-and would rather not add Python to the build:
-
-```
-npm install -g taia-strings
-npx taia-strings push
-```
-
-Needs Node 20 or newer. No dependencies. It isn't on npm yet, any more than it is on PyPI:
-until it is published, install it from a checkout of this repo with `npm install -g ./js`.
-
-What it does today:
-
-- `push`, `pull` and `status`, with the same flags, the same output (including `--json`), the
-  same exit codes, and the same files and `.taia-strings/state.json` as the Python CLI. The
-  two can be used on the same project, even alternately: a key pushed by one is the same key to
-  the other, and a cursor stored by one is read by the other. Tests run both CLIs against the
-  same fake server and compare the requests they send and the bytes they write.
-- All six formats: `docusaurus-code-json` (the default), `json`, `po` (gettext, plurals
-  included), `android` (`strings.xml`, plurals included), `ios-strings` (Apple `.strings`) and
-  `xcstrings` (Xcode string catalogs, plurals included). `push`, `pull`, `translate` and `status`
-  all work, with the same output and exit codes as the Python CLI.
-- Node's `fetch` does not read `HTTPS_PROXY`, `HTTP_PROXY` or `NO_PROXY`, which Python's does.
-  Behind a proxy, use the Python CLI for now.
-- `taia-strings.toml` is read by a small built-in reader that covers what a config file uses:
-  strings, numbers, booleans, arrays, tables, inline tables and comments. TOML that goes
-  beyond it (multi-line strings, dates, hex numbers, `[[arrays of tables]]`) is refused with an
-  error naming the file and line, never read differently.
-
 ## Configure
 
 Four things, in this order of precedence: a command-line flag, then an environment variable,
@@ -459,7 +566,14 @@ then a `taia-strings.toml` file in your working directory, then a default.
 | `--project` | `TAIA_PROJECT_ID` | (required) | Your Taia project id |
 | `--base-url` | `TAIA_BASE_URL` | `https://api.taia.io` | API base URL |
 | `--dir` | `TAIA_STRINGS_DIR` | `.` | Repo root holding `i18n/` (or your `path`) |
-| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings`, `xcstrings` for Xcode String Catalogs |
+| `--source-locale` (push) | none (TOML: `source_locale`) | `en` | The source locale |
+| `--chunk-size` (push) | none | `1000` | Entries per API call (capped at 1000) |
+| `--allow-skipped` (push) | none | off | Don't exit `3` when the server skips entries |
+| `--no-archive-missing` (push) | none | off | Archive nothing this run, even if `archive_missing = true` |
+| `--complete-locales-only` (pull) | none (TOML: `complete_locales_only`) | off | `markdown-pages`: write a language only when all its pages are approved |
+| `--json` | none | off | Print one JSON object on stdout |
+| `--path` for `markdown-pages` | none (TOML: `path`) | `docs` | The folder of source pages |
+| `--format` (push, pull) | none (TOML: `format`) | `docusaurus-code-json` | `json` for plain JSON locale files, `po` for gettext, `android` for `strings.xml`, `ios-strings` for Apple `.strings`, `xcstrings` for Xcode String Catalogs, `markdown-pages` for whole Markdown pages |
 | `--path` (push, pull) | none (TOML: `path`) | `{locale}.json` / `{locale}.po` / `app/src/main/res/values{qualifier}/strings.xml` | `json` and `po`: where the files are, with `{locale}`; `android`: with `{qualifier}`; `ios-strings`: with `{locale}`, default `{locale}.lproj/Localizable.strings`; `xcstrings`: the one catalog file, default `Localizable.xcstrings` |
 | none | none (TOML: `source_path`) | the source locale's `path` | `po` only: the source file, e.g. a `.pot` template |
 | `--theme {skip,missing,all}` (push, pull) | none (TOML: `theme`) | `missing` | Docusaurus' `theme.*` labels: none, only the ones Docusaurus leaves untranslated in a locale, or all |
@@ -487,11 +601,11 @@ You can put `api_key` in this file too, and the CLI will use it, but it will als
 warning every time it does. An API key belongs in a CI variable, not in a file that gets
 committed, so keep it out of this file and use `TAIA_API_KEY` in CI instead.
 
-## The four commands
+## Commands in detail
 
 ### `taia-strings push`
 
-Reads your source-locale JSON files and sends every key to Taia, upserting by key. Chunks
+Reads your source-locale files and sends every key to Taia, upserting by key. Chunks
 automatically (the server accepts at most 1000 entries per call; asking for a bigger
 `--chunk-size` gets capped, not rejected).
 
@@ -514,13 +628,14 @@ Prints how many entries were created, updated, and skipped, and the reason for e
 If anything was skipped, it exits `3` (not `0`), so a CI job can fail on it without parsing
 output. Pass `--allow-skipped` if you'd rather treat that as fine.
 
-`--dry-run` shows what would be sent without contacting the API at all: nothing is pushed,
-nothing is written.
+`--dry-run` shows what would be sent and sends nothing. It contacts Taia (read-only) in two
+cases only: with `--archive-missing`, to list what would be archived, and with the
+`markdown-pages` format, because Taia cuts the pages into strings.
 
 ### `taia-strings pull`
 
 Fetches translations for each locale you name (or the `locales` list in your TOML file) and
-writes them into the matching files under `i18n/<locale>/`, preserving `description` and
+writes them into that locale's files, preserving `description` and
 any other field already on each entry. A key that names a file outside that folder, or one of
 the files this tool does not read, is ignored with a warning, never written.
 
@@ -529,7 +644,7 @@ taia-strings pull --locale sl --locale de
 ```
 
 By default it asks for `status=approved`: only strings that have actually cleared review. On
-the real server, the only reachable route to `approved` is a reviewer explicitly approving a
+Taia, the only route to `approved` is a reviewer explicitly approving a
 string; pushing a string or having it translated only ever leaves it `draft`. So on a fresh
 project, plain `pull` legitimately returns nothing at all until someone has approved a string.
 That's expected: don't read an empty result as a broken CLI.
@@ -585,27 +700,24 @@ Ordinarily this only fetches what changed since the last pull (a delta), tracked
 `.taia-strings/state.json`, which you should commit. Pass `--full` to ignore the stored cursor
 and fetch everything, which is also how you recover from a corrupt or stale cursor.
 
-**A delta pull never deletes anything locally.** A delta can report a key as `removed`, but on
-the real server that only happens because of a row anomaly (a translated string with no
-translation value behind it at all), never because someone confirmed the key is actually gone.
+**A delta pull never deletes anything locally.** A delta can report a key as `removed`, but
+that only happens when a translated string has no translation value behind it at all, never because someone confirmed the key is actually gone.
 The CLI keeps whatever you already have and prints a warning instead.
 
 **Deleting a key that was deleted in Taia is not supported yet.** This tool never deletes a
 key from your files, under any flag. There's no way, today, to have a hard delete in Taia remove the
-matching key from your `code.json` -- that's a filed follow-up, not something `--full` quietly
-handles. If you need a string gone from your site, delete it from `code.json` yourself for now.
+matching key from your `code.json`. That isn't something `--full` handles either. If you need a string gone from your site, delete it from `code.json` yourself for now.
 
 `--dry-run` reports what would change without writing the file or advancing the cursor.
 
 ### `taia-strings translate`
 
-Asks Taia to machine-translate every string that has no translation yet. This is the step
+Asks Taia's AI to translate every string that has no translation yet. This is the step
 between push and pull, and it spends credits.
 
 ```
 taia-strings translate
 taia-strings translate --locale sl --locale de
-taia-strings translate --engine advanced
 ```
 
 With `--locale` (or `locales` in your TOML) it translates only those, one request per
@@ -613,15 +725,14 @@ language so each call stays well under the proxy's five minute limit; if a call 
 the server may still be working, so wait a few minutes before running it again; Docusaurus locale
 names go through `locale_map` the same way push and pull do. With neither, it translates
 every language the project has. (That is one request for all of them and can outlast the proxy's five minute
-limit on a big project, so the CLI warns; name your locales.) `--engine` picks the translation engine; leave it out for
-the server's default.
+limit on a big project, so the CLI warns; name your locales.) `--engine` picks the level: `standard`, `advanced` or `premium`, at 1, 2 or 4 credits per word. Default: `standard`.
 
 It prints one line per language with the number of strings translated, then the credits
 charged and refunded, then anything that did not work:
 
 ```
-de: translated 12
-sl: translated 12
+de-DE: translated 12
+sl-SI: translated 12
 credits: 240 charged, 0 refunded
 translation_version=7
 ```
@@ -633,22 +744,23 @@ translation_version=7
   still untranslated. That is a warning, not a failure: run `translate` again for them.
 
 The new translations are drafts. Someone still has to approve them in the Taia editor before
-`pull` will write them. `--json` prints the server's answer as one JSON object.
+`pull` will write them. `--json` prints the server's answer as one JSON object. The language
+codes printed are the ones Taia uses, so with a `locale_map` you see the mapped code (`de-DE`, not
+`de`).
 
 The full loop in CI is just `taia-strings push && taia-strings translate`.
 
 ### `taia-strings status`
 
 Shows the stored cursor for each locale and whether the next pull would be a full export or
-a delta. The cursor part is local: it needs no network.
+a delta, plus how many strings wait for approval. It needs your API key and project id, because it asks Taia for those counts.
 
 ```
 taia-strings status
 ```
 
-When an API key is available (`--api-key` or `TAIA_API_KEY`), `status` also makes one
-read-only call for the approval counts and adds them to each locale, the same two numbers
-`pull` reports:
+`status` makes one read-only call for the approval counts and adds them to each locale, the
+same two numbers `pull` reports:
 
 ```
 project 123
@@ -657,77 +769,9 @@ note: 55 string(s) are translated but not approved yet (de 55). Approve them in 
 ```
 
 With `--json` each locale carries `awaiting_approval` and `untranslated`: integers, or `null`
-when unknown (no key, the call failed, or the server has no entry for that language). A
+when unknown (the call failed, or the server has no entry for that language). A
 failed call prints one `note: could not read approval counts from Taia (<reason>)` line on
 stderr in text mode and never changes the exit code.
-
-## Running it on a schedule
-
-`ci/taia-strings-pull.gitlab-ci.yml` has a template job, `.taia-strings-pull`. Copy that file
-into your own repo (this repo is private, so you can't `include:` it directly -- see "Install"
-above) and extend it from your `.gitlab-ci.yml`:
-
-```yaml
-include:
-  - local: 'ci/taia-strings-pull.gitlab-ci.yml'
-
-pull-strings:
-  extends: .taia-strings-pull
-```
-
-It only runs on a scheduled pipeline (`$CI_PIPELINE_SOURCE == "schedule"`), installs the CLI,
-runs `pull`, and if anything changed, commits it to a new branch and opens a merge request
-using the GitLab API. It needs `TAIA_API_KEY`, `TAIA_PROJECT_ID`, a read-capable token to
-install the package (`TAIA_STRINGS_INSTALL_TOKEN`, not needed once it's published), and a
-push-capable token for your own repo (`TAIA_STRINGS_PUSH_TOKEN`), all set as masked CI/CD
-variables. A deploy token also needs its username in `TAIA_STRINGS_INSTALL_USER`. On
-gitlab.com Free the push token has to be a personal access token with `write_repository` and
-`api`: Free can't create project access tokens, and deploy tokens can't push or carry `api`. Full
-detail is in the comment at the top of the file.
-
-Set up **two** schedules: a frequent one for the ordinary delta pull, and a separate weekly
-one that adds `--full` to the same job. **Be precise about what that weekly run buys you**: it
-re-downloads everything and repairs a cursor that's gone bad. It does **not** remove a key
-that was deleted in Taia -- see "Deleting a key that was deleted in Taia is not supported yet"
-above. Schedule it for the corrupt-cursor recovery, not because it's secretly a cleanup pass.
-
-### On GitHub Actions
-
-`action.yml` at the root of this repo is a GitHub Action that installs the CLI and runs `push` or
-`pull`, and `ci/taia-strings-pull.github-workflow.yml` is an example workflow built on it: on a
-schedule (and on demand from the Actions tab) it pulls approved translations and, if anything
-changed, pushes a branch and opens a pull request.
-
-This repo isn't on GitHub yet, so `uses: taia-team/taia-strings@...` won't resolve. Copy
-`action.yml` into your repo as `.github/actions/taia-strings/action.yml` and the workflow as
-`.github/workflows/taia-strings-pull.yml`; the workflow already points at the local copy.
-
-```yaml
-- uses: actions/checkout@v4
-- id: taia
-  uses: ./.github/actions/taia-strings
-  with:
-    command: pull            # or push
-    api-key: ${{ secrets.TAIA_API_KEY }}
-    project-id: ${{ secrets.TAIA_PROJECT_ID }}
-    install-token: ${{ secrets.TAIA_STRINGS_INSTALL_TOKEN }}
-    # config-path: site      # the directory holding taia-strings.toml
-    # args: --full           # extra arguments, e.g. for a weekly full pull
-```
-
-Its outputs are `written` (strings written by `pull`, summed over locales), `pushed` (strings
-created or updated by `push`) and `report` (the path of the `--json` report). A missing or wrong
-API key fails the step with the CLI's own message and exit code. The workflow opens a pull
-request only when something other than the `.taia-strings/` cursor changed: a run that moved
-nothing but the cursor ends with "Nothing changed.". Until you merge or close that pull request,
-each scheduled run opens another one with the same changes, because the cursor on your default
-branch hasn't moved yet.
-
-It needs the repository setting "Allow GitHub Actions to create and approve pull requests"
-(Settings > Actions > General). A pull request opened with the built-in `GITHUB_TOKEN` doesn't
-start your other workflows; the comment at the top of the workflow file says what to use if your
-checks must run on it. The same two schedules apply as on GitLab: add a weekly run with
-`args: --full`.
 
 ## Exit codes
 
@@ -736,15 +780,15 @@ checks must run on it. The same two schedules apply as on GitLab: add a weekly r
 | `0` | Ok. |
 | `1` | A usage or configuration mistake: a missing flag, a bad `--chunk-size`, no locales to pull, a malformed local translation file. Fix the invocation or the file, don't retry as-is. |
 | `2` | `push --archive-missing` refused to archive more than half of the project (the safety cap): not worth retrying, check `--dir` and `--source-locale` or pass `--force-archive`. Otherwise: the Taia API refused a request, a network call failed, or (for `pull`) at least one locale failed for any reason, or (for `translate`) at least one language failed. Worth retrying; check the per-locale report for which one and why. The exception is `translate` after a timeout or a gateway error: the server may still be working, so wait a few minutes before running it again, and a language reported `already_running`: another translate holds it, so wait for that one to finish. |
-| `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. |
-| `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report -- without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
+| `3` | `push` succeeded, but the server skipped one or more entries (see the printed reasons). Pass `--allow-skipped` if that's expected. Also `pull` in the `markdown-pages` format with `--complete-locales-only`, when at least one locale was held back because some of its pages are incomplete. |
+| `4` | The CLI itself crashed somewhere it shouldn't have. This is a bug in `taia-strings`, not your configuration or the API. Set `TAIA_STRINGS_TRACEBACK=1` and re-run to get a real traceback you can attach to a bug report. Without it, only the exception's type is printed, deliberately, since its message could in principle contain something from your own request state. |
 
 ## Things that will bite you
 
 **Editing a source string clears its translations.** If you push a key with the same
 `key` but different `source_text`, the server treats it as a real change: the existing
 translations for that key are cleared and its approval is invalidated. This is correct
-behaviour, not a bug: shipping the old translation of a line you've just rewritten would be
+behavior, not a bug: shipping the old translation of a line you've just rewritten would be
 worse. It does mean a rewritten string comes back untranslated until someone (or a
 translation run) fills it in again.
 
@@ -759,12 +803,11 @@ itself out" situation.
 **Gitignore the temp files.** Both the state file and every locale's JSON files are written
 atomically (a temp file, then an atomic rename), so under normal operation the temp file never
 lands on disk long enough to matter. If the process is killed between the write and the
-rename, though, one can be left behind, which would keep your tree permanently dirty. Add both
-of these to your `.gitignore`:
+rename, though, one can be left behind, which would keep your tree permanently dirty. Add this
+line to your `.gitignore`:
 
 ```
-.taia-strings/.*.tmp
-i18n/**/.*.json.tmp
+**/.*.tmp
 ```
 
 **`--preview` means "everything", not "drafts only".** It sends `status=all` to the API. If
@@ -775,8 +818,9 @@ writes the same file a plain pull does.
 
 **The `translation_version` cursor is per project, not per language.** Any change to any
 language bumps the same project-wide counter, so the CLI tracks state separately for each
-(project, locale) pair in `.taia-strings/state.json` -- keyed by your Docusaurus locale
+(project, locale) pair in `.taia-strings/state.json`, keyed by your Docusaurus locale
 directory name, not by the Taia language code it maps to. That's not the same distinction:
 with `locale_map = {"pt-BR": "pt", "pt-PT": "pt"}`, both locales resolve to the language `pt`,
 and keying by language alone would let `pt-BR` advance a cursor that `pt-PT` then reads as its
 own, permanently telling `pt-PT` "unchanged" for a language it never actually pulled.
+
