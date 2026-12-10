@@ -63,6 +63,12 @@
     # complains it can't find the ref it's branching from). Fetch full
     # history for THIS job only, not every job in your pipeline.
     GIT_DEPTH: 0
+  # The commit below takes everything new in the checkout (only the cursor is
+  # left out of the check), so nothing but the pull may write there: no
+  # artifacts from your earlier stages, and no cache your pipeline's
+  # `default:` would otherwise restore into the project directory.
+  dependencies: []
+  cache: []
   rules:
     # Scheduled only. This job writes to the repo (a commit + an MR), so it
     # must not run on every push; give it its own pipeline schedule instead.
@@ -79,7 +85,27 @@
     # repo, authenticated with a read-only token. Swap this for
     # `pip install taia-strings` once it's published, and drop
     # TAIA_STRINGS_INSTALL_TOKEN entirely.
-    - pip install --quiet "git+https://${TAIA_STRINGS_INSTALL_USER:-oauth2}:${TAIA_STRINGS_INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@${TAIA_STRINGS_REF:-master}"
+    # --cache-dir outside the checkout, whatever PIP_CACHE_DIR your pipeline
+    # or your CI/CD settings set (GitLab's usual recipe puts it in
+    # "$CI_PROJECT_DIR/.cache/pip"): the check below would refuse it.
+    - pip install --quiet --cache-dir /tmp/pip-cache "git+https://${TAIA_STRINGS_INSTALL_USER:-oauth2}:${TAIA_STRINGS_INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@${TAIA_STRINGS_REF:-master}"
+    # The commit below takes everything new in the checkout, so it has to be
+    # clean before the pull writes anything. A file left by another tool (an
+    # artifact, a cache, a runner that doesn't clean) fails the job here
+    # instead of landing in your repo.
+    - |
+      # On its own line, so a failing `git status` fails the job (errexit
+      # doesn't apply inside an `if` condition).
+      DIRTY="$(git status --porcelain)"
+      if [ -n "$DIRTY" ]; then
+        git status --short
+        echo "taia-strings: the checkout already had changes before the pull (listed above)."
+        echo "This job commits everything new in the checkout, so it stops rather than commit them."
+        echo "Usual causes: artifacts from needs:, a cache or tool writing into \$CI_PROJECT_DIR"
+        echo "(a variable set in Settings > CI/CD, say), or your own before_script."
+        echo "Point it outside the checkout, or add it to .gitignore."
+        exit 1
+      fi
     # There is no `/gate` endpoint on the Strings API: nothing on the server
     # tells a delta consumer "this is what's mergeable right now" except the
     # `status` filter on export. So this job asks for `status=approved`
@@ -92,21 +118,29 @@
     - taia-strings pull --json > /tmp/taia-strings-pull.json
     - cat /tmp/taia-strings-pull.json
     - |
-      # Gate the commit on i18n ALONE, never on .taia-strings/state.json too.
-      # The cursor changes on almost every run: `batch_segments` bumps the
-      # shared translation_version on every existing key unconditionally
-      # (even a no-op re-push), and any change in a language THIS repo
-      # doesn't pull still bumps the same counter, so `pull` gets back a
-      # delta with nothing in it for us but a new translation_version to
-      # save. Gating on both paths opens an MR most nights with nothing in
-      # it but a changed integer.
+      # Gate the commit on everything the pull can write EXCEPT the cursor
+      # (.taia-strings/state.json). Only the Docusaurus format writes under
+      # i18n/; json, po, android, ios-strings, xcstrings and markdown-pages
+      # write to whatever `path` taia-strings.toml configures (e.g.
+      # locales/{locale}.json). Gating on i18n/ alone threw every one of
+      # those pulls away with a green job and "Nothing changed."
       #
-      # ${TAIA_STRINGS_DIR:-.}/i18n, not a hardcoded "i18n": --dir /
-      # TAIA_STRINGS_DIR is a documented setting, and a customer whose site
-      # lives in a subdirectory would otherwise get a green job that quietly
-      # throws every pull away.
-      I18N_PATH="${TAIA_STRINGS_DIR:-.}/i18n"
-      if [ -n "$(git status --porcelain -- "$I18N_PATH")" ]; then
+      # The cursor stays out of the gate because it changes on almost every
+      # run: `batch_segments` bumps the shared translation_version on every
+      # existing key unconditionally (even a no-op re-push), and any change
+      # in a language THIS repo doesn't pull still bumps the same counter,
+      # so `pull` gets back a delta with nothing in it for us but a new
+      # translation_version to save. Gating on it would open an MR most
+      # nights with nothing in it but a changed integer.
+      #
+      # ${TAIA_STRINGS_DIR:-.}, not ".": --dir / TAIA_STRINGS_DIR is a
+      # documented setting, and the gate should look where the pull wrote.
+      STRINGS_DIR="${TAIA_STRINGS_DIR:-.}"
+      # On its own line, not inside the `if`: errexit doesn't apply in an
+      # `if` condition, so a failing `git status` (TAIA_STRINGS_DIR outside
+      # the repo, say) would read as "Nothing changed." and a green job.
+      CHANGES="$(git status --porcelain -- "$STRINGS_DIR" ':(glob,exclude)**/.taia-strings/**')"
+      if [ -n "$CHANGES" ]; then
         git config user.email "ci@taia.io"
         git config user.name "taia-strings-bot"
         # $CI_JOB_ID, not $CI_PIPELINE_ID: retrying a failed job re-runs
@@ -115,14 +149,11 @@
         # already pushed.
         BRANCH="taia-strings-pull-$CI_JOB_ID"
         git checkout -b "$BRANCH"
-        # Still stage the cursor alongside a real change, so it rides along
-        # in the same commit -- but .taia-strings may not exist yet (a
-        # payload with no translation_version never creates it), and `git
-        # add` on a path that doesn't exist fails the job.
-        git add "$I18N_PATH"
-        if [ -d "${TAIA_STRINGS_DIR:-.}/.taia-strings" ]; then
-          git add "${TAIA_STRINGS_DIR:-.}/.taia-strings"
-        fi
+        # Everything under the directory, cursor included: the cursor rides
+        # along in the same commit as a real change, so the next run starts
+        # from it. `git add -A` on a directory never fails on a path that
+        # doesn't exist yet, unlike naming .taia-strings explicitly.
+        git add -A -- "$STRINGS_DIR"
         git commit -m "chore(i18n): pull translations from Taia"
         # Never put the token in the URL: git echoes the URL back verbatim in
         # its own authentication-failure message, so a bad/expired token

@@ -626,7 +626,7 @@ class FakeTaiaState:
         if "language" not in query:
             return 400, {"error": "language is required"}
         language = query["language"][0]
-        status = query.get("status", ["all"])[0]
+        status = query.get("status", ["approved"])[0]  # the server default since taia-ops#733
         since_raw = query.get("since_version")
         since_version: int | None = None
         if since_raw:
