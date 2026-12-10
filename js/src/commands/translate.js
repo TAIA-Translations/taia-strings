@@ -12,6 +12,7 @@
 
 import { TaiaClient, isPlanLimit } from '../api.js';
 import { ApiError } from '../errors.js';
+import { serverEngine } from '../engines.js';
 import { eprint, print } from '../io.js';
 import { dumps } from '../pyjson.js';
 import { pyStr, sortedCp, truthy } from '../pyutil.js';
@@ -36,6 +37,7 @@ export async function run(args, config) {
     );
   }
 
+  const engine = serverEngine(args.engine ?? null); // refuses an unknown level before any request
   const client = new TaiaClient(config.baseUrl, config.apiKey);
   const calls = languages.length ? languages.map((lang) => [lang]) : [null];
 
@@ -52,7 +54,7 @@ export async function run(args, config) {
   for (const call of calls) {
     let result;
     try {
-      result = await client.translate(config.projectId, call, args.engine ?? null);
+      result = await client.translate(config.projectId, call, engine);
     } catch (e) {
       if (!(e instanceof ApiError)) throw e;
       // The server answers 402 (out of credits) and 500 (engine down) with a body that

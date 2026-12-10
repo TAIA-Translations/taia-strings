@@ -3,10 +3,8 @@
 # The example workflow in ci/taia-strings-pull.github-workflow.yml shows the usual setup:
 # pull approved translations on a schedule and open a pull request when anything changed.
 #
-# This repository is not on GitHub yet, so `uses: taia-team/taia-strings@...` does not
-# resolve. Until it is, copy this file into your own repository as
-# `.github/actions/taia-strings/action.yml` and use it as `uses: ./.github/actions/taia-strings`
-# (after `actions/checkout`, which has to come first for a local action).
+# Use it as `uses: TAIA-Translations/taia-strings@v0.1.0`. The CLI itself is installed from
+# PyPI (`pip install taia-strings==<version>`), pinned by the `version` input.
 #
 # Every input reaches the shell through `env:`, never as `${{ inputs.x }}` pasted into a
 # script, so no input value can turn into shell code.
@@ -45,23 +43,12 @@ inputs:
       put those in taia-strings.toml.
     required: false
     default: ""
-  install-token:
-    description: >-
-      A token with read access to the taia-team/taia-strings repository on gitlab.com, so pip
-      can install the CLI from it. Ask Taia for one. Not needed once the package is on PyPI.
-    required: true
-  install-user:
-    description: >-
-      The username that goes with install-token. A GitLab deploy token only works with its own
-      username (`gitlab+deploy-token-<N>`); leave the default for a personal access token.
-    required: false
-    default: oauth2
   version:
     description: >-
-      The taia-strings branch, tag or commit to install. Pin a commit SHA to keep a new release
-      from changing your scheduled job.
+      The taia-strings version to install from PyPI. Pin it to keep a new release from
+      changing your scheduled job.
     required: false
-    default: master
+    default: "0.1.0"
   python-version:
     description: The Python version to run the CLI on (3.11 or later).
     required: false
@@ -89,17 +76,10 @@ runs:
     - name: Install taia-strings
       shell: bash
       env:
-        INSTALL_TOKEN: ${{ inputs.install-token }}
-        INSTALL_USER: ${{ inputs.install-user }}
         INSTALL_VERSION: ${{ inputs.version }}
       run: |
         set -euo pipefail
-        if [ -z "${INSTALL_TOKEN}" ]; then
-          echo "::error::install-token is empty. The CLI installs from a private repository, so pip needs a read token for it."
-          exit 1
-        fi
-        echo "::add-mask::${INSTALL_TOKEN}"
-        pip install --quiet "git+https://${INSTALL_USER:-oauth2}:${INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@${INSTALL_VERSION:-master}"
+        pip install --quiet "taia-strings==${INSTALL_VERSION}"
 
     - name: Run taia-strings
       id: run

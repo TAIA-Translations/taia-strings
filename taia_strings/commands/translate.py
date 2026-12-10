@@ -19,6 +19,7 @@ from typing import Any
 
 from ..api import TaiaClient, is_plan_limit
 from ..config import Config
+from ..engines import server_engine
 from ..errors import ApiError
 
 
@@ -36,6 +37,7 @@ def run(args: Namespace, config: Config) -> int:
             file=sys.stderr,
         )
 
+    engine = server_engine(args.engine)  # refuses an unknown level before any request
     client = TaiaClient(config.base_url, config.api_key)
     calls: list[list[str] | None] = [[lang] for lang in languages] or [None]
 
@@ -51,7 +53,7 @@ def run(args: Namespace, config: Config) -> int:
     got_report = False
     for call in calls:
         try:
-            result = client.translate(config.project_id, call, args.engine)
+            result = client.translate(config.project_id, call, engine)
         except ApiError as e:
             # The server answers 402 (out of credits) and 500 (engine down) with a
             # body that still says what was charged and refunded. Show it.

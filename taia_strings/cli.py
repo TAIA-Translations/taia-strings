@@ -222,7 +222,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Locale to translate (repeatable; default: `locales` from config, else all)",
     )
     translate_parser.add_argument(
-        "--engine", default=None, help="Translation engine (default: the server's own, basic)"
+        "--engine",
+        default=None,
+        metavar="{standard,advanced,premium}",
+        help=(
+            "AI level: standard, advanced or premium (1, 2 or 4 credits per word). "
+            "Default: the lowest level your plan allows."
+        ),
     )
     translate_parser.add_argument(
         "--json", action="store_true", help="Emit one JSON object on stdout"

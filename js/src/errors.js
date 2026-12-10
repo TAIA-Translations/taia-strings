@@ -20,6 +20,11 @@ export class ConfigError extends TaiaStringsError {
   exitCode = 1;
 }
 
+/** A flag value the CLI refuses before any network call; exit 2 like a bad flag. */
+export class UsageError extends TaiaStringsError {
+  exitCode = 2;
+}
+
 /** The Taia API refused the request, or the network call itself failed. */
 export class ApiError extends TaiaStringsError {
   exitCode = 2;
