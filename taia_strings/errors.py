@@ -20,6 +20,12 @@ class ConfigError(TaiaStringsError):
     exit_code = 1
 
 
+class UsageError(TaiaStringsError):
+    """A flag value the CLI refuses before any network call; exit 2 like argparse's own errors."""
+
+    exit_code = 2
+
+
 class ApiError(TaiaStringsError):
     """The Taia API refused the request, or the network call itself failed."""
 

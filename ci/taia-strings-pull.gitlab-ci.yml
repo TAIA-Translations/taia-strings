@@ -1,7 +1,4 @@
-# taia-strings isn't published yet and its own repo (taia-team/taia-strings)
-# is private, so it can't be `include:`d from yours -- GitLab would need your
-# project to have access to ours, and it doesn't. Copy this file into your
-# own repo instead (e.g. `ci/taia-strings-pull.gitlab-ci.yml`) and extend the
+# Copy this file into your own repo (e.g. `ci/taia-strings-pull.gitlab-ci.yml`) and extend the
 # job from there:
 #
 #   include:
@@ -13,13 +10,6 @@
 # Required CI/CD variables (Settings > CI/CD > Variables, masked):
 #   TAIA_API_KEY            - your Taia API key
 #   TAIA_PROJECT_ID         - your Taia project id
-#   TAIA_STRINGS_INSTALL_TOKEN - a token with READ access to the (private)
-#                             taia-team/taia-strings repo, so `pip install`
-#                             can fetch it -- a plain `git+https://gitlab.com/...`
-#                             URL 401s without one. Ask Taia for a deploy
-#                             token, or use your own personal access token if
-#                             you're a member of taia-team. Not needed once
-#                             the package is published to PyPI.
 #   TAIA_STRINGS_PUSH_TOKEN - a token with push access to THIS (your) repo,
 #                             used to commit the pulled translations and open
 #                             the MR, with `write_repository` AND `api` scope
@@ -33,18 +23,9 @@
 #                             token isn't tied to one person's account.
 #
 # Optional CI/CD variables:
-#   TAIA_STRINGS_INSTALL_USER - the username that goes with
-#                             TAIA_STRINGS_INSTALL_TOKEN. A GitLab deploy
-#                             token only authenticates with its own username,
-#                             `gitlab+deploy-token-<N>` by default (shown
-#                             when the token is created), and 401s with
-#                             anything else. Leave it unset for a
-#                             personal access token (defaults to `oauth2`).
-#   TAIA_STRINGS_REF        - the taia-strings branch, tag or commit to install
-#                             (default `master`, the latest release). Set it
-#                             to a commit SHA (or a release tag, once there
-#                             are any) to pin the version you tested against,
-#                             so a new release can't change your nightly job.
+#   TAIA_STRINGS_VERSION    - the taia-strings version to install from PyPI
+#                             (default 0.1.0). Pin it so a new release can't
+#                             change your nightly job.
 #
 # This job never passes --locale, so it relies entirely on `locales` being
 # set in your repo's taia-strings.toml. Without that, `pull` refuses
@@ -63,6 +44,7 @@
     # complains it can't find the ref it's branching from). Fetch full
     # history for THIS job only, not every job in your pipeline.
     GIT_DEPTH: 0
+    TAIA_STRINGS_VERSION: "0.1.0"
   # The commit below takes everything new in the checkout (only the cursor is
   # left out of the check), so nothing but the pull may write there: no
   # artifacts from your earlier stages, and no cache your pipeline's
@@ -75,20 +57,16 @@
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
   before_script:
     # python:3.12-slim ships neither git nor curl, and this job needs both:
-    # git to commit the pulled translations, curl to open the merge request,
-    # and pip needs git too while the package installs from a git URL.
+    # git to commit the pulled translations, curl to open the merge request.
     # Verified against the image, not assumed.
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends git curl ca-certificates
   script:
-    # taia-strings is not on PyPI yet, so install it straight from its (private)
-    # repo, authenticated with a read-only token. Swap this for
-    # `pip install taia-strings` once it's published, and drop
-    # TAIA_STRINGS_INSTALL_TOKEN entirely.
+    # taia-strings comes from PyPI, pinned to TAIA_STRINGS_VERSION.
     # --cache-dir outside the checkout, whatever PIP_CACHE_DIR your pipeline
     # or your CI/CD settings set (GitLab's usual recipe puts it in
     # "$CI_PROJECT_DIR/.cache/pip"): the check below would refuse it.
-    - pip install --quiet --cache-dir /tmp/pip-cache "git+https://${TAIA_STRINGS_INSTALL_USER:-oauth2}:${TAIA_STRINGS_INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@${TAIA_STRINGS_REF:-master}"
+    - pip install --quiet --cache-dir /tmp/pip-cache "taia-strings==${TAIA_STRINGS_VERSION}"
     # The commit below takes everything new in the checkout, so it has to be
     # clean before the pull writes anything. A file left by another tool (an
     # artifact, a cache, a runner that doesn't clean) fails the job here
@@ -188,6 +166,5 @@
 # Be precise about what that weekly `--full` run actually does: it
 # re-downloads everything and repairs a cursor that's gone bad (a corrupt
 # state file, say). It does NOT remove a key that was deleted in Taia --
-# there is currently no way for this tool to do that at all (it's a filed
-# follow-up, not something --full quietly handles). Don't promise your team
-# a cleanup that isn't happening.
+# there is currently no way for this tool to do that at all. Don't promise
+# your team a cleanup that isn't happening.

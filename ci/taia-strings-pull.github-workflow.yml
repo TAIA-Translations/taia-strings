@@ -1,20 +1,12 @@
 # Pull approved translations from Taia on a schedule and open a pull request when anything
 # changed. The GitHub counterpart of ci/taia-strings-pull.gitlab-ci.yml.
 #
-# Copy this file into your repository as `.github/workflows/taia-strings-pull.yml`, and copy
-# the action (`action.yml` at the root of taia-strings) to
-# `.github/actions/taia-strings/action.yml`: taia-strings is not on GitHub yet, so the action
-# can't be referenced as `taia-team/taia-strings@...`.
+# Copy this file into your repository as `.github/workflows/taia-strings-pull.yml`. The action
+# is `TAIA-Translations/taia-strings@v0.1.0`; it installs the CLI from PyPI.
 #
 # Repository secrets (Settings > Secrets and variables > Actions):
 #   TAIA_API_KEY                - your Taia API key
 #   TAIA_PROJECT_ID             - your Taia Strings project id
-#   TAIA_STRINGS_INSTALL_TOKEN  - read access to taia-team/taia-strings on gitlab.com, so pip
-#                                 can install the CLI. Ask Taia for one. Not needed once the
-#                                 package is published to PyPI.
-# Optional repository variable:
-#   TAIA_STRINGS_INSTALL_USER   - the username for a GitLab deploy token
-#                                 (`gitlab+deploy-token-<N>`); leave unset for a personal token.
 #
 # Repository setting this workflow needs: Settings > Actions > General > Workflow permissions >
 # "Allow GitHub Actions to create and approve pull requests". Without it the last step fails
@@ -57,13 +49,11 @@ jobs:
 
       - name: Pull approved translations
         id: taia
-        uses: ./.github/actions/taia-strings
+        uses: TAIA-Translations/taia-strings@v0.1.0
         with:
           command: pull
           api-key: ${{ secrets.TAIA_API_KEY }}
           project-id: ${{ secrets.TAIA_PROJECT_ID }}
-          install-token: ${{ secrets.TAIA_STRINGS_INSTALL_TOKEN }}
-          install-user: ${{ vars.TAIA_STRINGS_INSTALL_USER || 'oauth2' }}
 
       - name: Open a pull request with the pulled translations
         shell: bash

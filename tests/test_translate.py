@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from .conftest import API_KEY, PROJECT_ID
 
 
@@ -50,7 +52,7 @@ def test_translate_sends_the_locale_filter_and_engine(base_env, run_cli, fake_ta
 
     assert result.exit_code == 0, result.stderr
     [(_, body)] = _translate_requests(fake_taia)
-    assert body == {"target_languages": ["sl"], "engine": "advanced"}
+    assert body == {"target_languages": ["sl"], "engine": "claude-sonnet"}
     assert "de:" not in result.stdout
     assert "sl: translated 12" in result.stdout
 
@@ -133,13 +135,45 @@ def test_unusable_is_reported_but_is_not_a_failure(base_env, run_cli, fake_taia)
     assert "credits: 0 charged, 120 refunded" in result.stdout
 
 
-def test_unknown_engine_is_an_api_error_with_the_server_message(base_env, run_cli, fake_taia):
+@pytest.mark.parametrize(
+    "given,sent",
+    [
+        ("standard", "basic"),
+        ("advanced", "claude-sonnet"),
+        ("premium", "claude-opus"),
+        ("Premium", "claude-opus"),
+        ("ADVANCED", "claude-sonnet"),
+        ("basic", "basic"),
+    ],
+)
+def test_engine_levels_map_to_server_ids(given, sent, base_env, run_cli, fake_taia):
     _setup(base_env, run_cli, fake_taia)
 
-    result = run_cli(["translate", "--engine", "bogus"], base_env)
+    result = run_cli(["translate", "--locale", "sl", "--engine", given], base_env)
+
+    assert result.exit_code == 0
+    [(_, body)] = _translate_requests(fake_taia)
+    assert body["engine"] == sent
+
+
+@pytest.mark.parametrize("value", ["bogus", "claude-sonnet", "claude-opus", "standard "])
+def test_unknown_engine_is_refused_before_any_request(value, base_env, run_cli, fake_taia):
+    _setup(base_env, run_cli, fake_taia)
+
+    result = run_cli(["translate", "--engine", value], base_env)
 
     assert result.exit_code == 2
-    assert "Unknown engine 'bogus'" in result.stderr
+    assert f"Unknown engine '{value}'. Use standard, advanced or premium." in result.stderr
+    assert _translate_requests(fake_taia) == []
+
+
+def test_no_engine_sends_none(base_env, run_cli, fake_taia):
+    _setup(base_env, run_cli, fake_taia)
+
+    run_cli(["translate", "--locale", "sl"], base_env)
+
+    [(_, body)] = _translate_requests(fake_taia)
+    assert "engine" not in body
 
 
 def test_translate_with_a_wrong_key_exits_2_without_leaking_it(base_env, run_cli, fake_taia):
@@ -251,7 +285,8 @@ def test_a_4xx_stops_the_loop_instead_of_repeating_the_error_per_language(
 ):
     _setup(base_env, run_cli, fake_taia)
 
-    argv = ["translate", "--locale", "de", "--locale", "sl", "--engine", "bogus"]
+    fake_taia.state.known_engines = {"nothing"}  # the server answers 400 to every engine
+    argv = ["translate", "--locale", "de", "--locale", "sl", "--engine", "standard"]
     result = run_cli(argv, base_env)
 
     assert result.exit_code == 2

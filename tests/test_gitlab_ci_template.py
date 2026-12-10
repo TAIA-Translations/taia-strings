@@ -304,3 +304,20 @@ def test_the_job_downloads_no_artifacts_and_restores_no_cache():
     """The gate commits anything new in the checkout, so nothing but the pull may land there."""
     assert JOB["dependencies"] == []
     assert JOB["cache"] == []
+
+
+def test_pip_installs_the_pinned_version_from_pypi():
+    import re
+
+    [pip] = [entry for entry in JOB["script"] if entry.lstrip().startswith("pip install")]
+    assert '"taia-strings==${TAIA_STRINGS_VERSION}"' in pip
+    assert "git+" not in pip
+    pyproject = (Path(__file__).parent.parent / "pyproject.toml").read_text()
+    version = re.search(r'^version = "([^"]+)"', pyproject, re.M).group(1)
+    assert JOB["variables"]["TAIA_STRINGS_VERSION"] == version
+
+
+def test_the_template_needs_no_install_token():
+    text = (Path(__file__).parent.parent / "ci" / "taia-strings-pull.gitlab-ci.yml").read_text()
+    for name in ("TAIA_STRINGS_INSTALL_TOKEN", "TAIA_STRINGS_INSTALL_USER", "TAIA_STRINGS_REF"):
+        assert name not in text
