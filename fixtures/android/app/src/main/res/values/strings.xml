@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- The name of the app, shown under the launcher icon. -->
+    <string name="app_name" translatable="false">Voltair</string>
+    <string name="app_alias">@string/app_name</string>
+
+    <!-- Greeting on the home screen. %1$s is the user's first name. -->
+    <string name="welcome" tools:ignore="PluralsCandidate">Welcome back, <xliff:g id="name" example="Ana">%1$s</xliff:g>!</string>
+    <string name="cancel">Cancel</string>
+
+    <!-- Shown when the user has no flights. -->
+    <!-- Keep it short, it sits in a card. -->
+    <string name="empty_state">You haven\'t booked anything yet.</string>
+    <string name="quoted">"  Keep   these  spaces  "</string>
+    <string name="escapes">Line one\nLine two\tTabbed \"quoted\" \\ back \@home \?what é</string>
+    <string name="at_sign">\@handle</string>
+    <string name="markup">Read the <b>terms</b> and <i>privacy</i> notice, <u>now</u>.</string>
+    <string name="html_cdata"><![CDATA[<b>Bold</b> and <a href=\"https://example.com/a?b=1&c=2\">a link</a>]]></string>
+    <string name="entities">Fish &amp; chips &lt;3 &#169; &#x20AC;</string>
+    <string name="price" formatted="false">Only 100% of it</string>
+    <string name="seats_left">%1$d seats left on flight <xliff:g id="flight" example="VA 123">%2$s</xliff:g></string>
+    <string name="multiline">
+        This text is wrapped
+        over several lines.
+    </string>
+
+    <plurals name="cart_items">
+        <item quantity="one">%d item</item>
+        <item quantity="other">%d items</item>
+    </plurals>
+
+    <!-- Length of a trip, shown in the booking summary. -->
+    <plurals name="trip_days">
+        <item quantity="one">%d day</item>
+        <item quantity="other">%d days</item>
+    </plurals>
+
+    <string-array name="colors">
+        <item>Red</item>
+        <item>Blue</item>
+    </string-array>
+
+    <integer name="max_passengers">9</integer>
+    <color name="brand">#FF3366</color>
+
+    <string name="logout">Log out</string>
+</resources>

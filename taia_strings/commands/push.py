@@ -11,6 +11,7 @@ from __future__ import annotations
 import json as jsonlib
 import sys
 from argparse import Namespace
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,6 +20,7 @@ from ..config import Config
 from ..errors import ApiError, ArchiveBlockedError, ConfigError, SkippedError
 from ..formats import Format
 from ..formats.code_json import SourceEntry
+from ..state import StateStore
 
 MAX_CHUNK_SIZE = 1000
 # `push` lists this many missing keys and counts the rest; thousands of lines
@@ -42,7 +44,12 @@ def _exceeds_archive_cap(missing: int, active: int | None) -> bool:
 
 
 def _entry_to_segment(entry: SourceEntry) -> dict[str, Any]:
-    segment: dict[str, Any] = {"key": entry.key, "source_text": entry.source_text}
+    segment: dict[str, Any] = {"key": entry.key}
+    if entry.forms:
+        # A plural key sends its forms and no source_text (the server's contract).
+        segment["forms"] = dict(entry.forms)
+    else:
+        segment["source_text"] = entry.source_text
     if entry.context:
         segment["context"] = entry.context
     if entry.max_length:
@@ -69,15 +76,43 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     # created=0 updated=0 skipped=0, and exit 0 -- the exact CI failure the
     # exit-code contract exists to prevent.
     source_path = fmt.path_for_locale(config.dir, source_locale)
+    if fmt.pages is not None:
+        # The layout first: `path = "."` must not walk the whole --dir (node_modules) first.
+        fmt.pages.check_layout(config.dir)
+        # Said before "not found": a docs folder whose only pages were left out must say why.
+        fmt.pages.pages(config.dir)
+        fmt.pages.warn_unusable()
     if not fmt.has_source(config.dir, source_locale):
         raise ConfigError(
             f"Source locale file not found: {source_path} "
             f"(checked --source-locale '{source_locale}' under --dir '{config.dir}')"
         )
-    scan = fmt.scan_source(config.dir, source_locale, include_theme=config.include_theme)
+    client = TaiaClient(config.base_url, config.api_key)
+    if fmt.pages is not None:
+        # Pages are cut into strings by Taia (read-only), so even a dry run asks it.
+        scan = fmt.pages.scan(client, config.project_id, config.dir)
+    elif fmt.theme_aware:
+        state = StateStore(config.dir)
+        scan = fmt.scan_source(
+            config.dir,
+            source_locale,
+            theme=config.theme,
+            targets=config.locales,
+            written=lambda loc: state.get_theme_written(config.project_id, loc),
+        )
+    else:
+        scan = fmt.scan_source(config.dir, source_locale, include_theme=config.theme == "all")
     entries = scan.entries
-    if scan.skipped_theme:
-        # stderr, so `--json` output stays one object on stdout.
+    if config.theme == "missing" and fmt.theme_aware:
+        if scan.sent_theme or scan.skipped_theme:
+            # stderr, so `--json` output stays one object on stdout.
+            print(
+                f"note: theme.* keys: sent {scan.sent_theme} that Docusaurus leaves "
+                f"untranslated in at least one language, left out {len(scan.skipped_theme)} "
+                f"it already translates. (set theme = \"skip\" in taia-strings.toml to send none)",
+                file=sys.stderr,
+            )
+    elif scan.skipped_theme:
         print(
             f"note: left out {len(scan.skipped_theme)} theme.* key(s): Docusaurus "
             f"translates those itself. Pass --include-theme (or set include_theme = "
@@ -98,8 +133,8 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     chunk_size = min(args.chunk_size, MAX_CHUNK_SIZE)
     chunks = _chunks(entries, chunk_size)
 
-    client = TaiaClient(config.base_url, config.api_key)
     local_keys = {e.key for e in entries}
+    keep_keys = set(scan.skipped_keys)
     left_out_theme = set(scan.skipped_theme)
 
     if args.dry_run:
@@ -111,7 +146,10 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         found_dry: tuple[list[str], int] | None = ([], 0)
         supported = True
         if config.archive_missing:
-            found_dry = _find_missing(client, config.project_id, local_keys, pushed=False)
+            found_dry = _find_missing(
+                client, config.project_id, local_keys, keep=keep_keys, pushed=False,
+                owns=fmt.owns_key,
+            )
             supported = found_dry is not None
         missing, active = found_dry or ([], 0)
         _report_dry_run(
@@ -135,12 +173,15 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     active_before: int | None = None
     if config.archive_missing and not args.force_archive:
         # Only the cap needs the size, and --force-archive skips the cap.
-        active_before = _active_before_push(client, config.project_id)
+        active_before = _active_before_push(client, config.project_id, fmt.owns_key)
 
     created = 0
     updated = 0
     skipped: list[dict[str, Any]] = []
     translation_version: int | None = None
+    # Only Docusaurus' pipe-joined plurals can go back as the plain strings they were.
+    plural_keys = {e.key for e in entries if e.forms} if fmt.theme_aware else set()
+    resent_plain: list[str] = []
     for i, chunk in enumerate(chunks, start=1):
         payload = [_entry_to_segment(e) for e in chunk]
         try:
@@ -161,8 +202,54 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             raise
         created += resp.get("created", 0)
         updated += resp.get("updated", 0)
-        skipped.extend(resp.get("skipped", []))
+        # A key Taia holds as a single string cannot become a plural: the server skips it
+        # per item. Send those as the plain strings they always were (the pre-plural
+        # behaviour) in a follow-up request, and do not count them as skipped.
+        rejected = [
+            item for item in resp.get("skipped", [])
+            if isinstance(item, dict)
+            and item.get("key") in plural_keys and "this key is singular" in str(item.get("reason"))
+        ]
+        skipped.extend(i for i in resp.get("skipped", []) if not any(i is r for r in rejected))
         translation_version = resp.get("translation_version", translation_version)
+        if rejected:
+            names = list(dict.fromkeys(item["key"] for item in rejected))
+            plain = [
+                e._replace(source_text="|".join(e.forms.values()), forms=None)
+                for e in chunk if e.key in names and e.forms
+            ]
+            try:
+                again = client.push_batch(
+                    config.project_id, [_entry_to_segment(e) for e in plain]
+                )
+            except ApiError:
+                print(
+                    f"push failed re-sending {len(plain)} plural key(s) as plain strings",
+                    file=sys.stderr,
+                )
+                _report(created, updated, skipped, translation_version, as_json=args.json)
+                raise
+            created += again.get("created", 0)
+            updated += again.get("updated", 0)
+            again_skipped = again.get("skipped", [])
+            skipped.extend(again_skipped)
+            translation_version = again.get("translation_version", translation_version)
+            # A key the server skipped on the re-send too was not sent: its `skipped:` line
+            # says so.
+            not_sent = {i.get("key") for i in again_skipped if isinstance(i, dict)}
+            resent_plain.extend(n for n in names if n not in not_sent and n not in resent_plain)
+
+    if resent_plain:
+        shown = ", ".join(repr(k) for k in resent_plain[:MISSING_KEYS_SHOWN])
+        more = len(resent_plain) - MISSING_KEYS_SHOWN
+        print(
+            f"note: {len(resent_plain)} key(s) are plurals in your files but single strings in "
+            f"Taia, which cannot convert them: {shown}"
+            + (f" and {more} more" if more > 0 else "")
+            + ". They were sent as plain strings and stay single strings; to translate them "
+            "form by form, push them under a new key.",
+            file=sys.stderr,
+        )
 
     # The upload ran to the end without an API failure. Only a *clean* upload
     # is a complete picture of the source: if the server skipped entries, this
@@ -176,7 +263,9 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
         )
     else:
         try:
-            found = _find_missing(client, config.project_id, local_keys)
+            found = _find_missing(
+                client, config.project_id, local_keys, keep=keep_keys, owns=fmt.owns_key
+            )
         except _UntrustedListing as e:
             found = None
             archive.checked = False
@@ -324,7 +413,9 @@ def _remote_keys(resp: Any) -> set[str]:
     }
 
 
-def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
+def _active_before_push(
+    client: TaiaClient, project_id: str, owns: Callable[[str], bool] = lambda key: True
+) -> int | None:
     """Active keys in Taia before this push added anything; None when unknown.
 
     The archive cap needs this number: after the upload every local key is
@@ -332,7 +423,10 @@ def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
     a bigger site) would look half-healthy and slip under the cap.
     """
     try:
-        return len(_remote_keys(client.list_keys(project_id, state="active")))
+        # Only this format's keys: a site's pages must not let its interface strings make
+        # a mass archive of pages look small, nor the other way round.
+        remote = _remote_keys(client.list_keys(project_id, state="active"))
+        return sum(1 for k in remote if owns(k))
     except ApiError as e:
         # A server without /keys is reported by the listing after the upload. A
         # failing read is not: without this number the cap cannot tell a
@@ -349,7 +443,13 @@ def _active_before_push(client: TaiaClient, project_id: str) -> int | None:
 
 
 def _find_missing(
-    client: TaiaClient, project_id: str, local_keys: set[str], *, pushed: bool = True
+    client: TaiaClient,
+    project_id: str,
+    local_keys: set[str],
+    *,
+    keep: set[str] = frozenset(),
+    pushed: bool = True,
+    owns: Callable[[str], bool] = lambda key: True,
 ) -> tuple[list[str], int] | None:
     """Active keys in Taia that `local_keys` (what push just computed) lacks.
 
@@ -357,7 +457,14 @@ def _find_missing(
     listing). With `pushed=False` (dry run) that is the project's size before the
     push, which is what the archive safety cap compares against.
 
+    `keep` are keys push left out on purpose (stale) but which are still in the files: they
+    are never candidates, and are not expected in the listing.
+
     `pushed=False` (dry run) skips the sanity check that those keys are active.
+
+    `owns` says which of Taia's keys this format answers for. A project can hold a site's
+    interface strings and its pages side by side; a push of either must never archive the
+    other's keys as "gone from your files".
 
     None means the server predates key archiving (404 on `/keys`). Any other
     API failure propagates. The comparison runs against the exact key set push
@@ -382,7 +489,8 @@ def _find_missing(
         # same key shape as push, or is truncated, or is another project's:
         # "everything else is missing" would then be wrong, so say nothing.
         raise _UntrustedListing(len(absent))
-    return sorted(remote - local_keys), len(remote)
+    missing = sorted(k for k in remote - local_keys - keep if owns(k))
+    return missing, sum(1 for k in remote if owns(k))
 
 
 def _archive(

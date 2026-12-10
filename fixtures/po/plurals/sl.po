@@ -1,0 +1,26 @@
+# Slovenian: four plural forms. The cart plural is missing.
+msgid ""
+msgstr ""
+"Project-Id-Version: plurals 1.0\n"
+"Language: sl\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=4; plural=(n%100==1 ? 0 : n%100==2 ? 1 : n%100==3 || n%100==4 ? 2 : 3);\n"
+
+#: ../ui.c:1
+msgid "Save"
+msgstr "Shrani"
+
+#: ../ui.c:2
+#, c-format
+msgid "%d file"
+msgid_plural "%d files"
+msgstr[0] ""
+msgstr[1] ""
+msgstr[2] ""
+msgstr[3] ""
+
+#: ../ui.c:4
+msgid "Cancel"
+msgstr "Prekliči"

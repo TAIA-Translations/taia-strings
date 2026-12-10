@@ -1,0 +1,55 @@
+{
+  "homepage.title": {
+    "message": "Translate anything",
+    "description": "Hero heading"
+  },
+  "nav.pricing": {
+    "message": "Pricing"
+  },
+  "footer.links": {
+    "message": "Terms|Privacy"
+  },
+  "blog.postCount.plurals": {
+    "message": "{count} post|{count} posts",
+    "description": "User plural, read by usePluralForm"
+  },
+  "catalog.itemCount.plurals": {
+    "message": "{count} item|{count} items|{count} many items"
+  },
+  "theme.common.skipToMainContent": {
+    "message": "Skip to main content",
+    "description": "The ARIA label for the skip to main content link"
+  },
+  "theme.CodeBlock.copy": {
+    "message": "Copy",
+    "description": "The copy button label on code blocks"
+  },
+  "theme.docs.breadcrumbs.navAriaLabel": {
+    "message": "Breadcrumbs",
+    "description": "The ARIA label for the breadcrumbs"
+  },
+  "theme.SearchBar.label": {
+    "message": "Search",
+    "description": "Label of the search box (from the search plugin)"
+  },
+  "theme.tags.tagsPageTitle": {
+    "message": "Tags",
+    "description": "The title of the tag list page"
+  },
+  "theme.blog.paginator.navAriaLabel": {
+    "message": "Blog list page navigation",
+    "description": "The ARIA label for the blog pagination"
+  },
+  "theme.blog.author.pageTitle": {
+    "message": "{authorName} - {nPosts}",
+    "description": "The title of the page for a blog author"
+  },
+  "theme.SearchPage.documentsFound.plurals": {
+    "message": "1 document found|{count} documents found",
+    "description": "Pluralized label for the number of documents found"
+  },
+  "theme.blog.post.plurals": {
+    "message": "One post|{count} posts",
+    "description": "Pluralized label for the number of posts"
+  }
+}

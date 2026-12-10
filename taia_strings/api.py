@@ -29,6 +29,8 @@ DEFAULT_TIMEOUT = 60.0
 # read timeout, so 290s is the most a request can usefully wait; `translate`
 # therefore asks for one language per request.
 TRANSLATE_TIMEOUT = 290.0
+# A page is converted (and on pull also rebuilt) by the Filters service inside the request.
+PAGE_TIMEOUT = 180.0
 
 
 class TaiaClient:
@@ -59,6 +61,13 @@ class TaiaClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         timeout = self.timeout if timeout is None else timeout
+        # http.client's own complaint about a bad header value quotes the value, and the
+        # value here is the API key. Refuse it first, with a message that never does.
+        if any(c in "\r\n\0" or ord(c) > 255 for c in self._api_key):
+            raise ApiError(
+                f"{method} {path} failed: the API key contains characters "
+                "that cannot be sent in a header"
+            )
         url = f"{self.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method, headers=self._headers())
@@ -143,8 +152,9 @@ class TaiaClient:
         Never sends `format`: the server only supports `format=json` and the
         spec is explicit that the CLI must not send the parameter at all.
         `status` / `since_version` are only included when set, so an unset
-        `status` gets the server's own default (`all`) rather than the CLI
-        silently picking one for it.
+        `status` gets the server's own default rather than the CLI silently
+        picking one for it. That default is `approved` since taia-ops#733
+        (it was `all` before); `pull` always sends a status explicitly.
         """
         params = {"language": language}
         if status is not None:
@@ -154,6 +164,41 @@ class TaiaClient:
         query = urllib.parse.urlencode(params)
         path = f"/api/v1/strings/{project_id}/export?{query}"
         return self._request("GET", path)
+
+    def page_strings(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST `.../pages/strings`: the strings Taia cuts one Markdown page into (#683).
+
+        Read-only on the server: pushing them is the ordinary `push_batch`.
+        """
+        path = f"/api/v1/strings/{project_id}/pages/strings"
+        return self._request("POST", path, body, timeout=PAGE_TIMEOUT)
+
+    def page_build(self, project_id: str, body: dict[str, Any]) -> dict[str, Any]:
+        """POST `.../pages/build`: the page in one language, or which strings it still lacks."""
+        path = f"/api/v1/strings/{project_id}/pages/build"
+        return self._request("POST", path, body, timeout=PAGE_TIMEOUT)
+
+    def summary(self, project_id: str) -> dict[str, Any]:
+        """GET `.../summary`: per-language counts of strings by review state.
+
+        Raises `ApiError` with `status == 404` on a server that predates the
+        summary route; callers that can live without it check for that.
+        """
+        return self._request("GET", f"/api/v1/strings/{project_id}/summary")
+
+
+_PLAN_LIMIT_ERRORS = ("strings_limit", "languages_limit")
+
+
+def _plan_limit_message(payload: dict) -> str | None:
+    message = payload.get("message")
+    return message if isinstance(message, str) and message.strip() else None
+
+
+def is_plan_limit(payload: dict[str, Any] | None) -> bool:
+    """A plan-limit refusal whose sentence is already in the error line."""
+    return bool(payload) and payload.get("error") in _PLAN_LIMIT_ERRORS \
+        and _plan_limit_message(payload) is not None
 
 
 def _error_from_http_error(e: urllib.error.HTTPError) -> tuple[str, dict[str, Any] | None]:
@@ -167,6 +212,10 @@ def _error_from_http_error(e: urllib.error.HTTPError) -> tuple[str, dict[str, An
         raw = e.read()
         payload = json.loads(raw.decode("utf-8"))
         if isinstance(payload, dict) and "error" in payload:
+            if payload["error"] in _PLAN_LIMIT_ERRORS and _plan_limit_message(payload):
+                # A plan limit (taia-ops #629): the code alone tells a CI log
+                # nothing, the server's sentence names the plan and the limit.
+                return f'{payload["error"]}: {payload["message"]}', payload
             return str(payload["error"]), payload
         return raw.decode("utf-8", errors="replace") or e.reason, (
             payload if isinstance(payload, dict) else None

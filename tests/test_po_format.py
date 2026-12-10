@@ -1,5 +1,5 @@
 """The gettext `po` format (taia-ops#456): key and context extraction, byte-stable pulls,
-fuzzy handling, plurals left alone, POT sources, CRLF/BOM, and the CLI end to end,
+fuzzy handling, POT sources, CRLF/BOM, and the CLI end to end,
 against the shared fixtures in `fixtures/po/`.
 """
 
@@ -133,21 +133,57 @@ def test_extracted_comments_become_context_with_msgctxt_first(tmp_path):
     assert entries[BASEDIR].context is None
 
 
-def test_header_obsolete_and_plural_entries_are_never_pushed(tmp_path, capsys):
+def test_header_and_obsolete_entries_are_never_pushed(tmp_path):
     root = _case(tmp_path, "basic")
     entries = _fmt().scan_source(root, "en").entries
     keys = [e.key for e in entries]
     assert "" not in keys
     assert "Old string" not in keys
-    assert "%d file" not in keys and "%d files" not in keys
-    err = capsys.readouterr().err
-    assert "1 plural entry" in err and "%d file" in err
 
 
-def test_a_pot_with_a_plural_reports_it_and_sends_the_rest(tmp_path, capsys):
+def test_a_plural_entry_is_pushed_as_one_key_with_its_forms_and_no_left_alone_note(
+    tmp_path, capsys
+):
+    root = _case(tmp_path, "basic")
+    entries = {e.key: e for e in _fmt().scan_source(root, "en").entries}
+    plural = entries["%d file"]
+    assert plural.forms == {"one": "%d file", "other": "%d files"}
+    assert plural.source_text == "%d files"
+    assert entries["Save"].forms is None
+    assert "plural" not in capsys.readouterr().err
+
+
+def test_a_plural_entry_keeps_its_context_in_key_and_notes(tmp_path):
+    _write(
+        tmp_path / "en.po",
+        'msgid ""\nmsgstr ""\n\n#. Count on the cart.\nmsgctxt "cart"\nmsgid "%d item"\n'
+        'msgid_plural "%d items"\nmsgstr[0] ""\nmsgstr[1] ""\n',
+    )
+    (entry,) = _fmt().scan_source(tmp_path, "en").entries
+    assert entry.key == "cart\x04%d item"
+    assert entry.forms == {"one": "%d item", "other": "%d items"}
+    assert entry.context == "msgctxt: cart\nCount on the cart."
+
+
+@pytest.mark.parametrize("one,other", [("", "%d items"), ("%d item", ""), ("  ", "x")])
+def test_a_plural_entry_with_a_blank_form_is_not_pushed(tmp_path, one, other):
+    _write(
+        tmp_path / "en.po",
+        'msgid ""\nmsgstr ""\n\n'
+        f'msgid "{one}"\nmsgid_plural "{other}"\nmsgstr[0] ""\nmsgstr[1] ""\n\n'
+        'msgid "Keep"\nmsgstr ""\n',
+    )
+    assert [e.key for e in _fmt().scan_source(tmp_path, "en").entries] == ["Keep"]
+
+
+def test_a_pot_with_a_plural_sends_it_with_the_rest(tmp_path, capsys):
     root = _case(tmp_path, "pot")
-    _fmt("languages/plugin-{locale}.po", "languages/plugin.pot").scan_source(root, "en")
-    assert "1 plural entry" in capsys.readouterr().err
+    entries = _fmt("languages/plugin-{locale}.po", "languages/plugin.pot").scan_source(
+        root, "en"
+    ).entries
+    assert [e.key for e in entries][-1] == "%d item"
+    assert entries[-1].forms == {"one": "%d item", "other": "%d items"}
+    assert capsys.readouterr().err == ""
 
 
 # --- the named failure mode: a mis-joined multi-line msgid -------------------------
@@ -246,13 +282,13 @@ def test_plural_entries_are_left_byte_identical_and_reported(tmp_path, capsys):
     assert "left 1 key(s) unwritten" in err and "%d file" in err
 
 
-def test_plural_entries_are_copied_untouched_into_a_new_file_and_reported(tmp_path, capsys):
+def test_plural_entries_are_copied_empty_into_a_new_file_without_a_note(tmp_path, capsys):
     root = _case(tmp_path, "basic")
     _pull(root, {BASEDIR: "x"}, locale="fr")
     text = (root / "fr.po").read_text(encoding="utf-8")
     block = _block_with(text, "msgid_plural")
     assert 'msgstr[0] ""' in block and 'msgstr[1] ""' in block
-    assert "copied 1 plural entry" in capsys.readouterr().err
+    assert "plural" not in capsys.readouterr().err
 
 
 def test_obsolete_entries_and_header_comments_survive_a_pull_byte_for_byte(tmp_path):
@@ -478,9 +514,7 @@ def test_round_trip_pull_then_push_keys_are_stable(tmp_path):
     _pull(root, {k: f"T:{text}" for k, text in expected})
     de_keys = _keys_in_file(root / "de.po")
     assert len(de_keys) == len(set(de_keys))
-    assert [k for k in de_keys if k != "Only German"] == [
-        k for k, _ in expected[:5]
-    ] + ["%d file"] + [k for k, _ in expected[5:]]
+    assert [k for k in de_keys if k != "Only German"] == [k for k, _ in expected]
     again = (root / "de.po").read_bytes()
     _pull(root, {k: f"T:{text}" for k, text in expected})
     assert (root / "de.po").read_bytes() == again
@@ -680,7 +714,7 @@ def test_push_sends_the_expected_keys_with_context(tmp_path, base_env, run_cli, 
     fake_taia.add_job(PROJECT_ID, "de")
     result = run_cli(["push", "--format", "po", "--json"], _env(base_env, root))
     assert result.exit_code == 0, result.stderr
-    assert "1 plural entry" in result.stderr
+    assert "plural" not in result.stderr
     assert _server_keys(fake_taia) == sorted(k for k, _ in _expected("basic"))
     segments = fake_taia.state.projects[PROJECT_ID].segments
     assert segments[MENU_OPEN].source_text == "Open"
@@ -1051,7 +1085,8 @@ def test_a_created_target_does_not_inherit_the_source_plural_translations(tmp_pa
     )
     entries = _po().load(tmp_path / "pl.po").entries()
     plural = next(e for e in entries if e.is_plural)
-    assert plural.msgstr_plural == {0: "", 1: ""}
+    # Polish has three gettext forms, so the copy gets three empty ones, not the source's two.
+    assert plural.msgstr_plural == {0: "", 1: "", 2: ""}
 
 
 def test_a_target_with_only_a_comment_is_created_from_the_source(tmp_path):
@@ -1108,10 +1143,10 @@ def _create_from_pot(tmp_path: Path, locale: str = "de") -> Path:
     return tmp_path / f"{locale}.po"
 
 
-def test_a_target_created_from_a_pot_has_no_placeholder_plural_forms(tmp_path):
+def test_a_target_created_from_a_pot_gets_the_languages_real_plural_forms(tmp_path):
     text = _create_from_pot(tmp_path).read_text(encoding="utf-8")
     assert "INTEGER" not in text and "EXPRESSION" not in text
-    assert "Plural-Forms" not in text
+    assert '"Plural-Forms: nplurals=2; plural=(n != 1);\\n"' in text
     assert "charset=UTF-8" in text and "Language: de" in text
     assert "fuzzy" not in text
 

@@ -8,6 +8,7 @@ import sys
 
 from . import __version__
 from .commands import pull as pull_cmd
+from .commands import pull_pages as pull_pages_cmd
 from .commands import push as push_cmd
 from .commands import status as status_cmd
 from .commands import translate as translate_cmd
@@ -40,9 +41,16 @@ Things worth knowing before you rely on this:
 """
 
 
-INCLUDE_THEME_HELP = (
-    "Also handle Docusaurus' own theme.* labels, which are skipped by default "
-    "(config: include_theme = true)"
+INCLUDE_THEME_HELP = "Same as --theme all (config: include_theme = true)"
+
+THEME_HELP = (
+    "Docusaurus' own theme.* labels: skip them, handle only the ones Docusaurus leaves "
+    "untranslated in a locale (missing, the default), or handle all of them (config: theme)"
+)
+
+INCLUDE_STALE_HELP = (
+    "xcstrings only: also handle strings Xcode marks stale (extractionState \"stale\"), "
+    "which are skipped by default"
 )
 
 
@@ -63,7 +71,11 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format",
         default=None,
-        help="File format: docusaurus-code-json (default), json or po (config: format)",
+        help=(
+            "File format: docusaurus-code-json (default), json, po, android, ios-strings, "
+            "xcstrings or markdown-pages "
+            "(config: format)"
+        ),
     )
     parser.add_argument(
         "--path",
@@ -71,8 +83,13 @@ def _add_format_options(parser: argparse.ArgumentParser) -> None:
         help=(
             "json and po formats: where the files are, relative to --dir, with {locale}, "
             "e.g. 'locales/{locale}.json', 'locales/{locale}/*.json' or "
-            "'locale/{locale}/LC_MESSAGES/django.po' "
-            "(config: path, default '{locale}.json' or '{locale}.po')"
+            "'locale/{locale}/LC_MESSAGES/django.po'; android format: with {qualifier}, "
+            "e.g. 'app/src/main/res/values{qualifier}/strings.xml'; ios-strings format: with "
+            "{locale}, e.g. '{locale}.lproj/Localizable.strings'; xcstrings format: the one "
+            "catalog file, e.g. 'App/Localizable.xcstrings'; markdown-pages format: the folder "
+            "of source pages, e.g. 'docs' "
+            "(config: path, default '{locale}.json', '{locale}.po', 'docs' or that "
+            "android/iOS/Xcode path)"
         ),
     )
 
@@ -105,10 +122,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-skipped", action="store_true", help="Do not exit 3 when the server skips entries"
     )
     push_parser.add_argument(
+        "--theme", choices=("skip", "missing", "all"), default=None, help=THEME_HELP
+    )
+    push_parser.add_argument(
         "--include-theme",
         action="store_true",
         default=None,
         help=INCLUDE_THEME_HELP,
+    )
+    push_parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        default=None,
+        help=INCLUDE_STALE_HELP,
     )
     push_parser.add_argument(
         "--archive-missing",
@@ -158,10 +184,29 @@ def build_parser() -> argparse.ArgumentParser:
         "--dry-run", action="store_true", help="Print what would change; write nothing"
     )
     pull_parser.add_argument(
+        "--theme", choices=("skip", "missing", "all"), default=None, help=THEME_HELP
+    )
+    pull_parser.add_argument(
         "--include-theme",
         action="store_true",
         default=None,
         help=INCLUDE_THEME_HELP,
+    )
+    pull_parser.add_argument(
+        "--include-stale",
+        action="store_true",
+        default=None,
+        help=INCLUDE_STALE_HELP,
+    )
+    pull_parser.add_argument(
+        "--complete-locales-only",
+        action="store_true",
+        default=None,
+        help=(
+            "markdown-pages format: write a locale's pages only when every page in it is "
+            "translated and approved, so a site never publishes a language part way "
+            "(config: complete_locales_only)"
+        ),
     )
     pull_parser.add_argument("--json", action="store_true", help="Emit one JSON object on stdout")
 
@@ -203,9 +248,22 @@ def main(argv: list[str] | None = None) -> int:
         config = resolve_config(args, os.environ)
         if args.command in ("push", "pull"):
             source_locale = getattr(args, "source_locale", None) or config.source_locale
-            fmt = get_format(config.format, config.path, source_locale, config.source_path)
+            fmt = get_format(
+                config.format,
+                config.path,
+                source_locale,
+                config.source_path,
+                include_stale=config.include_stale,
+                pages_output=config.pages_output,
+                frontmatter_keys=(
+                    list(config.frontmatter_keys)
+                    if config.frontmatter_keys is not None else None
+                ),
+            )
             if args.command == "push":
                 return push_cmd.run(args, config, fmt)
+            if fmt.pages is not None:
+                return pull_pages_cmd.run(args, config, fmt)
             return pull_cmd.run(args, config, fmt)
         if args.command == "translate":
             return translate_cmd.run(args, config)

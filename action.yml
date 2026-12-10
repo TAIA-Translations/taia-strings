@@ -1,0 +1,160 @@
+# The taia-strings GitHub Action: installs the CLI and runs `push` or `pull`.
+#
+# The example workflow in ci/taia-strings-pull.github-workflow.yml shows the usual setup:
+# pull approved translations on a schedule and open a pull request when anything changed.
+#
+# This repository is not on GitHub yet, so `uses: taia-team/taia-strings@...` does not
+# resolve. Until it is, copy this file into your own repository as
+# `.github/actions/taia-strings/action.yml` and use it as `uses: ./.github/actions/taia-strings`
+# (after `actions/checkout`, which has to come first for a local action).
+#
+# Every input reaches the shell through `env:`, never as `${{ inputs.x }}` pasted into a
+# script, so no input value can turn into shell code.
+
+name: taia-strings
+description: Push source strings to Taia, or pull approved translations back into your repository.
+author: Taia
+
+inputs:
+  api-key:
+    description: Your Taia API key. Pass it from a secret, e.g. `secrets.TAIA_API_KEY`.
+    required: true
+  project-id:
+    description: Your Taia Strings project id.
+    required: true
+  command:
+    description: "`pull` (default) writes approved translations into your files; `push` sends your source strings to Taia."
+    required: false
+    default: pull
+  config-path:
+    description: >-
+      The directory holding taia-strings.toml, relative to the repository root. The CLI runs
+      from there, so `dir`, `path` and the other settings in that file are read relative to it.
+    required: false
+    default: .
+  base-url:
+    description: >-
+      The Taia API base URL. Leave empty for TAIA_BASE_URL from the job, base_url in
+      taia-strings.toml, or the default (https://api.taia.io).
+    required: false
+    default: ""
+  args:
+    description: >-
+      Extra arguments for the command, separated by spaces, e.g. `--full` for a weekly full
+      pull or `--locale de --locale fr`. Values with spaces in them are not supported here;
+      put those in taia-strings.toml.
+    required: false
+    default: ""
+  install-token:
+    description: >-
+      A token with read access to the taia-team/taia-strings repository on gitlab.com, so pip
+      can install the CLI from it. Ask Taia for one. Not needed once the package is on PyPI.
+    required: true
+  install-user:
+    description: >-
+      The username that goes with install-token. A GitLab deploy token only works with its own
+      username (`gitlab+deploy-token-<N>`); leave the default for a personal access token.
+    required: false
+    default: oauth2
+  version:
+    description: >-
+      The taia-strings branch, tag or commit to install. Pin a commit SHA to keep a new release
+      from changing your scheduled job.
+    required: false
+    default: master
+  python-version:
+    description: The Python version to run the CLI on (3.11 or later).
+    required: false
+    default: "3.12"
+
+outputs:
+  pushed:
+    description: "`push` only: how many strings Taia created or updated."
+    value: ${{ steps.run.outputs.pushed }}
+  written:
+    description: "`pull` only: how many strings were written to your files, summed over every locale (pages, for markdown-pages)."
+    value: ${{ steps.run.outputs.written }}
+  report:
+    description: Path to the command's JSON report (`--json` output), outside the repository.
+    value: ${{ steps.run.outputs.report }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install taia-strings
+      shell: bash
+      env:
+        INSTALL_TOKEN: ${{ inputs.install-token }}
+        INSTALL_USER: ${{ inputs.install-user }}
+        INSTALL_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -z "${INSTALL_TOKEN}" ]; then
+          echo "::error::install-token is empty. The CLI installs from a private repository, so pip needs a read token for it."
+          exit 1
+        fi
+        echo "::add-mask::${INSTALL_TOKEN}"
+        pip install --quiet "git+https://${INSTALL_USER:-oauth2}:${INSTALL_TOKEN}@gitlab.com/taia-team/taia-strings.git@${INSTALL_VERSION:-master}"
+
+    - name: Run taia-strings
+      id: run
+      shell: bash
+      working-directory: ${{ inputs.config-path }}
+      env:
+        INPUT_API_KEY: ${{ inputs.api-key }}
+        INPUT_PROJECT_ID: ${{ inputs.project-id }}
+        INPUT_BASE_URL: ${{ inputs.base-url }}
+        TAIA_STRINGS_COMMAND: ${{ inputs.command }}
+        TAIA_STRINGS_ARGS: ${{ inputs.args }}
+      run: |
+        set -uo pipefail
+        # Set each CLI variable only from an input that was given, so an empty input never
+        # hides a TAIA_* variable the calling job set itself.
+        if [ -n "${INPUT_API_KEY}" ]; then export TAIA_API_KEY="${INPUT_API_KEY}"; fi
+        if [ -n "${INPUT_PROJECT_ID}" ]; then export TAIA_PROJECT_ID="${INPUT_PROJECT_ID}"; fi
+        if [ -n "${INPUT_BASE_URL}" ]; then export TAIA_BASE_URL="${INPUT_BASE_URL}"; fi
+        case "${TAIA_STRINGS_COMMAND}" in
+          push|pull) ;;
+          *)
+            echo "::error::command must be push or pull, not '${TAIA_STRINGS_COMMAND}'."
+            exit 1
+            ;;
+        esac
+        # The report goes outside the repository: a file inside it would make every pull
+        # look like a change.
+        REPORT="${RUNNER_TEMP:-/tmp}/taia-strings-${TAIA_STRINGS_COMMAND}.json"
+        read -r -a EXTRA <<< "${TAIA_STRINGS_ARGS}"
+        # The CLI writes its own error messages to stderr, so a missing or wrong API key fails
+        # this step with the CLI's message and its exit code (see README > Exit codes).
+        STATUS=0
+        # ${EXTRA[@]+...}: an empty array under `set -u` is an error in bash 3.2 (macOS runners).
+        taia-strings "${TAIA_STRINGS_COMMAND}" --json ${EXTRA[@]+"${EXTRA[@]}"} > "${REPORT}" || STATUS=$?
+        cat "${REPORT}"
+        echo "report=${REPORT}" >> "${GITHUB_OUTPUT}"
+        python - "${TAIA_STRINGS_COMMAND}" "${REPORT}" >> "${GITHUB_OUTPUT}" <<'PY'
+        import json, sys
+
+        command, path = sys.argv[1], sys.argv[2]
+        try:
+            with open(path, encoding="utf-8") as fh:
+                report = json.load(fh)
+        except (OSError, ValueError):
+            sys.exit(0)  # no report (the command failed early): no counts to give
+        if not isinstance(report, dict):
+            sys.exit(0)
+
+        def number(value):
+            return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+        if command == "push":
+            print(f"pushed={number(report.get('created')) + number(report.get('updated'))}")
+        else:
+            per_locale = [r for r in report.values() if isinstance(r, dict)]
+            print(f"written={sum(number(r.get('written')) for r in per_locale)}")
+        PY
+        exit "${STATUS}"

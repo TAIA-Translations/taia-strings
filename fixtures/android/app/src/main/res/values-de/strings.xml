@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- German. Keep the placeholders. -->
+<resources
+    xmlns:xliff="urn:oasis:names:tc:xliff:document:1.2"
+    xmlns:tools="http://schemas.android.com/tools">
+  <string name="app_name" translatable="false">Voltair</string>
+
+  <!-- Begrüßung -->
+  <string   tools:ignore="PluralsCandidate"   name="welcome">Willkommen zurück, <xliff:g id="name" example="Ana">%1$s</xliff:g>!</string>
+  <string name="cancel" >Abbrechen</string >
+  <string name="seats_left"><xliff:g id="flight" example="VA 123">%2$s</xliff:g>: noch %1$d Plätze frei</string>
+  <string name="only_german">Nur Deutsch</string>
+
+  <plurals name="cart_items">
+    <item quantity="one">%d Artikel</item>
+    <item quantity="other">%d Artikel</item>
+  </plurals>
+  <string name="logout">Abmelden</string>
+</resources>

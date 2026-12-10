@@ -20,6 +20,10 @@
     "Quote \"this\", tab\there, backslash \\ and a newline\nsecond line of the same message"
   ],
   [
+    "%d file",
+    "%d files"
+  ],
+  [
     "Save",
     "Save"
   ],

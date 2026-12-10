@@ -15,6 +15,7 @@ from argparse import Namespace
 from typing import Any
 
 from ..api import TaiaClient
+from ..approval import approval_note, read_counts
 from ..config import Config
 from ..errors import ApiError, ConfigError
 from ..formats import Format
@@ -69,7 +70,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             continue
 
         try:
-            report = _apply_payload(config, fmt, state, locale, payload, args)
+            report = _apply_payload(config, fmt, state, locale, language, payload, args)
         except Exception as e:
             # A corrupt local file, a disk failure mid-write, or anything
             # else unexpected must not take the other locales down with it:
@@ -81,7 +82,29 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             continue
         reports[locale] = report
 
+    # One summary call for the whole run, a read, so --dry-run and --preview make it
+    # too. Skipped when no locale got as far as a report (nothing worked: the summary
+    # would only add a second complaint). It never changes the exit code or a file.
+    counts: dict[str, Any] = {}
+    if any("error" not in r for r in reports.values()):
+        counts = read_counts(
+            client,
+            config.project_id,
+            list(reports),
+            config.locale_map,
+            as_json=args.json,
+        )
+        for locale, report in reports.items():
+            if "error" not in report:
+                c = counts.get(locale)
+                report["awaiting_approval"] = c["awaiting_approval"] if c else None
+                report["untranslated"] = c["untranslated"] if c else None
+
     _print_reports(reports, as_json=args.json)
+    if not args.json:
+        note = approval_note(counts)
+        if note:
+            print(note)
 
     if had_error:
         raise ApiError(f"{sum(1 for r in reports.values() if 'error' in r)} locale(s) failed")
@@ -101,6 +124,7 @@ def _apply_payload(
     fmt: Format,
     state: StateStore,
     locale: str,
+    language: str,
     payload: dict[str, Any],
     args: Namespace,
 ) -> dict[str, Any]:
@@ -115,11 +139,25 @@ def _apply_payload(
             "delta": False,
         }
 
-    # Docusaurus' own theme.* labels are never written (#406) unless the user
-    # opted in: an old project may still hold them on the server, and an
-    # approved one must not overwrite the translation Docusaurus maintains.
-    translations, skipped_theme = fmt.split_theme_keys(
-        payload.get("translations") or {}, config.include_theme
+    # Plural keys come in their own object, {key: {cldr_category: text}}; `translations`
+    # is singular-only. A malformed value for one key is ignored, not the whole export.
+    raw_plurals = payload.get("plurals")
+    plurals: dict[str, dict[str, str]] = (
+        {k: v for k, v in raw_plurals.items() if isinstance(k, str) and isinstance(v, dict)}
+        if isinstance(raw_plurals, dict)
+        else {}
+    )
+    # Docusaurus' own theme.* labels (#406, #666): never written in `skip`; in `missing`
+    # only where this locale still lacks Docusaurus' translation (or holds what an earlier
+    # pull wrote), so a translation Docusaurus maintains is never overwritten.
+    translations, plurals, skipped_theme, theme_texts = fmt.filter_theme(
+        config.dir,
+        locale,
+        config.source_locale,
+        payload.get("translations") or {},
+        plurals,
+        config.theme,
+        state.get_theme_written(config.project_id, locale),
     )
     is_delta = bool(payload.get("delta"))
     removed = payload.get("removed") or [] if is_delta else []
@@ -150,21 +188,40 @@ def _apply_payload(
     if args.dry_run:
         return {
             "unchanged": False,
-            "written": len(translations),
+            "written": len(translations) + (len(plurals) if fmt.supports_plurals else 0),
             "reported_removed": len(removed),
             "not_ready": len(not_ready),
             "delta": is_delta,
             "skipped_theme": len(skipped_theme),
         }
 
-    if translations:
-        fmt.write_translations(
+    if plurals and not fmt.supports_plurals:
+        print(
+            f"note: {locale}: {len(plurals)} plural key(s) left out: format "
+            f"'{fmt.name}' does not write plurals yet",
+            file=sys.stderr,
+        )
+        plurals = {}
+
+    # Plural keys the format refused to write (a form the file has and Taia did not send,
+    # a Plural-Forms header it cannot trust). The warning names them; they do not count as
+    # written. The cursor still advances: holding it back would re-download everything on
+    # every pull and overwrite hand edits, and the warning says to run `pull --full`.
+    held: list[str] = []
+    if translations or plurals:
+        extra: dict[str, Any] = {}
+        if fmt.supports_plurals:
+            extra = {"plurals": plurals, "language": language}
+        refused = fmt.write_translations(
             config.dir,
             locale,
             translations,
-            include_theme=config.include_theme,
+            include_theme=True,  # filter_theme already applied the `theme` setting
             approved=not args.preview,
+            **extra,
         )
+        if isinstance(refused, list):
+            held = refused
 
     if args.preview:
         # --preview never deletes anything, now or later (Q-80, taia-ops #318).
@@ -178,7 +235,10 @@ def _apply_payload(
         # It also never advances the cursor a plain pull relies on: a string
         # that was still draft at preview time and never changes again would
         # otherwise never be mentioned in a later plain delta.
-        written = sorted(k for k, v in translations.items() if isinstance(v, str) and v)
+        written = sorted(
+            [k for k, v in translations.items() if isinstance(v, str) and v]
+            + [k for k, v in plurals.items() if v and k not in held]
+        )
         if written:
             shown = ", ".join(repr(k) for k in written[:PREVIEW_KEYS_SHOWN])
             more = len(written) - PREVIEW_KEYS_SHOWN
@@ -188,16 +248,27 @@ def _apply_payload(
                 f"warning: {locale}: --preview wrote {len(written)} key(s) at every "
                 f"review status, approved or not: {shown}. A later pull will not "
                 f"remove them; discard this checkout or revert the file before "
-                f"publishing.",
+                f"publishing."
+                + (
+                    " Theme keys it wrote will not be updated by later pulls in this "
+                    "checkout."
+                    if any(k in theme_texts for k in written)
+                    else ""
+                ),
                 file=sys.stderr,
             )
-    elif translation_version is not None:
-        state.set_cursor(config.project_id, locale, translation_version)
-        state.save()
+    else:
+        if translation_version is not None:
+            state.set_cursor(config.project_id, locale, translation_version)
+        # What this pull put into theme keys, so a later pull still updates them (#666).
+        texts = {k: v for k, v in theme_texts.items() if k not in held}
+        state.set_theme_written(config.project_id, locale, texts)
+        if translation_version is not None or texts:
+            state.save()
 
     return {
         "unchanged": False,
-        "written": len(translations),
+        "written": len(translations) + len(plurals) - len(set(held) & set(plurals)),
         "reported_removed": len(removed),
         "not_ready": len(not_ready),
         "delta": is_delta,
@@ -214,7 +285,7 @@ def _print_reports(reports: dict[str, dict[str, Any]], *, as_json: bool) -> None
             print(f"{locale}: error: {report['error']}")
             continue
         if report.get("unchanged"):
-            print(f"{locale}: unchanged")
+            print(f"{locale}: unchanged{_counts_suffix(report)}")
             continue
         line = (
             f"{locale}: written={report['written']} "
@@ -222,4 +293,10 @@ def _print_reports(reports: dict[str, dict[str, Any]], *, as_json: bool) -> None
         )
         if report.get("skipped_theme"):
             line += f" skipped_theme={report['skipped_theme']}"
-        print(line)
+        print(line + _counts_suffix(report))
+
+
+def _counts_suffix(report: dict[str, Any]) -> str:
+    if report.get("awaiting_approval") is None or report.get("untranslated") is None:
+        return ""
+    return f" awaiting_approval={report['awaiting_approval']} untranslated={report['untranslated']}"
