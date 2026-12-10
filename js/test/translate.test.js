@@ -43,7 +43,7 @@ test('translate sends the locale filter and engine', async (t) => {
   const result = await run(['translate', '--locale', 'sl', '--engine', 'advanced']);
   assert.equal(result.exitCode, 0, result.stderr);
   const [[, body]] = translateRequests(fake);
-  assert.deepEqual(body, { target_languages: ['sl'], engine: 'advanced' });
+  assert.deepEqual(body, { target_languages: ['sl'], engine: 'claude-sonnet' });
   assert.ok(!result.stdout.includes('de:'));
   assert.ok(result.stdout.includes('sl: translated 12'));
 });
@@ -115,11 +115,38 @@ test('unusable is reported but is not a failure', async (t) => {
   assert.ok(result.stdout.includes('credits: 0 charged, 120 refunded'));
 });
 
-test('an unknown engine is an API error with the server message', async (t) => {
-  const { run } = await setup(t);
-  const result = await run(['translate', '--engine', 'bogus']);
-  assert.equal(result.exitCode, 2);
-  assert.ok(result.stderr.includes("Unknown engine 'bogus'"));
+for (const [given, sent] of [
+  ['standard', 'basic'],
+  ['advanced', 'claude-sonnet'],
+  ['premium', 'claude-opus'],
+  ['Premium', 'claude-opus'],
+  ['ADVANCED', 'claude-sonnet'],
+  ['basic', 'basic'],
+]) {
+  test(`--engine ${given} is sent as ${sent}`, async (t) => {
+    const { fake, run } = await setup(t);
+    const result = await run(['translate', '--locale', 'sl', '--engine', given]);
+    assert.equal(result.exitCode, 0);
+    const [[, body]] = translateRequests(fake);
+    assert.equal(body.engine, sent);
+  });
+}
+
+for (const value of ['bogus', 'claude-sonnet', 'claude-opus', 'standard ']) {
+  test(`unknown engine '${value}' is refused before any request`, async (t) => {
+    const { fake, run } = await setup(t);
+    const result = await run(['translate', '--engine', value]);
+    assert.equal(result.exitCode, 2);
+    assert.ok(result.stderr.includes(`Unknown engine '${value}'. Use standard, advanced or premium.`));
+    assert.equal(translateRequests(fake).length, 0);
+  });
+}
+
+test('no --engine sends none', async (t) => {
+  const { fake, run } = await setup(t);
+  await run(['translate', '--locale', 'sl']);
+  const [[, body]] = translateRequests(fake);
+  assert.ok(!('engine' in body));
 });
 
 test('a wrong key exits 2 without leaking it', async (t) => {
@@ -209,7 +236,8 @@ test('no locales warns about the single big request', async (t) => {
 
 test('a 4xx stops the loop instead of repeating the error per language', async (t) => {
   const { fake, run } = await setup(t);
-  const result = await run(['translate', '--locale', 'de', '--locale', 'sl', '--engine', 'bogus']);
+  fake.state.knownEngines = new Set(['nothing']); // the server answers 400 to every engine
+  const result = await run(['translate', '--locale', 'de', '--locale', 'sl', '--engine', 'standard']);
   assert.equal(result.exitCode, 2);
   assert.equal(translateRequests(fake).length, 1);
 });

@@ -48,7 +48,7 @@ export class FakeTaiaState {
     // languages another translate run already holds (taia-ops #416): reported as failed
     // "already_running", and answered 409 when nothing else was translated
     this.alreadyRunning = new Set();
-    this.knownEngines = new Set(['basic', 'standard', 'advanced']);
+    this.knownEngines = new Set(['basic', 'standard', 'advanced', 'claude-sonnet', 'claude-opus']);
     // False models a server that predates key archiving: its /keys routes 404.
     this.archiveSupported = true;
     // Keys whose plain-string (no `forms`) push is skipped, for the #666 re-send path.

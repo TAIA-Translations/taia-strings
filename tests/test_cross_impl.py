@@ -1001,7 +1001,8 @@ def _translate_both(servers, tmp_path, recorder, argv, knobs=None, env_extra=Non
         ),
         pytest.param(["translate", "--locale", "de", "--json"], None, 0, '"translated": {"de": 23}', id="json"),
         pytest.param(["translate", "--locale", "sl", "--engine", "advanced"], None, 0, "sl: translated 23", id="engine"),
-        pytest.param(["translate", "--engine", "bogus", "--locale", "de", "--locale", "sl"], None, 2, "Unknown engine", id="bad-engine-stops"),
+        pytest.param(["translate", "--locale", "sl", "--engine", "Premium"], None, 0, "sl: translated 23", id="engine-case"),
+        pytest.param(["translate", "--locale", "sl", "--engine", "basic"], None, 0, "sl: translated 23", id="engine-basic-synonym"),
         pytest.param(["translate"], None, 0, "one request", id="no-locales-warning"),
         pytest.param(["translate", "--locale", "de"], None, 0, "de: translated 23", id="single"),
         pytest.param(["translate", "--locale", "fr-FR"], None, 0, "nothing came back for fr-FR", id="no-job-warning"),
@@ -1014,6 +1015,14 @@ def test_translate_reports_and_sends_identically(
     assert py.code == code, py
     assert needle in py.out + py.err
     assert log, "no translate request was made"
+
+
+@pytest.mark.parametrize("value", ["bogus", "claude-sonnet", "claude-opus", "Advanced "])
+def test_a_bad_engine_is_refused_identically_without_a_request(value, tmp_path, servers, recorder):
+    py, log = _translate_both(servers, tmp_path, recorder, ["translate", "--engine", value])
+    assert py.code == 2, py
+    assert f"error: Unknown engine '{value}'. Use standard, advanced or premium." in py.err
+    assert log == []
 
 
 @pytest.mark.parametrize(

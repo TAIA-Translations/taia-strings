@@ -30,6 +30,12 @@ WORKFLOW = yaml.safe_load(
 )
 EXPR = re.compile(r"\$\{\{\s*(.+?)\s*\}\}")
 
+def _package_version() -> str:
+    match = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(), re.M)
+    assert match
+    return match.group(1)
+
+
 def _action_step(step_id_or_name: str) -> dict:
     for step in ACTION["runs"]["steps"]:
         if step.get("id") == step_id_or_name or step.get("name") == step_id_or_name:
@@ -164,24 +170,31 @@ def test_no_run_step_interpolates_an_expression():
             assert "${{" not in step["run"], step.get("name")
 
 
-def test_install_step_installs_from_gitlab_at_the_given_version(tmp_path, shims):
+def test_install_step_installs_from_pypi_at_the_given_version(tmp_path, shims):
     step = _action_step("Install taia-strings")
-    ctx = _action_context(install_token="read-token", version="abc123")
-    proc, _ = _run_step(step, ctx, tmp_path, shims, tmp_path)
+    proc, _ = _run_step(step, _action_context(version="9.9.9"), tmp_path, shims, tmp_path)
     assert proc.returncode == 0, proc.stderr
-    assert shims.calls("pip") == [[
-        "install", "--quiet",
-        "git+https://oauth2:read-token@gitlab.com/taia-team/taia-strings.git@abc123",
-    ]]
-    assert "::add-mask::read-token" in proc.stdout
+    assert shims.calls("pip") == [["install", "--quiet", "taia-strings==9.9.9"]]
 
 
-def test_install_step_without_a_token_fails_before_pip(tmp_path, shims):
+def test_install_step_defaults_to_the_current_package_version(tmp_path, shims):
     step = _action_step("Install taia-strings")
-    proc, _ = _run_step(step, _action_context(install_token=""), tmp_path, shims, tmp_path)
-    assert proc.returncode != 0
-    assert "install-token is empty" in proc.stdout
-    assert shims.calls("pip") == []
+    proc, _ = _run_step(step, _action_context(), tmp_path, shims, tmp_path)
+    assert proc.returncode == 0, proc.stderr
+    assert shims.calls("pip") == [["install", "--quiet", f"taia-strings=={_package_version()}"]]
+
+
+def test_the_action_has_no_install_token_inputs():
+    assert "install-token" not in ACTION["inputs"]
+    assert "install-user" not in ACTION["inputs"]
+    assert ACTION["inputs"]["version"]["default"] == _package_version()
+
+
+def test_the_example_workflow_uses_the_published_action():
+    step = _workflow_step("Pull approved translations")
+    # Tied to the package version, so a version bump that forgets the workflow fails here.
+    assert step["uses"] == f"TAIA-Translations/taia-strings@v{_package_version()}"
+    assert "install-token" not in step["with"]
 
 
 def test_pull_writes_approved_strings_and_reports_the_count(site, tmp_path, shims, fake_taia):
@@ -190,7 +203,6 @@ def test_pull_writes_approved_strings_and_reports_the_count(site, tmp_path, shim
     fake_taia.set_translation(PROJECT_ID, "draft.key", "sl", "Osnutek", status="draft")
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        install_token="t",
     )
     proc, outputs = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 0, proc.stderr
@@ -208,8 +220,7 @@ def test_push_sends_the_source_and_reports_the_count(site, tmp_path, shims, fake
     source = json.loads((FIXTURES_DIR / "i18n" / "en" / "code.json").read_text())
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        command="push", install_token="t",
-    )
+        command="push",    )
     proc, outputs = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 0, proc.stderr
     assert int(outputs["pushed"]) == len(source) > 0
@@ -221,7 +232,7 @@ def test_args_reach_the_cli(site, tmp_path, shims, fake_taia):
     fake_taia.set_translation(PROJECT_ID, "approved.key", "sl", "Odobreno", status="approved")
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        install_token="t", args="--dry-run --full",
+        args="--dry-run --full",
     )
     proc, _ = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 0, proc.stderr
@@ -232,7 +243,6 @@ def test_args_reach_the_cli(site, tmp_path, shims, fake_taia):
 def test_missing_api_key_fails_with_the_cli_message(site, tmp_path, shims, fake_taia):
     ctx = _action_context(
         api_key="", project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        install_token="t",
     )
     proc, outputs = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 1
@@ -246,7 +256,7 @@ def test_wrong_api_key_fails_and_writes_nothing(site, tmp_path, shims, fake_taia
     before = (site / "site" / "i18n" / "sl" / "code.json").read_text()
     ctx = _action_context(
         api_key="not-the-key", project_id=PROJECT_ID, base_url=fake_taia.base_url,
-        config_path="site", install_token="t",
+        config_path="site",
     )
     proc, _ = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 2
@@ -257,8 +267,7 @@ def test_wrong_api_key_fails_and_writes_nothing(site, tmp_path, shims, fake_taia
 def test_unknown_command_fails(site, tmp_path, shims, fake_taia):
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        command="translate", install_token="t",
-    )
+        command="translate",    )
     proc, _ = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 1
     assert "command must be push or pull" in proc.stdout
@@ -278,7 +287,6 @@ def _workflow_context(written: str) -> dict[str, str]:
 def _pull_then_open_pr(site, tmp_path, shims, fake_taia):
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        install_token="t",
     )
     proc, outputs = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 0, proc.stderr
@@ -358,7 +366,7 @@ def test_an_empty_input_keeps_the_jobs_own_variable(site, tmp_path, shims, fake_
     fake_taia.add_job(PROJECT_ID, "sl")
     fake_taia.set_translation(PROJECT_ID, "approved.key", "sl", "Odobreno", status="approved")
     ctx = _action_context(
-        api_key=API_KEY, project_id=PROJECT_ID, config_path="site", install_token="t",
+        api_key=API_KEY, project_id=PROJECT_ID, config_path="site",
     )
     proc, outputs = _run_step(
         _action_step("run"), ctx, site, shims, tmp_path,
@@ -374,7 +382,7 @@ def test_written_sums_every_locale(site, tmp_path, shims, fake_taia):
         fake_taia.set_translation(PROJECT_ID, "approved.key", lang, text, status="approved")
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        install_token="t", args="--locale sl --locale de",
+        args="--locale sl --locale de",
     )
     proc, outputs = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     assert proc.returncode == 0, proc.stderr
@@ -388,7 +396,7 @@ def test_a_failed_locale_fails_the_step_but_still_reports(site, tmp_path, shims,
     (site / "site" / "i18n" / "de" / "code.json").write_text("{not json")
     ctx = _action_context(
         api_key=API_KEY, project_id=PROJECT_ID, base_url=fake_taia.base_url, config_path="site",
-        install_token="t", args="--locale sl --locale de",
+        args="--locale sl --locale de",
     )
     proc, outputs = _run_step(_action_step("run"), ctx, site, shims, tmp_path)
     report = json.loads(Path(outputs["report"]).read_text())
