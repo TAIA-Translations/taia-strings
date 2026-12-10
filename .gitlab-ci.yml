@@ -5,6 +5,7 @@ image: python:3.12-slim
 
 stages:
   - test
+  - publish
 
 # When a pipeline runs: for merge requests, and for pushes to staging and master. A push to
 # any other branch starts nothing, because the merge request pipeline tests the same code.
@@ -14,6 +15,8 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == "staging" || $CI_COMMIT_BRANCH == "master"
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
+    # A version tag (v1.2.3) runs the tests again and then publishes to PyPI and npm.
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
 
 # Where the jobs run: Taia's own runner, which carries the `test` tag. GitLab's shared
 # runners are switched off for this project. To fall back on them while ours is offline,
@@ -63,3 +66,93 @@ test_cross:
     - python3 -m venv /tmp/venv
     - /tmp/venv/bin/pip install --quiet -e '.[dev]'
     - /tmp/venv/bin/pytest -q
+
+# ── Publishing ─────────────────────────────────────────────────────────────────────────────
+# Only on a version tag (v1.2.3) that points at a commit on master, and only after all three
+# test jobs pass on that commit. Nothing here runs for MRs or branch pushes.
+#
+# One-time setup, done by a maintainer (see taia-ops #389):
+#   - Protect tags matching v* (Settings > Repository > Protected tags), so only maintainers
+#     can start a release.
+#   - PyPI, one of:
+#       PYPI_API_TOKEN (scoped to the taia-strings project) as a masked, protected CI/CD
+#       variable. The default: a protected variable is only given to pipelines on protected
+#       refs, so a branch pipeline can't read it.
+#       Or trusted publishing: a GitLab trusted publisher on the taia-strings PyPI project
+#       (namespace taia-team, project taia-strings, top-level pipeline .gitlab-ci.yml,
+#       environment pypi) plus the variable PYPI_TRUSTED_PUBLISHING=1. Only with the `pypi`
+#       environment protected (Settings > CI/CD > Protected environments, a paid GitLab
+#       feature): otherwise any branch could add a job with that environment and an
+#       aud=pypi id_token and publish.
+#   - npm: NPM_TOKEN (granular token with publish rights on taia-strings) as a masked,
+#     protected CI/CD variable, not scoped to an environment (release_check reads it too).
+# To release: bump the version in pyproject.toml, taia_strings/__init__.py and
+# js/package.json on staging, release staging to master, then tag that master commit vX.Y.Z.
+
+.publish_rules: &publish_rules
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+
+release_check:
+  stage: publish
+  <<: *publish_rules
+  needs: [test, test_js, test_cross]
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq --no-install-recommends git
+    - python3 ci/check_release_version.py "$CI_COMMIT_TAG"
+    # Both registries' credentials are checked here, before either upload starts, so a
+    # missing token can't leave the version on one registry and not the other.
+    - test -n "${NPM_TOKEN:-}" || { echo "NPM_TOKEN is not set (masked, protected CI/CD variable)."; exit 1; }
+    - test -n "${PYPI_API_TOKEN:-}" || test "${PYPI_TRUSTED_PUBLISHING:-}" = 1 || { echo "Set PYPI_API_TOKEN, or set up PyPI trusted publishing and PYPI_TRUSTED_PUBLISHING=1."; exit 1; }
+    # The tag must be on master: a tag on staging or a feature branch would publish code
+    # that was never released.
+    - git fetch --quiet origin master
+    - git merge-base --is-ancestor "$CI_COMMIT_SHA" FETCH_HEAD || { echo "Tag $CI_COMMIT_TAG is not on master. Tag a master commit."; exit 1; }
+
+publish_pypi:
+  stage: publish
+  <<: *publish_rules
+  needs: [release_check]
+  environment: pypi
+  id_tokens:
+    PYPI_ID_TOKEN:
+      aud: pypi
+  script:
+    - pip install --quiet build twine
+    - python -m build
+    - twine check dist/*
+    # PYPI_API_TOKEN when set; otherwise trusted publishing, and only when it was switched on.
+    - |
+      if [ -n "${PYPI_API_TOKEN:-}" ]; then
+        token="$PYPI_API_TOKEN"
+      elif [ "${PYPI_TRUSTED_PUBLISHING:-}" = 1 ]; then
+        token=$(python3 -c 'import json, os, sys, urllib.request
+      req = urllib.request.Request("https://pypi.org/_/oidc/mint-token",
+          data=json.dumps({"token": os.environ["PYPI_ID_TOKEN"]}).encode(),
+          headers={"Content-Type": "application/json"})
+      try:
+          print(json.load(urllib.request.urlopen(req))["token"])
+      except Exception as e:
+          sys.exit(f"PyPI trusted publishing refused this pipeline ({e}). Set it up on PyPI, or set PYPI_API_TOKEN.")')
+      else
+        echo "No PyPI credentials: set PYPI_API_TOKEN, or PYPI_TRUSTED_PUBLISHING=1."; exit 1
+      fi
+      TWINE_USERNAME=__token__ TWINE_PASSWORD="$token" twine upload --non-interactive --skip-existing dist/*
+
+publish_npm:
+  stage: publish
+  image: node:20-slim
+  <<: *publish_rules
+  needs: [release_check]
+  environment: npm
+  script:
+    - cd js
+    - echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > .npmrc
+    - version=$(node -p 'require("./package.json").version')
+    # A re-run after a partial release: the version is already there, nothing to do.
+    - if npm view "taia-strings@${version}" version >/dev/null 2>&1; then echo "taia-strings@${version} is already on npm."; exit 0; fi
+    # A release candidate goes to the `next` dist-tag, so `npx taia-strings` keeps the release.
+    - case "$version" in *-*) npm publish --access public --tag next ;; *) npm publish --access public ;; esac
