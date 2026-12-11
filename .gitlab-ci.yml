@@ -14,8 +14,9 @@ workflow:
   rules:
     # A version tag (v1.2.3) publishes to PyPI and npm (also when
     # re-run from the UI or API, so this rule comes first). Its jobs run on Taia's deploy runner
-    # (tag `deploy`, protected refs only): they carry the registry tokens, and the test runner
-    # refuses any job that carries a secret. The tests don't run again here; the tag must
+    # (tag `deploy`, protected refs only), because publish_pypi carries the PyPI token and the
+    # test runner refuses any job that carries a secret; publish_npm alone runs on GitLab's
+    # runners (see there). The tests don't run again here; the tag must
     # point at a master commit, and every master push runs the full suite.
     - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
       variables:
@@ -25,9 +26,10 @@ workflow:
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
 
 # Where the jobs run: Taia's own runner, which carries the `test` tag (version tags use
-# `deploy`, set in workflow above). GitLab's shared
-# runners are switched off for this project. To fall back on them while ours is offline,
-# switch them on and run the pipeline with RUNNER_TAG=saas-linux-small-amd64.
+# `deploy`, set in workflow above). GitLab's shared runners are switched on for this project
+# but only take publish_npm, the one job tagged for them (they never take `test` or `deploy`
+# jobs). To fall back on them while ours is offline, run the pipeline with
+# RUNNER_TAG=saas-linux-small-amd64.
 variables:
   RUNNER_TAG: test
 
@@ -102,10 +104,10 @@ test_cross:
 #       environment protected (Settings > CI/CD > Protected environments, a paid GitLab
 #       feature): otherwise any branch could add a job with that environment and an
 #       aud=pypi id_token and publish.
-#   - npm: NPM_TOKEN (granular token with publish rights on taia-strings)
-#     as a masked, protected CI/CD variable with environment scope `npm`.
-# Each publish job checks its own token, so one registry can get the version while the
-# other fails. Fix the token and retry that job: both skip a version already published.
+#   - npm: no token; a trusted publisher on npmjs.com (see publish_npm below), and GitLab's
+#     shared runners switched on for this project, for that one job.
+# The two publish jobs are independent, so one registry can get the version while the other
+# fails. Fix it and retry that job: both skip a version already published.
 # To release: bump the version in pyproject.toml, taia_strings/__init__.py and
 # js/package.json on staging, release staging to master, wait for that master commit's push
 # pipeline to pass (the tag pipeline does not run the tests), then tag it vX.Y.Z.
@@ -158,18 +160,31 @@ publish_pypi:
       fi
       TWINE_USERNAME=__token__ TWINE_PASSWORD="$token" twine upload --non-interactive --skip-existing dist/*
 
+# npm: trusted publishing, no token. GitLab gives this job a short-lived identity token that
+# npm accepts for the taia-strings package (set up on npmjs.com: Package settings > Trusted
+# publishing, GitLab CI/CD, namespace taia-team, project taia-strings, file .gitlab-ci.yml,
+# allowed action "stage publish" only). npm accepts that identity only from GitLab's own
+# cloud runners, so this one job runs there; it carries no secret.
+# npm can't tell which branch a pipeline ran on, so the pipeline may only stage a version:
+# it goes live when a maintainer approves it on npmjs.com (the package's Staged Packages
+# tab, with 2FA). Approve it after checking the PyPI release of the same version.
 publish_npm:
   stage: publish
-  image: node:20-slim
+  image: node:22-slim
+  tags: [saas-linux-small-amd64]
   <<: *publish_rules
   needs: [release_check]
-  environment: npm
+  id_tokens:
+    NPM_ID_TOKEN:
+      aud: "npm:registry.npmjs.org"
   script:
-    - test -n "${NPM_TOKEN:-}" || { echo "NPM_TOKEN is not set (masked, protected, environment scope npm)."; exit 1; }
+    # Staged publishing needs npm 11.15.0 or later. Pinned: this job holds the npm identity.
+    - npm install --global --quiet "npm@11.21.3"
+    - npm --version
     - cd js
-    - echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > .npmrc
     - version=$(node -p 'require("./package.json").version')
-    # A re-run after a partial release: the version is already there, nothing to do.
+    # A re-run after a partial release: the version is already live, nothing to do.
     - if npm view "taia-strings@${version}" version >/dev/null 2>&1; then echo "taia-strings@${version} is already on npm."; exit 0; fi
     # A release candidate goes to the `next` dist-tag, so `npx taia-strings` keeps the release.
-    - case "$version" in *-*) npm publish --access public --tag next ;; *) npm publish --access public ;; esac
+    - case "$version" in *-*) npm stage publish --access public --tag next ;; *) npm stage publish --access public ;; esac
+    - echo "Staged taia-strings@${version}. Approve it on npmjs.com (taia-strings, Staged Packages tab) to make it live."
