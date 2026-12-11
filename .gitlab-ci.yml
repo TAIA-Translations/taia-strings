@@ -93,16 +93,19 @@ test_cross:
 #     can start a release.
 #   - PyPI, one of:
 #       PYPI_API_TOKEN (scoped to the taia-strings project) as a masked, protected CI/CD
-#       variable. The default: a protected variable is only given to pipelines on protected
-#       refs, so a branch pipeline can't read it.
+#       variable with environment scope `pypi`, so only publish_pypi receives it. Protected
+#       alone is not enough: GitLab gives protected variables to every job on staging and
+#       master too, and the test runner refuses any job that carries a secret.
 #       Or trusted publishing: a GitLab trusted publisher on the taia-strings PyPI project
 #       (namespace taia-team, project taia-strings, top-level pipeline .gitlab-ci.yml,
 #       environment pypi) plus the variable PYPI_TRUSTED_PUBLISHING=1. Only with the `pypi`
 #       environment protected (Settings > CI/CD > Protected environments, a paid GitLab
 #       feature): otherwise any branch could add a job with that environment and an
 #       aud=pypi id_token and publish.
-#   - npm: NPM_TOKEN (granular token with publish rights on taia-strings) as a masked,
-#     protected CI/CD variable, not scoped to an environment (release_check reads it too).
+#   - npm: NPM_TOKEN (granular token with publish rights on taia-strings)
+#     as a masked, protected CI/CD variable with environment scope `npm`.
+# Each publish job checks its own token, so one registry can get the version while the
+# other fails. Fix the token and retry that job: both skip a version already published.
 # To release: bump the version in pyproject.toml, taia_strings/__init__.py and
 # js/package.json on staging, release staging to master, wait for that master commit's push
 # pipeline to pass (the tag pipeline does not run the tests), then tag it vX.Y.Z.
@@ -120,10 +123,6 @@ release_check:
     - apt-get update -qq
     - apt-get install -y -qq --no-install-recommends git
     - python3 ci/check_release_version.py "$CI_COMMIT_TAG"
-    # Both registries' credentials are checked here, before either upload starts, so a
-    # missing token can't leave the version on one registry and not the other.
-    - test -n "${NPM_TOKEN:-}" || { echo "NPM_TOKEN is not set (masked, protected CI/CD variable)."; exit 1; }
-    - test -n "${PYPI_API_TOKEN:-}" || test "${PYPI_TRUSTED_PUBLISHING:-}" = 1 || { echo "Set PYPI_API_TOKEN, or set up PyPI trusted publishing and PYPI_TRUSTED_PUBLISHING=1."; exit 1; }
     # The tag must be on master: a tag on staging or a feature branch would publish code
     # that was never released.
     - git fetch --quiet origin master
@@ -166,6 +165,7 @@ publish_npm:
   needs: [release_check]
   environment: npm
   script:
+    - test -n "${NPM_TOKEN:-}" || { echo "NPM_TOKEN is not set (masked, protected, environment scope npm)."; exit 1; }
     - cd js
     - echo "//registry.npmjs.org/:_authToken=${NPM_TOKEN}" > .npmrc
     - version=$(node -p 'require("./package.json").version')
