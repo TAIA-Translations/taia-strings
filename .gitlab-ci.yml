@@ -12,13 +12,20 @@ stages:
 # "Run pipeline" in the GitLab UI, or the API, still runs one on demand.
 workflow:
   rules:
+    # A version tag (v1.2.3) publishes to PyPI and npm (also when
+    # re-run from the UI or API, so this rule comes first). Its jobs run on Taia's deploy runner
+    # (tag `deploy`, protected refs only): they carry the registry tokens, and the test runner
+    # refuses any job that carries a secret. The tests don't run again here; the tag must
+    # point at a master commit, and every master push runs the full suite.
+    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
+      variables:
+        RUNNER_TAG: deploy
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == "staging" || $CI_COMMIT_BRANCH == "master"
     - if: $CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "api"
-    # A version tag (v1.2.3) runs the tests again and then publishes to PyPI and npm.
-    - if: $CI_COMMIT_TAG =~ /^v\d+\.\d+\.\d+/
 
-# Where the jobs run: Taia's own runner, which carries the `test` tag. GitLab's shared
+# Where the jobs run: Taia's own runner, which carries the `test` tag (version tags use
+# `deploy`, set in workflow above). GitLab's shared
 # runners are switched off for this project. To fall back on them while ours is offline,
 # switch them on and run the pipeline with RUNNER_TAG=saas-linux-small-amd64.
 variables:
@@ -27,8 +34,16 @@ variables:
 default:
   tags: ["$RUNNER_TAG"]
 
+# Tests run everywhere except on a version tag (see workflow above).
+.test_rules: &test_rules
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: never
+    - when: on_success
+
 test:
   stage: test
+  <<: *test_rules
   script:
     # git for tests/test_github_action.py, which runs the GitHub Action's steps and
     # the example workflow's pull-request step against a local repository.
@@ -42,6 +57,7 @@ test:
 # contents (`npm pack --dry-run` lists what would be published and fails on a bad manifest).
 test_js:
   stage: test
+  <<: *test_rules
   image: node:20-slim
   script:
     - cd js
@@ -56,6 +72,7 @@ test_js:
 # here, not just the cross tests, which also covers the Python code on 3.11.
 test_cross:
   stage: test
+  <<: *test_rules
   image: node:20-slim
   variables:
     DEBIAN_FRONTEND: noninteractive
@@ -68,8 +85,8 @@ test_cross:
     - /tmp/venv/bin/pytest -q
 
 # ── Publishing ─────────────────────────────────────────────────────────────────────────────
-# Only on a version tag (v1.2.3) that points at a commit on master, and only after all three
-# test jobs pass on that commit. Nothing here runs for MRs or branch pushes.
+# Only on a version tag (v1.2.3) that points at a commit on master, whose push pipeline already
+# ran all three test jobs. Nothing here runs for MRs or branch pushes.
 #
 # One-time setup, done by a maintainer (see taia-ops #389):
 #   - Protect tags matching v* (Settings > Repository > Protected tags), so only maintainers
@@ -87,7 +104,8 @@ test_cross:
 #   - npm: NPM_TOKEN (granular token with publish rights on taia-strings) as a masked,
 #     protected CI/CD variable, not scoped to an environment (release_check reads it too).
 # To release: bump the version in pyproject.toml, taia_strings/__init__.py and
-# js/package.json on staging, release staging to master, then tag that master commit vX.Y.Z.
+# js/package.json on staging, release staging to master, wait for that master commit's push
+# pipeline to pass (the tag pipeline does not run the tests), then tag it vX.Y.Z.
 
 .publish_rules: &publish_rules
   rules:
@@ -96,7 +114,6 @@ test_cross:
 release_check:
   stage: publish
   <<: *publish_rules
-  needs: [test, test_js, test_cross]
   variables:
     GIT_DEPTH: "0"
   script:
