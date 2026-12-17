@@ -620,6 +620,12 @@ button:
 `max_length` isn't a Docusaurus field, but `write-translations` leaves fields it doesn't know
 about alone, so it survives a regenerate. Pull preserves it too.
 
+Every key also carries the name of its file format (`po`, `android`, `json` and so on). Taia
+uses it when a translation is approved: a plural form for a single number may leave the count
+out ("Eine Datei" for "%d file") in JSON, Android, iOS and Docusaurus keys, but never in a PO
+key, where gettext raises an error on an unused argument. A key pushed with an older CLI has
+no format, so Taia keeps every form strict until its next push.
+
 ```
 taia-strings push --api-key $TAIA_API_KEY --project $TAIA_PROJECT_ID
 ```

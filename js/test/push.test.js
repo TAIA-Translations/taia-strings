@@ -64,7 +64,7 @@ test('the request body is the compact, ASCII-escaped JSON Python sends', async (
   assert.equal(result.exitCode, 0, result.stderr);
   assert.equal(
     raw,
-    '{"segments": [{"key": "k", "source_text": "Za\\u010detek \\ud83d\\ude00", "context": "ctx", "max_length": 5}]}',
+    '{"segments": [{"key": "k", "format": "docusaurus-code-json", "source_text": "Za\\u010detek \\ud83d\\ude00", "context": "ctx", "max_length": 5}]}',
   );
 });
 
@@ -205,11 +205,12 @@ test('the pushed segments carry context and max_length as the file has them', as
   const tag = segments.find((s) => s.key === 'editor.tagWarning');
   assert.deepEqual(tag, {
     key: 'editor.tagWarning',
+    format: 'docusaurus-code-json',
     source_text: "This segment's tags don't match the source. Fix them before you can approve it.",
     context: 'Warning shown in the CAT editor when tag validation fails',
     max_length: 160,
   });
-  assert.deepEqual(segments.find((s) => s.key === 'nav.docs'), { key: 'nav.docs', source_text: 'Docs' });
+  assert.deepEqual(segments.find((s) => s.key === 'nav.docs'), { key: 'nav.docs', format: 'docusaurus-code-json', source_text: 'Docs' });
 });
 
 test('an API failure is exit 2 with the server message', async (t) => {

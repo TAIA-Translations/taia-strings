@@ -43,8 +43,13 @@ def _exceeds_archive_cap(missing: int, active: int | None) -> bool:
     return active is None or missing > active * ARCHIVE_CAP_FRACTION
 
 
-def _entry_to_segment(entry: SourceEntry) -> dict[str, Any]:
-    segment: dict[str, Any] = {"key": entry.key}
+def _entry_to_segment(entry: SourceEntry, format_: str) -> dict[str, Any]:
+    # `format` goes on every key, `po` included (#937): the server keeps a key's marker until
+    # a later push replaces it and matches keys by name alone, so a PO push that sent nothing
+    # would leave another format's marker in place. Only some non-PO formats let a
+    # single-number plural form drop its count (taia-cat COUNT_OPTIONAL_FORMATS); PO stays
+    # strict because `ngettext(...) % n` raises on an unused argument.
+    segment: dict[str, Any] = {"key": entry.key, "format": format_}
     if entry.forms:
         # A plural key sends its forms and no source_text (the server's contract).
         segment["forms"] = dict(entry.forms)
@@ -183,7 +188,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
     plural_keys = {e.key for e in entries if e.forms} if fmt.theme_aware else set()
     resent_plain: list[str] = []
     for i, chunk in enumerate(chunks, start=1):
-        payload = [_entry_to_segment(e) for e in chunk]
+        payload = [_entry_to_segment(e, fmt.name) for e in chunk]
         try:
             resp = client.push_batch(config.project_id, payload)
         except ApiError:
@@ -220,7 +225,7 @@ def run(args: Namespace, config: Config, fmt: Format) -> int:
             ]
             try:
                 again = client.push_batch(
-                    config.project_id, [_entry_to_segment(e) for e in plain]
+                    config.project_id, [_entry_to_segment(e, fmt.name) for e in plain]
                 )
             except ApiError:
                 print(

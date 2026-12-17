@@ -300,7 +300,8 @@ def test_a_plural_taia_holds_as_a_single_string_is_resent_plain_and_not_skipped(
     first = {s["key"]: s for s in posts[0]["segments"]}
     assert "forms" in first[KEY_DOCS_FOUND]
     assert posts[1]["segments"] == [
-        {"key": KEY_DOCS_FOUND, "source_text": "1 document found|{count} documents found",
+        {"key": KEY_DOCS_FOUND, "format": "docusaurus-code-json",
+         "source_text": "1 document found|{count} documents found",
          "context": "Pluralized label for the number of documents found"}
     ]
     assert fake_taia.is_archived(PROJECT_ID, "old.gone")  # the archive step still ran
