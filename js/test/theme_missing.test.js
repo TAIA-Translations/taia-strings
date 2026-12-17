@@ -216,7 +216,7 @@ test('a plural Taia holds as a single string is resent plain and not skipped', a
   const posts = fake.requestLog.filter(([m, , b]) => m === 'POST' && b instanceof Map && b.has('segments'));
   assert.equal(posts.length, 2);
   assert.deepEqual(plain(posts[1][2].get('segments')), [
-    { key: KEY_DOCS_FOUND, source_text: '1 document found|{count} documents found', context: 'Pluralized label for the number of documents found' },
+    { key: KEY_DOCS_FOUND, format: 'docusaurus-code-json', source_text: '1 document found|{count} documents found', context: 'Pluralized label for the number of documents found' },
   ]);
   assert.ok(fake.isArchived(PROJECT_ID, 'old.gone'));
   assert.ok(result.stderr.includes(`note: 1 key(s) are plurals in your files but single strings in Taia, which cannot convert them: '${KEY_DOCS_FOUND}'.`));

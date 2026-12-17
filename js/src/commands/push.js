@@ -29,9 +29,17 @@ function exceedsArchiveCap(missing, active) {
   return active === null || missing > active * ARCHIVE_CAP_FRACTION;
 }
 
-/** @param {import('../formats/code_json.js').SourceEntry} entry */
-function entryToSegment(entry) {
-  const segment = { key: entry.key };
+/**
+ * @param {import('../formats/code_json.js').SourceEntry} entry
+ * @param {string} format the config's format name, sent on every key (#937)
+ */
+function entryToSegment(entry, format) {
+  // `format` goes on every key, `po` included: the server keeps a key's marker until a later
+  // push replaces it and matches keys by name alone, so a PO push that sent nothing would
+  // leave another format's marker in place. Only some non-PO formats let a single-number
+  // plural form drop its count (taia-cat COUNT_OPTIONAL_FORMATS); PO stays strict because
+  // `ngettext(...) % n` raises on an unused argument.
+  const segment = { key: entry.key, format };
   if (entry.forms && Object.keys(entry.forms).length) {
     // A plural key sends its forms and no source_text (the server's contract).
     segment.forms = { ...entry.forms };
@@ -196,7 +204,7 @@ export async function run(args, config, fmt) {
   const pluralKeys = new Set(
     (fmt.themeAware ? entries : []).filter((e) => e.forms && Object.keys(e.forms).length).map((e) => e.key));
   for (const [index, chunk] of chunked.entries()) {
-    const payload = chunk.map(entryToSegment);
+    const payload = chunk.map((e) => entryToSegment(e, fmt.name));
     let resp;
     try {
       resp = await client.pushBatch(config.projectId, payload);
@@ -230,7 +238,7 @@ export async function run(args, config, fmt) {
         .map((e) => ({ ...e, sourceText: Object.values(e.forms).join('|'), forms: null }));
       let again;
       try {
-        again = await client.pushBatch(config.projectId, plain.map(entryToSegment));
+        again = await client.pushBatch(config.projectId, plain.map((e) => entryToSegment(e, fmt.name)));
       } catch (e) {
         if (e instanceof ApiError) {
           eprint(`push failed re-sending ${plain.length} plural key(s) as plain strings`);
